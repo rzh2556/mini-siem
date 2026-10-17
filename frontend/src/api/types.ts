@@ -604,6 +604,10 @@ export interface FirewallProviderInfo {
   name: string;
   label: string;
   available: boolean;
+  /** 对应命令是否安装在系统上（装了但没权限时 available=false、installed=true） */
+  installed: boolean;
+  /** 探测时实际执行的只读命令，便于用户手动复现 */
+  probe: string;
   note: string;
 }
 
@@ -639,6 +643,11 @@ export interface FirewallStatus {
   auto_bans_total: number;
   last_error: string;
   last_action_at: string | null;
+  /** 后端进程的运行身份，用于判断是否有权限操作防火墙 */
+  process_user: string;
+  /** 后端进程是否以 root / 管理员身份运行 */
+  is_root: boolean;
+  platform: string;
 }
 
 /** 防火墙总览响应（状态 + 生效中的封禁 + 历史） */

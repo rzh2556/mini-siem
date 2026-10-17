@@ -310,9 +310,45 @@ export default function FirewallSettingsCard() {
             : '未探测到可用的防火墙'
         }
         description={
-          availableProviders.length > 0
-            ? `当前生效实现：${status?.provider_label || '自动'}；生效中的封禁 ${status?.active_count ?? 0} 条，累计自动封禁 ${status?.auto_bans_total ?? 0} 次。`
-            : '请确认已安装 firewalld / ufw / nftables / iptables 之一；Windows 需管理员权限运行。裸机部署需给服务授予 CAP_NET_ADMIN（见 deploy/mini-siem.service）。'
+          <div>
+            <div>
+              {availableProviders.length > 0
+                ? `当前生效实现：${status?.provider_label || '自动'}；生效中的封禁 ${status?.active_count ?? 0} 条，累计自动封禁 ${status?.auto_bans_total ?? 0} 次。`
+                : '探测方式是用后端进程的身份执行一条只读命令；下表是每个实现的具体检查结果。'}
+            </div>
+            <div style={{ marginTop: 6, fontSize: 12 }}>
+              运行身份：
+              <Typography.Text code>{status?.process_user ?? '-'}</Typography.Text>
+              {status
+                ? status.is_root
+                  ? '（root / 管理员，可直接操作防火墙）'
+                  : '（非 root：nftables / iptables 需要 CAP_NET_ADMIN，firewalld / ufw 需要 root）'
+                : null}
+              {status?.platform ? (
+                <Typography.Text type="secondary"> · {status.platform}</Typography.Text>
+              ) : null}
+            </div>
+            <div style={{ marginTop: 8 }}>
+              {providers.map((item) => (
+                <div key={item.name} style={{ fontSize: 12, lineHeight: '22px' }}>
+                  <Tag
+                    color={item.available ? 'green' : item.installed ? 'orange' : 'default'}
+                    style={{ marginInlineEnd: 6 }}
+                  >
+                    {item.available ? '可用' : item.installed ? '装了但没权限' : '未安装'}
+                  </Tag>
+                  <Typography.Text strong>{item.label}</Typography.Text>
+                  <Typography.Text type="secondary">：{item.note}</Typography.Text>
+                  {item.probe ? (
+                    <Typography.Text type="secondary">
+                      {' '}
+                      （自检命令 <Typography.Text code>{item.probe}</Typography.Text>）
+                    </Typography.Text>
+                  ) : null}
+                </div>
+              ))}
+            </div>
+          </div>
         }
       />
 

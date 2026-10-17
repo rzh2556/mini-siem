@@ -15,9 +15,12 @@
 from __future__ import annotations
 
 import asyncio
+import ctypes
+import getpass
 import ipaddress
 import logging
 import os
+import platform
 import shutil
 import subprocess
 import time
@@ -128,6 +131,8 @@ class FirewallProvider:
     name = ""
     label = ""
     priority = 100
+    # 对应命令名：用于区分「没装」和「装了但当前身份用不了」
+    BINARY = ""
 
     @classmethod
     def available(cls) -> bool:
@@ -177,6 +182,7 @@ class FirewalldProvider(FirewallProvider):
 
     name = "firewalld"
     label = "firewalld"
+    BINARY = "firewall-cmd"
     priority = 10
     PROBE_COMMAND = ("firewall-cmd", "--list-all")
 
@@ -225,6 +231,7 @@ class UfwProvider(FirewallProvider):
 
     name = "ufw"
     label = "ufw"
+    BINARY = "ufw"
     priority = 20
     PROBE_COMMAND = ("ufw", "status")
 
@@ -273,6 +280,7 @@ class NftProvider(FirewallProvider):
 
     name = "nftables"
     label = "nftables"
+    BINARY = "nft"
     priority = 30
     PROBE_COMMAND = ("nft", "list", "ruleset")
 
@@ -375,6 +383,7 @@ class IptablesProvider(FirewallProvider):
 
     name = "iptables"
     label = "iptables"
+    BINARY = "iptables"
     priority = 40
     PROBE_COMMAND = ("iptables", "-S")
 
@@ -423,6 +432,7 @@ class WindowsFirewallProvider(FirewallProvider):
 
     name = "windows"
     label = "Windows 防火墙"
+    BINARY = "netsh"
     priority = 5
     PROBE_COMMAND = ("netsh", "advfirewall", "show", "allprofiles", "state")
 
@@ -499,6 +509,12 @@ def detect_providers() -> list[dict[str, Any]]:
         except (OSError, subprocess.SubprocessError):
             available = False
         note = cls().describe()
+        if not available and cls.BINARY and shutil.which(cls.BINARY):
+            # 命令在，但状态查询失败：多半是权限不足，或防火墙服务没在运行
+            note = (
+                f"{note}；已安装但当前进程无法使用（{cls.BINARY} 需要 root 权限，"
+                "或对应防火墙服务未运行）"
+            )
         if available:
             try:
                 ok, reason = cls.probe()
@@ -512,6 +528,8 @@ def detect_providers() -> list[dict[str, Any]]:
                 "name": cls.name,
                 "label": cls.label,
                 "available": available,
+                "installed": bool(cls.BINARY and shutil.which(cls.BINARY)),
+                "probe": " ".join(cls.PROBE_COMMAND) if cls.PROBE_COMMAND else "",
                 "note": note,
             }
         )
@@ -788,6 +806,9 @@ class FirewallManager:
             "auto_bans_total": self.system.count_firewall_bans("auto"),
             "last_error": self.last_error,
             "last_action_at": self.last_action_at,
+            "process_user": _process_user(),
+            "is_root": _is_root(),
+            "platform": platform.platform(),
         }
 
     async def realtime_ready(self) -> bool:
@@ -813,6 +834,24 @@ def format_ban_row(row: dict[str, Any]) -> dict[str, Any]:
         "expires_at_text": _parse_expiry(row.get("expires_at")),
         "created_at_text": str(row.get("created_at") or "").replace("T", " ")[:19],
     }
+
+
+def _process_user() -> str:
+    """当前进程的运行身份（用于界面提示「为什么没有权限」）。"""
+    try:
+        return getpass.getuser()
+    except (KeyError, OSError):  # pragma: no cover - 极少数容器环境没有 passwd 条目
+        return str(os.getpid())
+
+
+def _is_root() -> bool:
+    """当前进程是否拥有 root / 管理员权限。"""
+    if os.name == "nt":
+        try:
+            return bool(ctypes.windll.shell32.IsUserAnAdmin())  # type: ignore[attr-defined]
+        except (AttributeError, OSError):  # pragma: no cover - 受限环境
+            return False
+    return getattr(os, "geteuid", lambda: 1)() == 0
 
 
 def ip_passes(ip: str) -> bool:
