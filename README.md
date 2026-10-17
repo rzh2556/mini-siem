@@ -377,13 +377,19 @@ suppression:
 
 「重新探测」会真正执行一条只读命令（`nft list ruleset` / `iptables -S` / `ufw status` / `firewall-cmd --list-all` / `netsh advfirewall show`）确认当前进程有没有权限，而不只是看命令是否存在。若探测结果写着「但当前进程无法操作（…）」，说明命令存在但缺权限，按提示修权限即可，不必等封禁失败才发现。
 
-**nftables 说明**：封禁使用独立表 `inet minisiem`，集合 `banned` / `banned6` 分别存 IPv4 与 IPv6，创建过程幂等，重复执行不会重复加规则。若 `nft` 报权限错误会直接提示「权限不足：封禁需要 root 或 CAP_NET_ADMIN 权限」。排查命令：
+**nftables 说明**：封禁使用独立表 `inet minisiem`，集合 `banned` / `banned6` 分别存 IPv4 与 IPv6，创建过程幂等，重复执行不会重复加规则。表里同时挂了 **input** 与 **forward** 两条链：前者拦访问本机服务的流量，后者拦 Docker 端口映射等**转发**流量（只挂 input 时，被封 IP 仍能访问 `docker -p` 发布出来的端口）。forward 链优先级取 `mangle`（-150），先于 Docker 与 firewalld 的转发链（`filter` = 0）执行。
+
+iptables 实现同理：除 INPUT 外，若存在 `DOCKER-USER` 链会把自己挂进去。若 `nft` 报权限错误会直接提示「权限不足：封禁需要 root 或 CAP_NET_ADMIN 权限」。排查命令：
 
 ```bash
 systemctl show mini-siem | grep -E 'AmbientCapabilities|CapabilityBoundingSet'
 sudo -u minisiem nft list ruleset                      # 验证该用户能否操作 nft
+nft list ruleset | sed -n '/table inet minisiem/,/^}/p'   # 只看封禁表：链是否齐全、集合里有谁
+iptables -S DOCKER-USER                                # iptables 实现下是否需要转发拦截
 journalctl -u mini-siem -n 50 | grep 防火墙命令失败      # 失败时会记录完整命令与 stderr
 ```
+
+⚠️ **firewalld 的 `FlushAllOnReload` 默认为 yes**，`firewall-cmd --reload` 或重启 firewalld 会清空整个 nft 规则集（包括本表）。后台巡检（每 60 秒）会比对数据库里生效中的封禁与防火墙实际内容，发现丢失就自动重新下发，日志里会出现「防火墙中缺失 N 条生效中的封禁……正在重新下发」。若你想彻底避免，可把 `/etc/firewalld/firewalld.conf` 里的 `FlushAllOnReload` 改为 `no`。
 
 封禁记录保存在系统库（`firewall_bans` 表），可查历史、可一键解封；服务重启后仍能继续处理未到期的解封。
 

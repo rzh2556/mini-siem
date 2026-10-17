@@ -36,6 +36,7 @@ FIREWALL_CONFIG_KEY = "firewall_config"
 
 COMMAND_TIMEOUT = 10
 IPTABLES_CHAIN = "MINISIEM_BAN"
+IPTABLES_DOCKER_CHAIN = "DOCKER-USER"
 NFT_TABLE = "minisiem"
 NFT_SET = "banned"
 NFT_SET_V6 = "banned6"
@@ -305,40 +306,62 @@ class NftProvider(FirewallProvider):
             raise
 
     def ensure(self) -> None:
-        """幂等地准备好 table / 两个集合 / input 链与 drop 规则。"""
+        """幂等地准备好 table / 两个集合 / input+forward 链与 drop 规则。"""
         self._add(["add", "table", "inet", NFT_TABLE])
         self._add(["add", "set", "inet", NFT_TABLE, NFT_SET, "{", "type", "ipv4_addr;", "}"])
         self._add(["add", "set", "inet", NFT_TABLE, NFT_SET_V6, "{", "type", "ipv6_addr;", "}"])
+        # input：命中本机服务；forward：命中 Docker 等端口映射/转发的流量。
+        # 只挂 input 时，被封 IP 仍能访问 docker publish 出来的端口，所以必须同时挂 forward。
+        # 优先级用命名值 mangle（-150）：早于 Docker / firewalld 的 filter(0) 链，
+        # 又避免把负数直接写在命令行里被 nft 当成选项。
+        self._add_chain("input", "0")
+        self._add_chain("forward", "mangle")
+        for chain in ("input", "forward"):
+            rules = self._list_chain(chain)
+            if f"@{NFT_SET}" not in rules:
+                self._add(
+                    ["add", "rule", "inet", NFT_TABLE, chain, "ip", "saddr", f"@{NFT_SET}", "drop"]
+                )
+            if f"@{NFT_SET_V6}" not in rules:
+                self._add(
+                    [
+                        "add",
+                        "rule",
+                        "inet",
+                        NFT_TABLE,
+                        chain,
+                        "ip6",
+                        "saddr",
+                        f"@{NFT_SET_V6}",
+                        "drop",
+                    ]
+                )
+
+    def _add_chain(self, name: str, priority: str) -> None:
+        """创建基础链；已存在时 nft 会报 File exists，由 _add 吞掉。"""
         self._add(
             [
                 "add",
                 "chain",
                 "inet",
                 NFT_TABLE,
-                "input",
+                name,
                 "{",
                 "type",
                 "filter",
                 "hook",
-                "input",
+                name,
                 "priority",
-                "0;",
+                f"{priority};",
                 "policy",
                 "accept;",
                 "}",
             ]
         )
-        rules = self._list_chain()
-        if f"@{NFT_SET}" not in rules:
-            self._add(["add", "rule", "inet", NFT_TABLE, "input", "ip", "saddr", f"@{NFT_SET}", "drop"])
-        if f"@{NFT_SET_V6}" not in rules:
-            self._add(
-                ["add", "rule", "inet", NFT_TABLE, "input", "ip6", "saddr", f"@{NFT_SET_V6}", "drop"]
-            )
 
-    def _list_chain(self) -> str:
+    def _list_chain(self, name: str = "input") -> str:
         try:
-            return _run(["nft", "list", "chain", "inet", NFT_TABLE, "input"])
+            return _run(["nft", "list", "chain", "inet", NFT_TABLE, name])
         except FirewallError:
             return ""
 
@@ -402,6 +425,11 @@ class IptablesProvider(FirewallProvider):
             _run(["iptables", "-N", IPTABLES_CHAIN])
         if not _try_run(["iptables", "-C", "INPUT", "-j", IPTABLES_CHAIN]):
             _run(["iptables", "-I", "INPUT", "1", "-j", IPTABLES_CHAIN])
+        # Docker 发布的端口走 FORWARD 而不是 INPUT，只挂 INPUT 拦不住这类流量；
+        # DOCKER-USER 是 Docker 留给用户的自定义链，存在时把本链接进去。
+        if _try_run(["iptables", "-S", IPTABLES_DOCKER_CHAIN]):
+            if not _try_run(["iptables", "-C", IPTABLES_DOCKER_CHAIN, "-j", IPTABLES_CHAIN]):
+                _run(["iptables", "-I", IPTABLES_DOCKER_CHAIN, "1", "-j", IPTABLES_CHAIN])
 
     def ban(self, ip: str) -> None:
         self.ensure()
@@ -583,6 +611,7 @@ class FirewallManager:
         self._lock = asyncio.Lock()
         self._provider: FirewallProvider | None = None
         self._provider_key = ""
+        self._ensured_key = ""
         self._detected: list[dict[str, Any]] | None = None
         self._detected_at = 0.0
         self._detect_ttl = 30.0
@@ -730,6 +759,56 @@ class FirewallManager:
         return closed > 0
 
     async def sweep(self) -> int:
+        """解封所有已到期的记录，并核对封禁是否仍在防火墙里，返回到期处理条数。"""
+        handled = await self._sweep_expired()
+        await self._reconcile()
+        return handled
+
+    async def _reconcile(self) -> None:
+        """核对数据库里生效中的封禁是否仍存在于防火墙中，丢了就重新下发。
+
+        原因：firewalld 的 FlushAllOnReload 默认开启，reload/restart 会清掉整个
+        nft 规则集（包括我们自己的 table），此时数据库仍显示“生效中”但实际没拦住。
+        """
+        provider = self.active_provider()
+        if provider is None:
+            return
+        active = [row for row in self.system.active_firewall_bans() if not row.get("dry_run")]
+        if not active:
+            return
+        async with self._lock:
+            # 每个 provider 首次核对时先补齐链与规则：升级后旧实例只有 input 链，
+            # 靠这一步把 forward / DOCKER-USER 补齐，不必等下一次新封禁。
+            if self._ensured_key != provider.name:
+                try:
+                    await asyncio.to_thread(provider.ensure)
+                    self._ensured_key = provider.name
+                except (FirewallError, OSError) as exc:
+                    logger.debug("准备防火墙规则失败：%s", exc)
+            try:
+                present = set(await asyncio.to_thread(provider.list_banned))
+            except (FirewallError, OSError) as exc:
+                logger.debug("读取防火墙现有封禁失败：%s", exc)
+                return
+            missing = [row for row in active if str(row.get("ip") or "") not in present]
+            if not missing:
+                return
+            logger.warning(
+                "防火墙中缺失 %s 条生效中的封禁（可能是防火墙重载/规则被清空），正在重新下发",
+                len(missing),
+            )
+            for row in missing:
+                ip = str(row.get("ip") or "")
+                if not is_valid_ip(ip):
+                    continue
+                try:
+                    await asyncio.to_thread(provider.ensure)
+                    await asyncio.to_thread(provider.ban, ip)
+                    logger.info("已重新下发封禁 %s", ip)
+                except (FirewallError, OSError) as exc:
+                    logger.warning("重新下发封禁 %s 失败：%s", ip, exc)
+
+    async def _sweep_expired(self) -> int:
         """解封所有已到期的记录，返回处理条数。"""
         due = self.system.due_firewall_bans()
         if not due:
