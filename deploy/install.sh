@@ -64,10 +64,22 @@ ensure_user() {
     fi
 }
 
+# 判断两个目录是否是同一路径（仓库直接 clone 在 INSTALL_DIR 里是常见做法）
+same_dir() {
+    [ "$(cd "$1" 2>/dev/null && pwd -P)" = "$(cd "$2" 2>/dev/null && pwd -P)" ]
+}
+
 # 同步后端代码与检测规则到安装目录
 sync_backend() {
-    log "复制后端代码与规则到 ${INSTALL_DIR} ..."
     mkdir -p "${INSTALL_DIR}"/{backend,rules,data,frontend,geoip}
+    if same_dir "${SRC_DIR}" "${INSTALL_DIR}"; then
+        # 同一目录时不能 cp 到自身，但仍要把内置规则同步到 RULES_DIR，
+        # 否则升级后 RULES_DIR 可能是空的（一条规则都加载不到）。
+        log "源码目录即安装目录（${INSTALL_DIR}），同步内置规则到 ${INSTALL_DIR}/rules ..."
+        cp -a "${SRC_DIR}/backend/rules/." "${INSTALL_DIR}/rules/"
+        return 0
+    fi
+    log "复制后端代码与规则到 ${INSTALL_DIR} ..."
     cp -a "${SRC_DIR}/backend/app" "${INSTALL_DIR}/backend/"
     cp -a "${SRC_DIR}/backend/requirements.txt" "${INSTALL_DIR}/backend/"
     # 忘记管理员密码时的重置工具
@@ -77,24 +89,28 @@ sync_backend() {
 
 # 处理前端产物：优先使用已构建的 dist，缺失时尝试本地 npm 构建
 prepare_frontend() {
-    if [ -f "${SRC_DIR}/frontend/dist/index.html" ]; then
-        log "检测到前端构建产物，直接复用"
-        rm -rf "${INSTALL_DIR}/frontend/dist"
-        cp -a "${SRC_DIR}/frontend/dist" "${INSTALL_DIR}/frontend/dist"
-        return
-    fi
+    local dist_src="${SRC_DIR}/frontend/dist"
 
-    if command -v npm >/dev/null 2>&1; then
-        warn "未找到 frontend/dist，尝试在服务器上构建前端（较慢且吃内存）..."
-        ( cd "${SRC_DIR}/frontend" && npm ci && npm run build )
-        rm -rf "${INSTALL_DIR}/frontend/dist"
-        cp -a "${SRC_DIR}/frontend/dist" "${INSTALL_DIR}/frontend/dist"
-        return
-    fi
-
-    die "未找到 ${SRC_DIR}/frontend/dist，且服务器上没有 npm。
+    if [ ! -f "${dist_src}/index.html" ]; then
+        if command -v npm >/dev/null 2>&1; then
+            warn "未找到 frontend/dist，尝试在服务器上构建前端（较慢且吃内存）..."
+            ( cd "${SRC_DIR}/frontend" && npm ci && npm run build )
+        else
+            die "未找到 ${SRC_DIR}/frontend/dist，且服务器上没有 npm。
      推荐做法：在本机 frontend 目录执行 npm run build，
-     再把 frontend/dist 上传到服务器的 ${SRC_DIR}/frontend/ 后重跑本脚本。"
+     再把 frontend/dist 上传到服务器的 ${INSTALL_DIR}/frontend/ 后重跑本脚本。"
+        fi
+        [ -f "${dist_src}/index.html" ] || die "前端构建未生成 index.html，请检查构建日志"
+    fi
+
+    if same_dir "${SRC_DIR}" "${INSTALL_DIR}"; then
+        log "源码目录即安装目录，前端产物已在 ${INSTALL_DIR}/frontend/dist"
+        return 0
+    fi
+
+    log "复制前端构建产物到 ${INSTALL_DIR}/frontend/dist ..."
+    rm -rf "${INSTALL_DIR}/frontend/dist"
+    cp -a "${dist_src}" "${INSTALL_DIR}/frontend/dist"
 }
 
 # 挑选一个 >=3.8 的 Python 解释器（FastAPI/Pydantic 2 的最低要求）
