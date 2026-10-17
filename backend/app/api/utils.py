@@ -52,9 +52,22 @@ def _bearer_token(authorization: str) -> str:
     return authorization.removeprefix("Bearer").strip()
 
 
+AGENT_TOKEN_PLACEHOLDER = "change-me-agent-token"
+
+
 async def require_agent_token(x_agent_token: str = Header(default="")) -> None:
-    """校验 Agent 上报令牌（与后台登录账号相互独立）。"""
-    if settings.agent_token and not hmac.compare_digest(x_agent_token or "", settings.agent_token):
+    """校验 Agent 上报令牌（与后台登录账号相互独立）。
+
+    安全默认：令牌未配置或仍是示例占位值时**拒绝**上报，而不是放行，
+    避免“忘了配 AGENT_TOKEN”直接变成人人可写日志。
+    """
+    configured = (settings.agent_token or "").strip()
+    if not configured or configured == AGENT_TOKEN_PLACEHOLDER:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="未配置 AGENT_TOKEN，采集接口已拒绝上报；请在后台或 .env 中设置采集令牌",
+        )
+    if not hmac.compare_digest(x_agent_token or "", configured):
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Agent 令牌无效")
 
 

@@ -1,6 +1,7 @@
 /** 日志上传弹窗：选择单个日志文件提交后端解析，并在同一弹窗内展示解析结果与命中规则预览。 */
 import { useState } from 'react';
 import {
+  Alert,
   Button,
   Descriptions,
   Form,
@@ -194,10 +195,25 @@ export default function UploadLogModal({ open, onClose, onSuccess }: UploadLogMo
             </Descriptions.Item>
             <Descriptions.Item label="总行数">{result.total_lines}</Descriptions.Item>
             <Descriptions.Item label="入库条数">{result.accepted}</Descriptions.Item>
-            <Descriptions.Item label="跳过条数" span={2}>
+            <Descriptions.Item label="跳过条数" span={result.truncated ? 1 : 2}>
               {result.skipped}
             </Descriptions.Item>
+            {result.truncated ? (
+              <Descriptions.Item label="超限丢弃">
+                <Typography.Text type="danger">{result.dropped_lines}</Typography.Text>
+              </Descriptions.Item>
+            ) : null}
           </Descriptions>
+
+          {result.truncated ? (
+            <Alert
+              type="warning"
+              showIcon
+              style={{ marginTop: 12 }}
+              message={`文件行数超过 MAX_UPLOAD_LINES，尾部 ${result.dropped_lines} 行未解析入库`}
+              description="如需完整入库，请拆分文件后分批上传，或调大后台的「单文件最大解析行数」。"
+            />
+          ) : null}
 
           {result.alerts > 0 ? (
             <Typography.Paragraph style={{ marginTop: 12 }}>

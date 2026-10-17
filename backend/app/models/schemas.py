@@ -4,7 +4,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 Severity = Literal["low", "medium", "high", "critical"]
 AlertStatus = Literal["open", "acknowledged", "closed"]
@@ -323,6 +323,9 @@ class UploadResult(BaseModel):
     accepted: int
     skipped: int
     alerts: int
+    # 是否因超过 max_upload_lines 而丢弃了尾部内容（为 True 时 dropped_lines > 0）
+    truncated: bool = False
+    dropped_lines: int = 0
     preview: list[UploadPreviewItem] = Field(default_factory=list)
 
 
@@ -359,3 +362,83 @@ class BulkLogDelete(BaseModel):
     """批量删除日志入参：按日志 ID 列表删除。"""
 
     ids: list[str] = Field(default_factory=list)
+
+
+# ---------------------------------------------------------------- AI 分析
+
+
+class AIProviderItem(BaseModel):
+    """可选的大模型服务商预设，供前端下拉选择。"""
+
+    key: str
+    label: str
+    base_url: str
+    model: str
+    protocol: str
+
+
+class AIConfigUpdate(BaseModel):
+    """AI 配置增量更新：只提交要改的字段，未提交的保持原值。"""
+
+    model_config = ConfigDict(protected_namespaces=())
+
+    enabled: bool | None = None
+    provider: str | None = None
+    base_url: str | None = None
+    model: str | None = None
+    # None 表示「不修改密钥」；空字符串表示「清空密钥」
+    api_key: str | None = None
+    temperature: float | None = Field(default=None, ge=0.0, le=2.0)
+    max_tokens: int | None = Field(default=None, ge=64, le=32000)
+    timeout_seconds: int | None = Field(default=None, ge=5, le=600)
+    max_sample_events: int | None = Field(default=None, ge=0, le=50)
+    system_prompt: str | None = None
+
+
+class AIConfigOut(BaseModel):
+    """AI 配置对外输出：密钥只回掩码，不回明文。"""
+
+    model_config = ConfigDict(protected_namespaces=())
+
+    enabled: bool
+    provider: str
+    provider_label: str
+    base_url: str
+    model: str
+    api_key: str
+    api_key_set: bool
+    temperature: float
+    max_tokens: int
+    timeout_seconds: int
+    max_sample_events: int
+    system_prompt: str
+    effective_base_url: str
+    effective_model: str
+    protocol: str
+    ready: bool
+
+
+class AITestRequest(BaseModel):
+    """测试连通性入参：可携带尚未保存的配置。"""
+
+    model_config = ConfigDict(protected_namespaces=())
+
+    provider: str | None = None
+    base_url: str | None = None
+    model: str | None = None
+    api_key: str | None = None
+    timeout_seconds: int | None = Field(default=None, ge=5, le=600)
+
+
+class AIAnalysisResult(BaseModel):
+    """一次 AI 告警分析的返回结构。"""
+
+    model_config = ConfigDict(protected_namespaces=())
+
+    alert_id: str
+    model: str
+    content: str
+    created_at: str
+    operator: str = ""
+    cached: bool = False
+

@@ -25,7 +25,8 @@ class Settings(BaseSettings):
     frontend_dist: str = ""
 
     # ---------- 管理后台账号与登录 ----------
-    # 首次启动时创建的管理员账号；初始密码取 admin_password，未配置时默认 admin123（首次登录强制修改）
+    # 首次启动时创建的管理员账号；初始密码取 admin_password，
+    # 未配置时随机生成并在启动日志中打印一次（首次登录强制修改）
     admin_username: str = "admin"
     admin_password: str = ""
     # JWT 签名密钥：留空则在首次启动时随机生成并持久化到系统库
@@ -50,6 +51,11 @@ class Settings(BaseSettings):
     # ---------- 规则 ----------
     rules_dir: str = "rules"
     rules_reload_interval: int = 60
+
+    # ---------- 时间处理 ----------
+    # 无时区信息的日志时间按该时区解释；规则 time_window 也按该时区判断。
+    # 必须与日志产生主机的本地时区一致，否则时段类规则（如非工作时间登录）会反转。
+    local_timezone: str = "Asia/Shanghai"
 
     # ---------- 文件上传 ----------
     # 单文件上传大小上限（MB）；Windows .evtx 安全日志通常较大，默认放宽到 200MB

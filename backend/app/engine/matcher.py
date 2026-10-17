@@ -8,20 +8,28 @@ from datetime import datetime, time, timedelta, timezone
 from typing import Any
 from zoneinfo import ZoneInfo
 
+from app.config import settings
+from app.engine.aggregator import DEFAULT_GROUP_FIELDS
 from app.models.schemas import LogEvent, Rule, RuleCondition
 
 logger = logging.getLogger(__name__)
 
 
-def _resolve_local_tz(tz_name: str = "Asia/Shanghai"):
+def _resolve_local_tz(*tz_names: str):
     """获取本地时区对象，系统缺少时区数据库时退化为固定 UTC+8。"""
-    try:
-        return ZoneInfo(tz_name)
-    except Exception:  # noqa: BLE001 - 精简镜像/Windows 可能缺少 tzdata
-        return timezone(timedelta(hours=8))
+    for tz_name in tz_names:
+        if not tz_name:
+            continue
+        try:
+            return ZoneInfo(tz_name)
+        except Exception:  # noqa: BLE001 - 精简镜像/Windows 可能缺少 tzdata
+            logger.warning("时区 %s 不可用，尝试下一个候选时区", tz_name)
+    return timezone(timedelta(hours=8))
 
 
-LOCAL_TZ = _resolve_local_tz()
+# 事件时间窗与 naive 时间戳统一使用该时区（可用 LOCAL_TIMEZONE 覆盖），
+# 避免“解析按 UTC、时段判断按上海”造成的时段规则反转。
+LOCAL_TZ = _resolve_local_tz(getattr(settings, "local_timezone", ""), "Asia/Shanghai")
 
 
 @dataclass
@@ -32,6 +40,7 @@ class RuleHit:
     event: LogEvent
     groups: dict[str, str] = field(default_factory=dict)  # 分组键值，如 {"src_ip": "1.2.3.4"}
     extracted: dict[str, str] = field(default_factory=dict)  # 正则命名分组提取的字段
+    group_key: str = "default"  # 聚合分组键（只由规则声明的 group_by 字段决定）
 
 
 class RuleEngine:
@@ -72,11 +81,6 @@ class RuleEngine:
         for idx, rule in enumerate(self._rules):
             if not self._log_type_match(rule, event):
                 continue
-            if rule.type == "first_seen":
-                hit = self._match_rule(idx, rule, event)
-                if hit:
-                    hits.append(hit)
-                continue
             hit = self._match_rule(idx, rule, event)
             if hit:
                 hits.append(hit)
@@ -112,7 +116,10 @@ class RuleEngine:
             return None
 
         groups = {key: str(value) for key, value in extracted.items() if value}
-        return RuleHit(rule=rule, event=event, groups=groups, extracted=extracted)
+        group_key = _build_group_key(rule, event, extracted)
+        return RuleHit(
+            rule=rule, event=event, groups=groups, extracted=extracted, group_key=group_key
+        )
 
     def _match_condition(
         self,
@@ -150,16 +157,40 @@ class RuleEngine:
 
     @staticmethod
     def _in_time_window(rule: Rule, event: LogEvent) -> bool:
-        """判断事件时间是否落在规则声明的时间窗内/外。"""
+        """判断事件时间是否落在规则声明的时间窗内/外。
+
+        时间窗格式非法时返回 True（不因一条坏规则丢掉整批日志），并记录告警。
+        """
         window = rule.time_window
         if window is None:
             return True
+        try:
+            start = time.fromisoformat(window.start)
+            end = time.fromisoformat(window.end)
+        except ValueError as exc:
+            logger.error("规则 %s 的 time_window 格式非法（%s~%s）: %s", rule.id, window.start, window.end, exc)
+            return True
         local_dt = event.timestamp.astimezone(LOCAL_TZ)
-        start = time.fromisoformat(window.start)
-        end = time.fromisoformat(window.end)
         current = local_dt.time()
         inside = start <= current <= end if start <= end else (current >= start or current <= end)
         return inside if window.mode == "inside" else not inside
+
+
+def _build_group_key(rule: Rule, event: LogEvent, extracted: dict[str, str]) -> str:
+    """构造聚合分组键。
+
+    只使用规则 ``group_by`` 声明的字段（默认 src_ip），字段值直接从事件与正则
+    提取结果中读取。正则命名分组不得参与分组键，否则用户名轮换的攻击会永远
+    达不到阈值。
+    """
+    fields = (rule.threshold.group_by if rule.threshold else None) or DEFAULT_GROUP_FIELDS
+    parts: list[str] = []
+    for name in fields:
+        value = get_field_value(event, name, extracted)
+        if value is None or value == "":
+            value = "-"
+        parts.append(f"{name}={value}")
+    return "|".join(parts) or "default"
 
 
 def get_field_value(event: LogEvent, field_name: str, extracted: dict[str, str] | None = None) -> Any:
@@ -170,8 +201,8 @@ def get_field_value(event: LogEvent, field_name: str, extracted: dict[str, str] 
     for part in field_name.split("."):
         value = getattr(value, part, None) if not isinstance(value, dict) else value.get(part)
         if value is None:
-            return None
-    if field_name == "url" and not value:
+            break
+    if not value and field_name == "url":
         return event.url or event.path
     return value
 

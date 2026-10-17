@@ -428,16 +428,19 @@ export interface UploadResult {
   total_lines: number;
   /** 成功解析入库的条数 */
   accepted: number;
-  /** 跳过的条数（空行、超限、解析失败等） */
+  /** 跳过的条数（空行、解析失败） */
   skipped: number;
+  /** 是否因超出 MAX_UPLOAD_LINES 而丢弃了文件尾部的行 */
+  truncated: boolean;
+  /** 因超出行数上限被丢弃的行数 */
+  dropped_lines: number;
   /** 本次新产生的告警数 */
   alerts: number;
   /** 前若干条解析结果预览 */
   preview: UploadPreviewItem[];
 }
 
-/** 上传批次条目（按文件批次管理，用于展示与删除本批日志） */
-export interface UploadBatchItem {
+/** 上传批次条目（按文件批次管理，用于展示与删除本批日志） */export interface UploadBatchItem {
   batch_id: string;
   filename?: string | null;
   host?: string | null;
@@ -484,4 +487,77 @@ export interface LogQuery {
   order?: 'asc' | 'desc';
   page?: number;
   size?: number;
+}
+
+// ---------------------------------------------------------------- AI 分析
+
+/** 大模型服务商预设 */
+export interface AIProvider {
+  key: string;
+  label: string;
+  base_url: string;
+  model: string;
+  protocol: string;
+}
+
+/** AI 分析配置（api_key 为掩码值，绝不回明文） */
+export interface AIConfig {
+  enabled: boolean;
+  provider: string;
+  provider_label: string;
+  base_url: string;
+  model: string;
+  /** 掩码后的密钥，例如 sk-****abcd；未配置时为空串 */
+  api_key: string;
+  /** 是否已配置密钥（用于判断能否直接使用以及是否要重新填写） */
+  api_key_set: boolean;
+  temperature: number;
+  max_tokens: number;
+  timeout_seconds: number;
+  max_sample_events: number;
+  system_prompt: string;
+  effective_base_url: string;
+  effective_model: string;
+  protocol: string;
+  /** 配置是否完整且已启用，可直接分析 */
+  ready: boolean;
+}
+
+/** AI 配置读取响应 */
+export interface AIConfigResponse {
+  config: AIConfig;
+  providers: AIProvider[];
+}
+
+/** AI 配置保存响应 */
+export interface AIConfigSaveResponse {
+  message: string;
+  config: AIConfig;
+}
+
+/** 连通性测试结果 */
+export interface AITestResponse {
+  ok: boolean;
+  elapsed_seconds: number;
+  model: string;
+  reply: string;
+  message: string;
+}
+
+/** 一次告警的 AI 研判结果 */
+export interface AIAnalysisResult {
+  alert_id: string;
+  model: string;
+  content: string;
+  created_at: string;
+  operator: string;
+  /** true 表示复用了 10 分钟内的历史结果而未重新调用模型 */
+  cached: boolean;
+}
+
+/** 某条告警的研判历史 */
+export interface AIAnalysisHistory {
+  alert_id: string;
+  latest: Omit<AIAnalysisResult, 'alert_id' | 'cached'> | null;
+  history: Omit<AIAnalysisResult, 'alert_id' | 'cached'>[];
 }

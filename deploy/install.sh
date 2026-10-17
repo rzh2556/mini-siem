@@ -143,7 +143,12 @@ write_env() {
     fi
 
     log "生成配置文件 ${INSTALL_DIR}/.env ..."
-    cat > "${INSTALL_DIR}/.env" <<EOF
+    # 先写临时文件再以 0600 安装，避免采集令牌被同机其它用户读到。
+    # 注意 heredoc 会展开 ${token}，令牌中若含 $ 或反引号会破坏文件内容，
+    # 因此默认生成方式限定为十六进制串；自定义令牌请只用字母数字。
+    local env_tmp
+    env_tmp="$(mktemp)"
+    cat > "${env_tmp}" <<EOF
 # ===== Mini SIEM 低负载（SQLite 单进程）配置 =====
 
 # ---- 存储后端：sqlite 零依赖；elasticsearch 需另装 ES ----
@@ -170,7 +175,8 @@ API_TOKEN=
 
 # ---- 管理后台登录 ----
 ADMIN_USERNAME=admin
-# 首次启动后请尽快用 admin123 登录并修改密码；也可直接在此指定初始密码
+# 初始密码：留空则由后端随机生成并在启动日志中打印一次（推荐）；
+# 也可在此指定自己的初始密码，首次登录均会被强制要求修改
 ADMIN_PASSWORD=
 JWT_SECRET=
 TOKEN_EXPIRE_HOURS=12
@@ -178,6 +184,11 @@ TOKEN_EXPIRE_HOURS=12
 # ---- GeoIP（有 mmdb 就填绝对路径，留空则跳过离线解析）----
 GEOIP_DB_PATH=
 GEOIP_ONLINE_FALLBACK=true
+# 离线库加载成功时是否跳过在线解析（开启可避免上传日志时逐个 IP 联网造成卡顿）
+GEOIP_OFFLINE_ONLY=false
+
+# ---- 时间处理（必须与日志来源主机时区一致，否则时段规则会反向误判）----
+LOCAL_TIMEZONE=Asia/Shanghai
 
 # ---- 告警降噪 ----
 ALERT_COOLDOWN=300
@@ -187,8 +198,11 @@ IGNORE_INTERNAL_SRC=false
 
 # ---- 其他 ----
 LOG_LEVEL=INFO
+# 生产环境建议改为控制台实际访问地址，例如 http://192.168.1.10
 CORS_ORIGINS=*
 EOF
+    install -m 600 "${env_tmp}" "${INSTALL_DIR}/.env"
+    rm -f "${env_tmp}"
 }
 
 # 安装并启动 systemd 服务
@@ -234,7 +248,8 @@ main() {
 
     log "部署完成！"
     echo "  访问地址 ： http://<服务器IP>:${SERVICE_PORT}/"
-    echo "  登录账号 ： admin / admin123（首次登录强制修改密码）"
+    echo "  登录账号 ： admin（初始密码在服务启动日志中，仅打印一次）"
+    echo "            查看命令：journalctl -u mini-siem -n 30 | grep 初始密码"
     echo "  采集令牌 ： 见 ${INSTALL_DIR}/.env 中的 AGENT_TOKEN"
     echo "  查看状态 ： systemctl status mini-siem"
     echo "  查看日志 ： journalctl -u mini-siem -f"

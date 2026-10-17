@@ -191,7 +191,8 @@ export default function Login() {
               登录
             </Button>
             <Typography.Paragraph type="secondary" style={{ fontSize: 12, marginTop: 12, marginBottom: 0 }}>
-              初始账号 admin，初始密码 admin123（首次登录需修改）；忘记密码可在服务器执行
+              初始账号 admin，初始密码在服务启动日志中随机生成并只打印一次（首次登录需修改）；
+              忘记密码可在服务器执行
               <Typography.Text code>python reset_admin.py</Typography.Text> 重置。
             </Typography.Paragraph>
           </Form>

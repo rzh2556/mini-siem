@@ -92,7 +92,7 @@ async def delete_rule(rule_id: str) -> dict[str, bool]:
     return {"deleted": True}
 
 
-@router.patch("/{rule_id}", summary="调整规则配置")
+@router.patch("/{rule_id}", summary="调整规则配置", dependencies=[Depends(require_admin)])
 async def update_rule(rule_id: str, payload: RuleUpdate) -> dict[str, Any]:
     """在线启停规则、调整等级或阈值，并立即生效。"""
     rule = state.loader.update(rule_id, payload.enabled, payload.severity, payload.threshold)
@@ -102,7 +102,7 @@ async def update_rule(rule_id: str, payload: RuleUpdate) -> dict[str, Any]:
     return _rule_payload(rule)
 
 
-@router.post("/reload", summary="重新加载规则")
+@router.post("/reload", summary="重新加载规则", dependencies=[Depends(require_admin)])
 async def reload_rules() -> dict[str, int]:
     """从磁盘重新加载规则文件（修改 YAML 后无需重启服务）。"""
     count = state.pipeline.reload_rules()

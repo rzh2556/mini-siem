@@ -94,11 +94,14 @@ class AlertAggregator:
 
     @staticmethod
     def build_group_key(rule: Rule, groups: dict[str, str]) -> str:
-        """构造分组键，用于判断两次命中是否属于同一类事件。"""
+        """构造分组键（仅按 group_by 声明字段）。
+
+        保留此方法供外部调用；规则引擎命中时已用 ``RuleHit.group_key`` 计算好，
+        不再把正则提取出的额外字段拼进分组键。
+        """
         fields = (rule.threshold.group_by if rule.threshold else None) or DEFAULT_GROUP_FIELDS
         parts = [f"{f}={groups.get(f, '-')}" for f in fields]
-        extra = [f"{k}={v}" for k, v in sorted(groups.items()) if k not in fields]
-        return "|".join(parts + extra) or "default"
+        return "|".join(parts) or "default"
 
     def active_alert_id(self, rule_id: str, group_key: str, now: datetime) -> str | None:
         """查询冷却窗口内是否已有同组告警，有则返回其 ID（供聚合合并使用）。"""
@@ -120,15 +123,25 @@ class AlertAggregator:
         sample: AlertSample,
         timestamp: datetime,
         geo: dict[str, Any] | None,
+        observed_at: datetime | None = None,
     ) -> tuple[str, bool]:
-        """创建新告警或合并到冷却窗口内的已有告警，返回 (告警ID, 是否新建)。"""
-        now = timestamp if timestamp.tzinfo else timestamp.replace(tzinfo=timezone.utc)
+        """创建新告警或合并到冷却窗口内的已有告警，返回 (告警ID, 是否新建)。
+
+        两种时间语义必须分开：
+        - ``timestamp``（事件时间）用于告警的 first_seen/last_seen 与展示，跨批次补传也正确；
+        - ``observed_at``（处理时刻）用于冷却判定与过期续期，决定"多久之前刚告警过"。
+
+        若用事件时间做冷却，攻击者只要把日志时间戳写成未来，就能让该分组永久处于冷却
+        窗口内（真实攻击被静默丢弃）；写成很久以前则冷却立即失效、告警刷屏。
+        """
+        event_time = timestamp if timestamp.tzinfo else timestamp.replace(tzinfo=timezone.utc)
+        now = observed_at or datetime.now(timezone.utc)
         existing = self.active_alert_id(rule.id, group_key, now)
         cooldown = self.cooldown_for(rule)
 
         if existing:
             await storage.increment_alert(
-                existing, count=1, last_seen=now, sample=sample.model_dump(mode="json")
+                existing, count=1, last_seen=event_time, sample=sample.model_dump(mode="json")
             )
             self._active[(rule.id, group_key)] = {
                 "id": existing,
@@ -141,8 +154,8 @@ class AlertAggregator:
             rule_name=rule.name,
             severity=rule.severity,
             status="open",
-            first_seen=now,
-            last_seen=now,
+            first_seen=event_time,
+            last_seen=event_time,
             count=1,
             group_key=group_key,
             src_ip=fields.get("src_ip"),

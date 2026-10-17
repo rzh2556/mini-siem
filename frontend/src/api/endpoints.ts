@@ -1,6 +1,11 @@
 /** 后端 API 调用封装：按业务域组织，返回强类型结果。 */
 import client from './client';
 import type {
+  AIAnalysisHistory,
+  AIAnalysisResult,
+  AIConfigResponse,
+  AIConfigSaveResponse,
+  AITestResponse,
   Alert,
   AlertQuery,
   AlertStatus,
@@ -284,5 +289,79 @@ export async function uploadLogFile(
       onProgress(Math.round((event.loaded / event.total) * 100));
     },
   });
+  return data;
+}
+
+// ---------------------------------------------------------------- AI 分析
+
+/** 获取 AI 分析配置与可选服务商列表。 */
+export async function fetchAIConfig(): Promise<AIConfigResponse> {
+  const { data } = await client.get<AIConfigResponse>('/admin/ai');
+  return data;
+}
+
+/** 保存 AI 分析配置（api_key 传空串表示清空，不传表示保持原值）。 */
+export async function saveAIConfig(
+  payload: Partial<{
+    enabled: boolean;
+    provider: string;
+    base_url: string;
+    model: string;
+    api_key: string;
+    temperature: number;
+    max_tokens: number;
+    timeout_seconds: number;
+    max_sample_events: number;
+    system_prompt: string;
+  }>,
+): Promise<AIConfigSaveResponse> {
+  const { data } = await client.put<AIConfigSaveResponse>('/admin/ai', payload);
+  return data;
+}
+
+/** 测试 AI 接口连通性（可用尚未保存的表单值）。 */
+export async function testAIConfig(
+  payload: Partial<{
+    provider: string;
+    base_url: string;
+    model: string;
+    api_key: string;
+    timeout_seconds: number;
+  }> = {},
+): Promise<AITestResponse> {
+  const { data } = await client.post<AITestResponse>('/admin/ai/test', payload, {
+    timeout: 120000,
+  });
+  return data;
+}
+
+/** 清空 AI 配置（含密钥）与历史分析结果。 */
+export async function resetAIConfig(): Promise<AIConfigSaveResponse> {
+  const { data } = await client.delete<AIConfigSaveResponse>('/admin/ai');
+  return data;
+}
+
+/** 用 AI 分析指定的「这一条」告警；force=true 时忽略 10 分钟缓存重新分析。 */
+export async function analyzeAlert(
+  alertId: string,
+  force = false,
+): Promise<AIAnalysisResult> {
+  const { data } = await client.post<AIAnalysisResult>(
+    `/alerts/${alertId}/analyze`,
+    null,
+    { params: { force }, timeout: 180000 },
+  );
+  return data;
+}
+
+/** 查询某条告警的历史 AI 研判（不触发新的模型调用）。 */
+export async function fetchAlertAnalysis(alertId: string): Promise<AIAnalysisHistory> {
+  const { data } = await client.get<AIAnalysisHistory>(`/alerts/${alertId}/analysis`);
+  return data;
+}
+
+/** 删除某条告警的全部 AI 研判记录。 */
+export async function deleteAlertAnalysis(alertId: string): Promise<DeleteResult> {
+  const { data } = await client.delete<DeleteResult>(`/alerts/${alertId}/analysis`);
   return data;
 }

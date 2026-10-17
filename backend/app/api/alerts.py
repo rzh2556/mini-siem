@@ -1,16 +1,30 @@
-"""告警管理接口：查询、详情、状态流转、批量处理。"""
+"""告警管理接口：查询、详情、状态流转、批量处理，以及单条告警的 AI 研判。"""
 from __future__ import annotations
 
-from datetime import datetime, timezone
+import logging
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 
-from app.api.utils import parse_page, parse_time, require_api_token, time_range_filter
+from app.api.utils import (
+    parse_page,
+    parse_time,
+    require_admin,
+    require_api_token,
+    time_range_filter,
+)
+from app.engine import ai
 from app.models.schemas import AlertUpdate, BulkAlertUpdate, SearchResult
 from app.state import state
 
+logger = logging.getLogger(__name__)
+
 router = APIRouter(prefix="/alerts", tags=["告警"], dependencies=[Depends(require_api_token)])
+
+# 重复点击「AI 分析」时，多久以内的结果直接复用（秒）
+ANALYSIS_CACHE_SECONDS = 600
+
 
 
 @router.get("", response_model=SearchResult, summary="查询告警列表")
@@ -74,7 +88,7 @@ async def get_alert(alert_id: str) -> dict[str, Any]:
     return alert
 
 
-@router.patch("/{alert_id}", summary="更新告警状态")
+@router.patch("/{alert_id}", summary="更新告警状态", dependencies=[Depends(require_admin)])
 async def update_alert(alert_id: str, payload: AlertUpdate) -> dict[str, Any]:
     """更新告警处理状态与备注（open/acknowledged/closed）。"""
     patch: dict[str, Any] = {"updated_at": datetime.now(timezone.utc).isoformat()}
@@ -87,9 +101,9 @@ async def update_alert(alert_id: str, payload: AlertUpdate) -> dict[str, Any]:
     return await state.storage.get_doc(state.storage.alert_index, alert_id)
 
 
-@router.post("/bulk", summary="批量更新告警状态")
+@router.post("/bulk", summary="批量更新告警状态", dependencies=[Depends(require_admin)])
 async def bulk_update(payload: BulkAlertUpdate) -> dict[str, Any]:
-    """批量修改告警状态，用于一键处理同类告警。"""
+    """批量修改告警状态，用于一键处理同类告警（id 列表由存储层分块处理）。"""
     query = {"terms": {"_id": payload.ids}}
     script = {
         "source": "ctx._source.status = params.status; ctx._source.updated_at = params.now;",
@@ -98,3 +112,100 @@ async def bulk_update(payload: BulkAlertUpdate) -> dict[str, Any]:
     }
     updated = await state.storage.update_by_query(state.storage.alert_index, query, script)
     return {"updated": updated}
+
+
+# ---------------------------------------------------------------- AI 研判
+
+
+def _ai_ready() -> ai.AIConfig:
+    """取出可用的 AI 配置，未启用或信息不全时抛出可直接展示的错误。"""
+    if state.system is None:
+        raise HTTPException(status_code=503, detail="系统尚未初始化完成，请稍后重试")
+    config = state.ai if state.ai is not None else ai.load_config(state.system)
+    state.ai = config
+    if not config.enabled:
+        raise HTTPException(
+            status_code=400, detail="AI 分析功能未启用，请到「系统设置 → AI 分析」中配置并开启"
+        )
+    if not config.effective_base_url or not config.effective_model:
+        raise HTTPException(status_code=400, detail="AI 配置不完整，请填写接口地址与模型名称")
+    if not config.api_key and config.provider != "ollama":
+        raise HTTPException(status_code=400, detail="AI 配置缺少 API Key，请到「系统设置 → AI 分析」中填写")
+    return config
+
+
+async def _load_alert(alert_id: str) -> dict[str, Any]:
+    """读取告警文档，不存在时 404。"""
+    alert = await state.storage.get_doc(state.storage.alert_index, alert_id)
+    if not alert:
+        raise HTTPException(status_code=404, detail="告警不存在")
+    return alert
+
+
+@router.get("/{alert_id}/analysis", summary="查看该告警的历史 AI 研判")
+async def get_analysis(alert_id: str, limit: int = Query(default=5, ge=1, le=20)) -> dict[str, Any]:
+    """返回某条告警最近一次的研判结果与历史记录（不会触发新的模型调用）。"""
+    if state.system is None:
+        raise HTTPException(status_code=503, detail="系统尚未初始化完成，请稍后重试")
+    await _load_alert(alert_id)
+    history = state.system.analysis_history(alert_id, limit)
+    return {"alert_id": alert_id, "latest": history[0] if history else None, "history": history}
+
+
+@router.post(
+    "/{alert_id}/analyze",
+    summary="用 AI 分析这一条告警",
+    dependencies=[Depends(require_admin)],
+)
+async def analyze_alert(
+    alert_id: str,
+    force: bool = Query(default=False, description="忽略缓存，强制重新分析"),
+    operator: str = Depends(require_admin),
+) -> dict[str, Any]:
+    """把「这一条告警」连同有限条日志样本发给大模型，返回研判结论。
+
+    只分析当前告警，不会把其它告警或整库日志发送出去；结果会落库以便复查。
+    默认 10 分钟内重复点击直接复用上次结果（force=true 可跳过缓存）。
+    """
+    config = _ai_ready()
+    alert = await _load_alert(alert_id)
+
+    assert state.system is not None
+    if not force:
+        cached = state.system.latest_analysis(alert_id)
+        if cached:
+            try:
+                created = datetime.fromisoformat(cached["created_at"])
+            except (TypeError, ValueError):
+                created = None
+            if created and datetime.now(timezone.utc) - created < timedelta(seconds=ANALYSIS_CACHE_SECONDS):
+                return {**cached, "alert_id": alert_id, "cached": True}
+
+    prompt = ai.build_prompt(alert, config)
+    gate = state.ai_gate or ai.AnalysisGate()
+    state.ai_gate = gate
+    try:
+        async with gate:
+            content = await ai.complete(config, prompt)
+    except ai.AIError as exc:
+        logger.warning("AI 分析告警 %s 失败：%s", alert_id, exc)
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+
+    saved = state.system.store_analysis(alert_id, config.effective_model, operator, content)
+    logger.info("AI 分析完成：告警=%s 模型=%s", alert_id, config.effective_model)
+    return {**saved, "alert_id": alert_id, "cached": False}
+
+
+@router.delete(
+    "/{alert_id}/analysis",
+    summary="删除该告警的 AI 研判记录",
+    dependencies=[Depends(require_admin)],
+)
+async def delete_analysis(alert_id: str) -> dict[str, Any]:
+    """删除某条告警的全部 AI 研判记录。"""
+    if state.system is None:
+        raise HTTPException(status_code=503, detail="系统尚未初始化完成，请稍后重试")
+    removed = state.system.purge_analyses(alert_id)
+    return {"deleted": removed}
+
+

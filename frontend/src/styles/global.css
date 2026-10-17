@@ -281,6 +281,35 @@ body {
   margin-bottom: 6px;
 }
 
+/* ---------- AI 研判结果 ---------- */
+
+.ai-analysis {
+  width: 100%;
+  border: 1px solid var(--border-color);
+  border-radius: 4px;
+  padding: 10px 12px;
+  background-color: rgba(114, 46, 209, 0.06);
+}
+
+.ai-analysis__meta {
+  display: flex;
+  gap: 12px;
+  flex-wrap: wrap;
+  align-items: center;
+  font-size: 12px;
+  color: var(--text-secondary);
+  margin-bottom: 8px;
+}
+
+/* AI 输出为 Markdown 原文，放宽高度并保持等宽换行 */
+.ai-analysis__body {
+  max-height: 420px;
+  background-color: transparent;
+  border: none;
+  padding: 0;
+  color: var(--text-primary);
+}
+
 /* ---------- 表格与筛选 ---------- */
 
 .filter-bar {

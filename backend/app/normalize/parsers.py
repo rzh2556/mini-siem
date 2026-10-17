@@ -8,12 +8,27 @@
 from __future__ import annotations
 
 import re
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 from urllib.parse import unquote, urlsplit
+from zoneinfo import ZoneInfo
 
+from app.config import settings
 from app.models.schemas import LogEvent
 from app.utils.net import extract_ips, is_valid_ip
+
+
+def _resolve_local_tz():
+    """解析日志本地时区，缺少时区数据库时退化为固定 UTC+8。"""
+    try:
+        return ZoneInfo(settings.local_timezone)
+    except Exception:  # noqa: BLE001 - 精简镜像/Windows 可能缺少 tzdata
+        return timezone(timedelta(hours=8))
+
+
+# 无时区信息的日志时间按该时区解释（配置项 LOCAL_TIMEZONE，默认 Asia/Shanghai）。
+# 之前直接按 UTC 打标、又按上海时区判断时段，会把非工作时间登录规则整体反转。
+LOCAL_TZ = _resolve_local_tz()
 
 # ---------------- 正则定义 ----------------
 
@@ -108,8 +123,8 @@ def parse_ts(value: str) -> datetime:
             continue
         if dt.tzinfo is None:
             if "%Y" not in fmt:
-                dt = dt.replace(year=datetime.now().year)
-            dt = dt.replace(tzinfo=timezone.utc)
+                dt = dt.replace(year=datetime.now(LOCAL_TZ).year)
+            dt = dt.replace(tzinfo=LOCAL_TZ)
         return dt.astimezone(timezone.utc)
     return datetime.now(timezone.utc)
 

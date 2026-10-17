@@ -62,6 +62,8 @@ services:
       - SYSTEM_DB_PATH=/app/data/system.db
       - RULES_DIR=/app/rules
       - RULES_RELOAD_INTERVAL=${RULES_RELOAD_INTERVAL:-60}
+      # 朴素时间戳与规则 time_window 按此时区解释，需与日志来源主机时区一致
+      - LOCAL_TIMEZONE=${LOCAL_TIMEZONE:-Asia/Shanghai}
       - MAX_UPLOAD_MB=${MAX_UPLOAD_MB:-200}
       - MAX_UPLOAD_LINES=${MAX_UPLOAD_LINES:-200000}
       - GEOIP_DB_PATH=${GEOIP_DB_PATH:-/app/geoip/GeoLite2-City.mmdb}

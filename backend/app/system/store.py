@@ -55,6 +55,15 @@ CREATE TABLE IF NOT EXISTS kv (
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS ai_analyses (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    alert_id   TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    model      TEXT NOT NULL,
+    operator   TEXT NOT NULL,
+    content    TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_ai_analyses_alert ON ai_analyses (alert_id, id DESC);
 """
 
 
@@ -81,6 +90,28 @@ def verify_password(password: str, stored: str) -> bool:
         return False
 
 
+DUMMY_PASSWORD_SALT = "00000000000000000000000000000000"
+_dummy_hash_cache: str | None = None
+
+
+def verify_dummy_password(password: str) -> None:
+    """对不存在的账号也执行一次等价的 PBKDF2 计算，抹平“用户是否存在”的计时差异。
+
+    否则登录接口的响应时间可以区分“用户不存在”（无 KDF）与“密码错误”（有 KDF），
+    攻击者可据此枚举管理员用户名。惰性计算并缓存，避免导入期阻塞。
+    """
+    global _dummy_hash_cache
+    if _dummy_hash_cache is None:
+        digest = hashlib.pbkdf2_hmac(
+            "sha256",
+            b"dummy-password-for-timing-equalization",
+            bytes.fromhex(DUMMY_PASSWORD_SALT),
+            PBKDF2_ITERATIONS,
+        ).hex()
+        _dummy_hash_cache = f"pbkdf2_sha256${PBKDF2_ITERATIONS}${DUMMY_PASSWORD_SALT}${digest}"
+    verify_password(password, _dummy_hash_cache)
+
+
 class SystemStore:
     """系统库访问层：账号、键值配置的读写（线程安全的单连接）。"""
 
@@ -100,6 +131,62 @@ class SystemStore:
         """关闭数据库连接。"""
         with self._lock:
             self._conn.close()
+
+    # ---------------- AI 分析结果 ----------------
+
+    def store_analysis(
+        self, alert_id: str, model: str, operator: str, content: str, keep: int = 5
+    ) -> dict[str, Any]:
+        """保存一次 AI 分析结果，每条告警只保留最近 ``keep`` 条历史。"""
+        created_at = datetime.now(timezone.utc).isoformat()
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO ai_analyses (alert_id, created_at, model, operator, content) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (alert_id, created_at, model, operator, content),
+            )
+            self._conn.execute(
+                "DELETE FROM ai_analyses WHERE alert_id = ? AND id NOT IN ("
+                "  SELECT id FROM ai_analyses WHERE alert_id = ? ORDER BY id DESC LIMIT ?"
+                ")",
+                (alert_id, alert_id, keep),
+            )
+            self._conn.commit()
+        return {"model": model, "operator": operator, "content": content, "created_at": created_at}
+
+    def latest_analysis(self, alert_id: str) -> dict[str, Any] | None:
+        """读取某条告警最近一次的分析结果，没有则返回 None。"""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT created_at, model, operator, content FROM ai_analyses "
+                "WHERE alert_id = ? ORDER BY id DESC LIMIT 1",
+                (alert_id,),
+            ).fetchone()
+        return dict(row) if row else None
+
+    def analysis_history(self, alert_id: str, limit: int = 5) -> list[dict[str, Any]]:
+        """读取某条告警的历史分析（从新到旧）。"""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT created_at, model, operator, content FROM ai_analyses "
+                "WHERE alert_id = ? ORDER BY id DESC LIMIT ?",
+                (alert_id, limit),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def purge_analyses(self, alert_id: str) -> int:
+        """删除某条告警的全部分析记录，返回删除条数。"""
+        with self._lock:
+            cursor = self._conn.execute("DELETE FROM ai_analyses WHERE alert_id = ?", (alert_id,))
+            self._conn.commit()
+        return cursor.rowcount
+
+    def purge_all_analyses(self) -> int:
+        """删除全部分析记录（清空 AI 配置时一并调用），返回删除条数。"""
+        with self._lock:
+            cursor = self._conn.execute("DELETE FROM ai_analyses")
+            self._conn.commit()
+        return cursor.rowcount
 
     # ---------------- 管理员账号 ----------------
 
@@ -126,13 +213,19 @@ class SystemStore:
             return True
 
     def authenticate(self, username: str, password: str) -> dict[str, Any] | None:
-        """校验账号密码，成功返回用户信息字典，失败返回 None。"""
+        """校验账号密码，成功返回用户信息字典，失败返回 None。
+
+        账号不存在时也执行一次等价的 PBKDF2 计算，使失败路径的耗时一致。
+        """
         with self._lock:
             row = self._conn.execute(
                 "SELECT username, password_hash, must_change FROM users WHERE username = ?",
                 (username,),
             ).fetchone()
-        if not row or not verify_password(password, row["password_hash"]):
+        if not row:
+            verify_dummy_password(password)
+            return None
+        if not verify_password(password, row["password_hash"]):
             return None
         return {"username": row["username"], "must_change": bool(row["must_change"])}
 

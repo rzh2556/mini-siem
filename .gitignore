@@ -15,3 +15,5 @@ agent/state/
 .idea/
 .vscode/
 .DS_Store
+# 本地审计/验证用的临时工作目录，不随代码提交
+.audit-harness/

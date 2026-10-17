@@ -1,10 +1,14 @@
 """规则加载器：从 YAML 文件加载检测规则，支持热加载与在线开关。"""
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
+import os
+import tempfile
+import threading
 from pathlib import Path
-from typing import Any
+from typing import Any, get_args
 
 import yaml
 
@@ -15,6 +19,24 @@ logger = logging.getLogger(__name__)
 OVERRIDE_FILE = "_overrides.json"
 # 后台新增/编辑的自定义规则统一保存在该文件，与内置规则文件隔离
 MANAGED_FILE = "custom_managed.yml"
+# 合法等级集合（与模型 Literal 保持单一来源）
+SEVERITY_VALUES = set(get_args(Severity))
+
+
+def _atomic_write_text(path: Path, content: str) -> None:
+    """原子写文本：先写同目录临时文件再 replace，避免写到一半把规则文件截断。"""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(content)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_name, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp_name)
+        raise
 
 
 class RuleLoader:
@@ -28,6 +50,8 @@ class RuleLoader:
         # 后台管理的自定义规则 ID 集合，由自定义规则文件内容填充
         self.managed_ids: set[str] = set()
         self._signature: dict[str, float] = {}
+        # 规则文件与覆盖配置的写入锁：避免多请求并发写导致文件内容互相覆盖
+        self._write_lock = threading.RLock()
 
     # ---------------- 加载 ----------------
 
@@ -43,12 +67,17 @@ class RuleLoader:
             return {}
 
     def _save_overrides(self) -> None:
-        """把覆盖配置写回磁盘，保证重启后依然生效。"""
+        """把覆盖配置写回磁盘，保证重启后依然生效（原子写 + 加锁）。"""
         path = self.rules_dir / OVERRIDE_FILE
-        path.write_text(json.dumps(self.overrides, ensure_ascii=False, indent=2), encoding="utf-8")
+        payload = json.dumps(self.overrides, ensure_ascii=False, indent=2)
+        with self._write_lock:
+            _atomic_write_text(path, payload)
 
     def load(self) -> list[Rule]:
-        """重新扫描目录并加载全部规则，返回规则列表。"""
+        """重新扫描目录并加载全部规则，返回规则列表。
+
+        单个文件解析失败只影响该文件，其余文件照常生效（不会拖垮整个规则集）。
+        """
         rules: list[Rule] = []
         if not self.rules_dir.exists():
             logger.warning("规则目录不存在: %s", self.rules_dir)
@@ -57,7 +86,11 @@ class RuleLoader:
         self.managed_ids = set(self._read_managed_ids())
         for path in sorted(self.rules_dir.glob("*.y*ml")):
             for raw in self._read_rule_file(path):
-                rule = self._build_rule(raw, path)
+                try:
+                    rule = self._build_rule(raw, path)
+                except Exception as exc:  # noqa: BLE001 - 单条规则异常不影响其他规则
+                    logger.error("规则构建失败，已跳过 %s: %s", path.name, exc)
+                    continue
                 if rule:
                     rules.append(rule)
 
@@ -73,11 +106,17 @@ class RuleLoader:
             logger.error("规则文件解析失败 %s: %s", path.name, exc)
             return []
         if isinstance(content, dict) and "rules" in content:
-            return list(content["rules"])
+            raw_rules = content["rules"]
+            if not isinstance(raw_rules, list):
+                logger.error("规则文件 %s 的 rules 字段不是列表，已跳过该文件", path.name)
+                return []
+            return raw_rules
         if isinstance(content, dict):
             return [content]
         if isinstance(content, list):
             return content
+        if content is not None:
+            logger.error("规则文件 %s 顶层结构无法识别（%s），已跳过", path.name, type(content).__name__)
         return []
 
     def _build_rule(self, raw: dict[str, Any], path: Path) -> Rule | None:
@@ -95,10 +134,18 @@ class RuleLoader:
         if override:
             if "enabled" in override:
                 rule.enabled = bool(override["enabled"])
-            if override.get("severity"):
+            # severity 必须落在枚举内，否则聚合器会按“未知等级”处理（既不排序也无法筛选）
+            if override.get("severity") in SEVERITY_VALUES:
                 rule.severity = override["severity"]
+            elif override.get("severity"):
+                logger.warning(
+                    "规则 %s 的覆盖等级 %r 非法，已忽略", rule.id, override["severity"]
+                )
             if override.get("threshold"):
-                rule.threshold = ThresholdConfig(**override["threshold"])
+                try:
+                    rule.threshold = ThresholdConfig(**override["threshold"])
+                except Exception as exc:  # noqa: BLE001 - 覆盖配置损坏时退回规则文件定义
+                    logger.warning("规则 %s 的覆盖阈值非法，已忽略: %s", rule.id, exc)
         return rule
 
     # ---------------- 运行期调整 ----------------
@@ -123,19 +170,29 @@ class RuleLoader:
         return target
 
     def reload_if_changed(self) -> bool:
-        """检查规则目录是否有变化，有则重新加载（供后台定时任务调用）。"""
-        check = [Path(self.rules_dir).glob("*.y*ml")]
+        """检查规则目录是否有变化，有则重新加载（供后台定时任务调用）。
+
+        ``_signature`` 只在**加载成功之后**更新：否则一次解析失败会把签名提前
+        推平，之后 mtime 不再变化就永远不会重试（坏文件会一直停掉热加载）。
+        """
         current: dict[str, float] = {}
-        for pattern in check:
-            for path in pattern:
-                if path.name.startswith("_"):
-                    continue
+        for path in sorted(Path(self.rules_dir).glob("*.y*ml")):
+            if path.name.startswith("_"):
+                continue
+            try:
                 current[path.name] = path.stat().st_mtime
-        if current != self._signature:
-            self._signature = current
-            self.load()
+            except OSError:  # 文件刚好被删除/替换时忽略本轮
+                continue
+        if current == self._signature:
+            return False
+        previous_count = len(self.rules)
+        self.load()
+        if not self.rules and previous_count:
+            # 加载结果为空但此前有规则，多半是文件写坏了：不推进签名，下一轮继续重试
+            logger.error("规则热加载结果为空（此前 %s 条），保留旧签名以便重试", previous_count)
             return True
-        return False
+        self._signature = current
+        return True
 
     # ---------------- 后台自定义规则 ----------------
 
@@ -159,12 +216,13 @@ class RuleLoader:
         return rule_id in self.managed_ids
 
     def _write_managed(self, rules_data: list[dict[str, Any]]) -> None:
-        """把自定义规则列表写回 YAML 文件。"""
+        """把自定义规则列表写回 YAML 文件（原子写 + 加锁）。"""
         self.rules_dir.mkdir(parents=True, exist_ok=True)
         content = yaml.safe_dump(
             {"rules": rules_data}, allow_unicode=True, sort_keys=False, default_flow_style=False
         )
-        self._managed_path().write_text(content, encoding="utf-8")
+        with self._write_lock:
+            _atomic_write_text(self._managed_path(), content)
 
     def _drop_override(self, rule_id: str) -> None:
         """删除某条规则的运行期覆盖配置（自定义规则以文件内容为准）。"""
@@ -174,20 +232,21 @@ class RuleLoader:
 
     def upsert_managed(self, rule: Rule) -> Rule:
         """新增或更新一条自定义规则并立即重新加载，返回生效后的规则对象。"""
-        rules_data = self._read_managed_dicts()
-        # enabled_source 为运行期字段，不应写入 YAML
-        payload = rule.model_dump(by_alias=True, exclude={"enabled_source"})
-        replaced = False
-        for index, item in enumerate(rules_data):
-            if item.get("id") == rule.id:
-                rules_data[index] = payload
-                replaced = True
-                break
-        if not replaced:
-            rules_data.append(payload)
-        self._write_managed(rules_data)
-        self._drop_override(rule.id)
-        self.load()
+        with self._write_lock:
+            rules_data = self._read_managed_dicts()
+            # enabled_source 为运行期字段，不应写入 YAML
+            payload = rule.model_dump(by_alias=True, exclude={"enabled_source"})
+            replaced = False
+            for index, item in enumerate(rules_data):
+                if item.get("id") == rule.id:
+                    rules_data[index] = payload
+                    replaced = True
+                    break
+            if not replaced:
+                rules_data.append(payload)
+            self._write_managed(rules_data)
+            self._drop_override(rule.id)
+            self.load()
         target = next((r for r in self.rules if r.id == rule.id), None)
         if target is None:  # 理论上不会发生，刚写入就应能加载到
             raise ValueError(f"规则 {rule.id} 写入后加载失败")
@@ -195,31 +254,37 @@ class RuleLoader:
 
     def delete_managed(self, rule_id: str) -> bool:
         """删除一条自定义规则，返回是否实际删除。"""
-        rules_data = self._read_managed_dicts()
-        remaining = [item for item in rules_data if item.get("id") != rule_id]
-        if len(remaining) == len(rules_data):
-            return False
-        self._write_managed(remaining)
-        self._drop_override(rule_id)
-        self.load()
+        with self._write_lock:
+            rules_data = self._read_managed_dicts()
+            remaining = [item for item in rules_data if item.get("id") != rule_id]
+            if len(remaining) == len(rules_data):
+                return False
+            self._write_managed(remaining)
+            self._drop_override(rule_id)
+            self.load()
         return True
 
     def upsert_managed_batch(self, rules: list[Rule]) -> None:
-        """按 ID 批量新增/更新自定义规则，仅写盘并重载一次。"""
-        rules_data = self._read_managed_dicts()
-        index_by_id = {item.get("id"): index for index, item in enumerate(rules_data)}
-        for rule in rules:
-            payload = rule.model_dump(by_alias=True, exclude={"enabled_source"})
-            if rule.id in index_by_id:
-                rules_data[index_by_id[rule.id]] = payload
-            else:
-                index_by_id[rule.id] = len(rules_data)
-                rules_data.append(payload)
-        # 覆盖更新后以文件内容为准，统一清理这些规则的运行期覆盖配置
-        for rule in rules:
-            self._drop_override(rule.id)
-        self._write_managed(rules_data)
-        self.load()
+        """按 ID 批量新增/更新自定义规则，仅写盘并重载一次。
+
+        同时清理已被本次导入覆盖的旧拆分规则：否则 Sigma 规则的 DNF 拆分项
+        缩减后会留下不再更新的旧规则，造成重复告警。
+        """
+        with self._write_lock:
+            rules_data = self._read_managed_dicts()
+            index_by_id = {item.get("id"): index for index, item in enumerate(rules_data)}
+            for rule in rules:
+                payload = rule.model_dump(by_alias=True, exclude={"enabled_source"})
+                if rule.id in index_by_id:
+                    rules_data[index_by_id[rule.id]] = payload
+                else:
+                    index_by_id[rule.id] = len(rules_data)
+                    rules_data.append(payload)
+            # 覆盖更新后以文件内容为准，统一清理这些规则的运行期覆盖配置
+            for rule in rules:
+                self._drop_override(rule.id)
+            self._write_managed(rules_data)
+            self.load()
 
 
 def normalize_rule_dict(raw: dict[str, Any]) -> dict[str, Any]:

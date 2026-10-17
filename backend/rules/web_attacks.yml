@@ -56,13 +56,15 @@ rules:
     type: match
     log_types: [nginx, apache, unknown]
     tags: [attack.command_injection, T1059, owasp-a03]
+    # 说明：`;\s*(?:id|ls|cat)` 这类分隔符写法会命中 ?q=x;id=42 这种普通参数，
+    # 因此要求命令词后跟“参数分隔符/空白/结束”，并要求存在真实命令分隔语义。
     any_of:
       - field: query
-        regex: "(?:;(?:\\s*)(?:cat|ls|id|whoami|wget|curl|nc|bash|sh|powershell)\\b|\\|\\s*(?:cat|id|whoami|nc)\\b)"
+        regex: "(?:;[ \\t]*(?:cat|ls|id|whoami|wget|curl|nc|bash|sh|powershell)(?=[\\s;&|/]|$)(?!=)|\\|\\s*(?:cat|id|whoami|nc|bash|sh)(?=[\\s;&|/]|$)(?!=))"
       - field: query
-        regex: "(?:\\(\\s*\\)\\s*\\{|\\$\\{(?:IFS|PATH)\\}|`(?:id|whoami|cat)\\b|&&\\s*(?:wget|curl|bash)\\b)"
+        regex: "(?:\\(\\s*\\)\\s*\\{|\\$\\{(?:IFS|PATH)\\}|`(?:id|whoami|cat|uname)(?=[\\s`;&|]|$)|&&\\s*(?:wget|curl|bash|sh)(?=[\\s;&|/]|$))"
       - field: query
-        regex: "(?:/bin/(?:ba)?sh|-c\\s+(?:id|whoami)|cmd\\.exe|powershell\\.exe)"
+        regex: "(?:/bin/(?:ba)?sh\\b|-c\\s+(?:id|whoami)(?=[\\s;&|]|$)|cmd\\.exe|powershell\\.exe)"
     suppression:
       cooldown: 600
 
@@ -88,11 +90,13 @@ rules:
     type: match
     log_types: [nginx, apache, unknown]
     tags: [attack.webshell, T1505.003]
+    # 说明：路径特征必须“像脚本”而不是“像普通目录”，否则 /upload/avatar.png 这类
+    # 正常请求会被判为 critical；查询串特征要求参数值非空，避免 ?shell=bash 误报。
     any_of:
       - field: path
-        regex: "(?:/(?:shell|webshell|cmd|upload|wso|c99|b374k|gecko|adminer)(?:[./]|$))"
+        regex: "(?:/(?:webshell|wso|c99|b374k|gecko|r57|alfa|adminer|phpmyadmin)\\.(?:php|jsp|asp|aspx)|/[^/?]*(?:shell|cmd|upload)[^/?]*\\.(?:php|jsp|asp|aspx|cgi|pl)\\b)"
       - field: query
-        regex: "(?:cmd=|exec=|shell=|passthru=|system\\s*=|eval\\s*\\()"
+        regex: "(?:\\b(?:cmd|exec|eval|passthru)\\s*=\\s*(?:[^\\s&%]{1,80}|%[0-9a-f]{2})|\\bshell\\s*=\\s*/)"
     suppression:
       cooldown: 600
 

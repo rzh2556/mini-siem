@@ -1,12 +1,13 @@
 """日志上报接口：供采集 Agent、第三方脚本推送日志，以及后台上传日志文件解析。"""
 from __future__ import annotations
 
+import logging
 import uuid
 from datetime import datetime, timezone
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, UploadFile
 
-from app.api.utils import require_agent_token, require_api_token
+from app.api.utils import require_admin, require_agent_token, require_api_token
 from app.config import settings
 from app.models.schemas import (
     IngestEvent,
@@ -19,6 +20,8 @@ from app.normalize.parsers import build_event, guess_source_type
 from app.state import state
 from app.normalize.evtx_parser import is_evtx_content, parse_evtx
 
+logger = logging.getLogger(__name__)
+
 router = APIRouter(prefix="/ingest", tags=["采集"])
 
 MAX_EVENTS_PER_REQUEST = 2000
@@ -27,6 +30,9 @@ UPLOAD_CHUNK = 1024 * 1024
 UPLOAD_BATCH = 1000
 PREVIEW_SIZE = 5
 VALID_SOURCE_TYPES = {"auto", "nginx", "apache", "ssh", "linux", "windows", "syslog", "unknown"}
+# /ingest/raw 的日志类型必须显式合法：非法值会让 build_event 逐条抛异常并被吞掉，
+# 最终表现为 200 + accepted=0，采集方无法察觉自己写错了类型。
+RAW_SOURCE_TYPES = {"nginx", "apache", "ssh", "linux", "windows", "syslog", "unknown"}
 
 
 @router.post("", response_model=IngestResponse, summary="批量上报日志")
@@ -34,8 +40,16 @@ async def ingest_batch(
     payload: IngestRequest, _: None = Depends(require_agent_token)
 ) -> IngestResponse:
     """接收 Agent 上报的一批日志事件并送入检测管道。"""
-    events = payload.events[:MAX_EVENTS_PER_REQUEST]
-    return await state.pipeline.process(payload.host, payload.source_type, events)
+    if len(payload.events) > MAX_EVENTS_PER_REQUEST:
+        # 明确报错而不是静默截断：采集方能据此拆批重发，而不是永远丢掉尾部数据
+        raise HTTPException(
+            status_code=413,
+            detail=(
+                f"单次上报事件数 {len(payload.events)} 超过上限 {MAX_EVENTS_PER_REQUEST}，"
+                "请拆分后重试"
+            ),
+        )
+    return await state.pipeline.process(payload.host, payload.source_type, payload.events)
 
 
 @router.post("/raw", response_model=IngestResponse, summary="上报原始文本日志")
@@ -46,8 +60,20 @@ async def ingest_raw(
     _: None = Depends(require_agent_token),
 ) -> IngestResponse:
     """接收纯文本日志（每行一条），便于用 curl / rsyslog 快速接入。"""
+    if source_type not in RAW_SOURCE_TYPES:
+        raise HTTPException(
+            status_code=400,
+            detail=f"不支持的日志类型: {source_type}（可选：{', '.join(sorted(RAW_SOURCE_TYPES))}）",
+        )
     body = (await request.body()).decode("utf-8", errors="ignore")
     events = [IngestEvent(raw=line) for line in body.splitlines() if line.strip()]
+    if len(events) > MAX_EVENTS_PER_REQUEST:
+        raise HTTPException(
+            status_code=413,
+            detail=(
+                f"单次上报行数 {len(events)} 超过上限 {MAX_EVENTS_PER_REQUEST}，请拆分后重试"
+            ),
+        )
     return await state.pipeline.process(host, source_type, events)
 
 
@@ -156,7 +182,7 @@ async def upload_log_file(
     file: UploadFile = File(..., description="文本日志或 Windows .evtx 事件日志文件"),
     host: str = Form(default="upload", description="日志来源主机名"),
     source_type: str = Form(default="auto", description="日志类型，auto 表示自动识别"),
-    _: None = Depends(require_api_token),
+    _: None = Depends(require_admin),
 ) -> UploadResult:
     """接收上传的日志文件，按类型解析后送入检测管道，返回解析统计与结果预览。
 
@@ -229,7 +255,18 @@ async def upload_log_file(
     processed = lines[: settings.max_upload_lines]
     events = [IngestEvent(raw=line) for line in processed]
     accepted, alerts = await _process_events(host, resolved_type, events, batch_id)
+    # 因超过 max_upload_lines 被丢弃的行数必须单独计数并回传，否则用户无法区分
+    # “解析失败”与“超限未处理”，会误以为文件已全部入库。
+    dropped = max(0, len(lines) - len(processed))
     skipped = len(all_lines) - len(processed)
+    if dropped:
+        logger.warning(
+            "上传文件 %s 有效行数 %s 超过上限 max_upload_lines=%s，已丢弃尾部 %s 行",
+            filename,
+            len(lines),
+            settings.max_upload_lines,
+            dropped,
+        )
     await _record_batch(
         batch_id, filename, host, resolved_type, len(all_lines), accepted, alerts, size_bytes
     )
@@ -243,5 +280,7 @@ async def upload_log_file(
         accepted=accepted,
         skipped=skipped,
         alerts=alerts,
+        truncated=dropped > 0,
+        dropped_lines=dropped,
         preview=_build_preview(host, resolved_type, events),
     )

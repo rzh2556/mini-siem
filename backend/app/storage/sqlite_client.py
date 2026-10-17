@@ -149,6 +149,16 @@ def _to_epoch(value: Any) -> float:
     return datetime.fromisoformat(str(value).replace("Z", "+00:00")).timestamp()
 
 
+# SQLite 默认的参数个数上限（SQLITE_MAX_VARIABLE_NUMBER）在旧版本上是 999，
+# 这里留出余量分块，避免 `IN (?,?,...)` 触发 too many SQL variables。
+SQL_VAR_CHUNK = 500
+
+
+def _chunked(items: list[Any], size: int = SQL_VAR_CHUNK) -> list[list[Any]]:
+    """把列表按固定长度切块，用于 SQL 参数分块绑定。"""
+    return [items[i : i + size] for i in range(0, len(items), size)]
+
+
 def _parse_interval(value: str) -> int:
     """把 10m / 1h / 1d 这类固定间隔转换成秒数，无法解析时按 1 小时处理。"""
     match = INTERVAL_RE.match((value or "").strip())
@@ -555,7 +565,7 @@ class SQLiteStorage:
         return await self._call(self._delete_logs_sync, log_ids)
 
     def _delete_logs_sync(self, log_ids: list[str]) -> int:
-        """同步批量删除日志行，忽略非法 ID。"""
+        """同步批量删除日志行，忽略非法 ID（超过参数上限时分块执行）。"""
         numeric_ids: list[int] = []
         for log_id in log_ids:
             try:
@@ -564,9 +574,11 @@ class SQLiteStorage:
                 continue
         if not numeric_ids:
             return 0
-        placeholders = ",".join("?" * len(numeric_ids))
-        cursor = self._conn.execute(f"DELETE FROM logs WHERE id IN ({placeholders})", numeric_ids)
-        removed = cursor.rowcount or 0
+        removed = 0
+        for chunk in _chunked(numeric_ids):
+            placeholders = ",".join("?" * len(chunk))
+            cursor = self._conn.execute(f"DELETE FROM logs WHERE id IN ({placeholders})", chunk)
+            removed += cursor.rowcount or 0
         self._conn.commit()
         return removed
 
@@ -869,26 +881,34 @@ class SQLiteStorage:
     def _update_by_query_sync(
         self, index: str, query: dict[str, Any], script: dict[str, Any]
     ) -> int:
-        """同步批量更新告警，返回受影响条数。"""
+        """同步批量更新告警，返回受影响条数（超过参数上限时分块执行）。
+
+        仅支持告警表：传入其他索引时直接报错，避免“静默更新错表”。
+        """
+        if self._table(index) != "alerts":
+            raise ValueError(f"update_by_query 仅支持告警索引，收到：{index}")
         ids = [str(item) for item in (query.get("terms") or {}).get("_id", [])]
         patch = script.get("params") or {}
         if not ids or not patch:
             return 0
-        placeholders = ",".join("?" * len(ids))
-        rows = self._conn.execute(
-            f"SELECT id, data FROM alerts WHERE id IN ({placeholders})", ids
-        ).fetchall()
-        for row in rows:
-            merged = json.loads(row["data"])
-            merged.update(patch)
-            values = _alert_row_values(merged)
-            assignments = ",".join(f"{column} = ?" for column in ALERT_COLUMNS)
-            self._conn.execute(
-                f"UPDATE alerts SET {assignments}, data = ? WHERE id = ?",
-                [*[values[c] for c in ALERT_COLUMNS], json.dumps(merged, ensure_ascii=False), row["id"]],
-            )
+        updated = 0
+        assignments = ",".join(f"{column} = ?" for column in ALERT_COLUMNS)
+        for chunk in _chunked(ids):
+            placeholders = ",".join("?" * len(chunk))
+            rows = self._conn.execute(
+                f"SELECT id, data FROM alerts WHERE id IN ({placeholders})", chunk
+            ).fetchall()
+            for row in rows:
+                merged = json.loads(row["data"])
+                merged.update(patch)
+                values = _alert_row_values(merged)
+                self._conn.execute(
+                    f"UPDATE alerts SET {assignments}, data = ? WHERE id = ?",
+                    [*[values[c] for c in ALERT_COLUMNS], json.dumps(merged, ensure_ascii=False), row["id"]],
+                )
+            updated += len(rows)
         self._conn.commit()
-        return len(rows)
+        return updated
 
     # ---------------- 维护 ----------------
 

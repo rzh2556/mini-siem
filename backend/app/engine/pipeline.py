@@ -2,12 +2,18 @@
 from __future__ import annotations
 
 import logging
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from app.engine.aggregator import AlertAggregator, ThresholdCounter
 from app.engine.geoip import GeoIPResolver
-from app.engine.matcher import RuleEngine, RuleHit, format_description, get_field_value
+from app.engine.matcher import (
+    LOCAL_TZ,
+    RuleEngine,
+    RuleHit,
+    format_description,
+    get_field_value,
+)
 from app.engine.rule_loader import RuleLoader
 from app.models.schemas import AlertSample, IngestEvent, IngestResponse, LogEvent, Rule
 from app.normalize.parsers import build_event
@@ -15,7 +21,12 @@ from app.storage import StorageBackend
 
 logger = logging.getLogger(__name__)
 
-MAX_SAMPLES = 10
+# 允许采集方时间戳领先本机时钟的上限：超过即视为时钟错误并钳制为当前时间。
+# 不钳制的话，未来时间戳会让攻击者永久占据告警冷却窗口（真实攻击被静默丢弃），
+# 也会污染时间线与时段规则。
+MAX_FUTURE_SKEW = timedelta(minutes=5)
+
+# 单条告警最多保留的样本数由存储层 increment_alert 控制（SQLite/ES 均为 10 条）
 
 
 class IngestPipeline:
@@ -61,6 +72,8 @@ class IngestPipeline:
         docs: list[tuple[str, dict[str, Any]]] = []
         alert_count = 0
         accepted = 0
+        now = datetime.now(timezone.utc)
+        clamped = 0
 
         for item in events:
             try:
@@ -69,7 +82,14 @@ class IngestPipeline:
                 logger.warning("事件归一化失败，已跳过: %s", exc)
                 continue
             if item.timestamp:
-                event.timestamp = item.timestamp
+                # 采集方时间戳允许与本地时间存在偏差（跨时区/时钟不准），但无时区的
+                # 取值按其本地时区理解，避免同一批次内出现 ±8 小时偏斜。
+                ts = item.timestamp
+                event.timestamp = ts if ts.tzinfo else ts.replace(tzinfo=LOCAL_TZ)
+            if event.timestamp > now + MAX_FUTURE_SKEW:
+                # 未来时间戳一律钳制到当前时间，防止用日志内容操控冷却/时段判定
+                event.timestamp = datetime.now(timezone.utc)
+                clamped += 1
             event.batch_id = batch_id
             accepted += 1
 
@@ -78,9 +98,13 @@ class IngestPipeline:
             if event.src_ip and geo_cache.get(event.src_ip):
                 event.geo = geo_cache[event.src_ip]
 
-            hits = self.engine.evaluate(event)
+            try:
+                hits = self.engine.evaluate(event)
+            except Exception as exc:  # 单条事件匹配异常不应丢掉整批日志
+                logger.error("规则匹配异常，已跳过该事件: %s", exc, exc_info=True)
+                hits = []
             for hit in hits:
-                created = await self._handle_hit(hit, geo_cache)
+                created = await self._handle_hit(hit, geo_cache, now)
                 if created:
                     alert_count += 1
                 event.matched_rules.append(hit.rule.id)
@@ -90,24 +114,39 @@ class IngestPipeline:
 
         if docs:
             await self.storage.bulk_index_logs(docs)
+        if clamped:
+            logger.warning(
+                "本批 %s 条事件的时间戳超前当前时间 5 分钟以上，已钳制为当前时间"
+                "（请检查采集主机时钟或日志时间格式）",
+                clamped,
+            )
         return IngestResponse(accepted=accepted, alerts=alert_count)
 
-    async def _handle_hit(self, hit: RuleHit, geo_cache: dict[str, Any]) -> bool:
-        """处理单次规则命中：阈值判断、首次出现判断、告警创建/合并。"""
+    async def _handle_hit(
+        self, hit: RuleHit, geo_cache: dict[str, Any], observed_at: datetime
+    ) -> bool:
+        """处理单次规则命中：阈值判断、首次出现判断、告警创建/合并。
+
+        ``observed_at`` 是本批的处理时刻（墙钟），只用于冷却与阈值窗口判定；
+        事件时间 ``hit.event.timestamp`` 只用于展示与首次出现检测。
+        """
         rule = hit.rule
         event = hit.event
 
         if self.aggregator.should_suppress(rule, event.src_ip):
             return False
 
-        group_key = self.aggregator.build_group_key(rule, hit.groups)
+        group_key = hit.group_key
         # 若该分组已处于冷却窗口内（同一攻击仍在持续），直接合并进已有告警而不再计数，
         # 避免持续攻击每隔 N 次就新产生一条重复告警。
-        in_cooldown = self.aggregator.active_alert_id(rule.id, group_key, event.timestamp) is not None
+        in_cooldown = (
+            self.aggregator.active_alert_id(rule.id, group_key, observed_at) is not None
+        )
 
+        observed = 0
         if rule.type == "threshold" and rule.threshold and not in_cooldown:
-            count = self.counter.add(rule.id, group_key, event.timestamp, rule.threshold.window)
-            if count < rule.threshold.count:
+            observed = self.counter.add(rule.id, group_key, observed_at, rule.threshold.window)
+            if observed < rule.threshold.count:
                 return False
             self.counter.reset(rule.id, group_key)
 
@@ -116,7 +155,11 @@ class IngestPipeline:
 
         description = format_description(rule, hit)
         if rule.type == "threshold" and rule.threshold:
-            description = f"{description}（{rule.threshold.window} 秒内累计 {rule.threshold.count} 次，分组 {group_key}）"
+            # 文案里写实际观测次数，而不是配置阈值（否则运维会把常量当成真实频率）
+            description = (
+                f"{description}（{rule.threshold.window} 秒内累计 "
+                f"{observed or rule.threshold.count} 次，分组 {group_key}）"
+            )
 
         sample = AlertSample(
             timestamp=event.timestamp,
@@ -140,11 +183,16 @@ class IngestPipeline:
             sample=sample,
             timestamp=event.timestamp,
             geo=geo.model_dump() if geo else None,
+            observed_at=observed_at,
         )
         return is_new
 
     async def _is_first_seen(self, rule: Rule, hit: RuleHit) -> bool:
-        """判断“该组合是否首次出现”，用于识别异常登录（新 IP/新账号）。"""
+        """判断“该组合是否首次出现”，用于识别异常登录（新 IP/新账号）。
+
+        时间窗以事件时间（已钳制）为右端，用 ``lt`` 排除本事件自身；查询失败时保守返回
+        False（宁可不告警，也不误报）。
+        """
         fields = [f.strip() for f in rule.first_seen_field.split(",") if f.strip()]
         must: list[dict[str, Any]] = []
         for field in fields:
@@ -153,12 +201,13 @@ class IngestPipeline:
                 return False
             must.append({"term": {field: value}})
 
-        since = hit.event.timestamp - timedelta(seconds=rule.first_seen_lookback)
+        event_time = hit.event.timestamp
+        since = event_time - timedelta(seconds=rule.first_seen_lookback)
         query = {
             "bool": {
                 "filter": [
                     {"bool": {"must": must}},
-                    {"range": {"@timestamp": {"gte": since.isoformat(), "lt": hit.event.timestamp.isoformat()}}},
+                    {"range": {"@timestamp": {"gte": since.isoformat(), "lt": event_time.isoformat()}}},
                 ]
             }
         }
@@ -173,8 +222,6 @@ class IngestPipeline:
 
     def prune_state(self) -> None:
         """定期清理内存态（阈值计数、冷却记录）。"""
-        from datetime import datetime, timezone
-
         now = datetime.now(timezone.utc)
         self.counter.prune(now - timedelta(hours=1))
         self.aggregator.prune()

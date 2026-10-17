@@ -30,9 +30,10 @@
 | 日志采集 | Agent 增量采集日志文件（支持轮转、断点续采），Windows 事件日志（Security/System，pywin32）；支持 `curl` 推送原始文本，**页面可直接上传 `.evtx` 事件日志文件**（自动解析 EventID/用户/源IP/进程等字段） |
 | 归一化解析 | Nginx/Apache 访问与错误日志、SSH 认证日志（失败/成功/无效用户/sudo）、Syslog（RFC3164/5424）、Windows 事件 XML / EVTX 二进制，统一为标准字段模型 |
 | 规则检测 | YAML 规则，支持正则/等值/包含/数值比较、`all_of`/`any_of` 组合、时间窗条件；三类规则：`match`（单条即告警）、`threshold`（窗口内 N 次计数）、`first_seen`（首次出现，识别陌生来源登录）；**内置规则 + 管理后台可视化新增/编辑/删除自定义规则** |
-| 账号与后台 | 管理员账号密码登录（PBKDF2-SHA256 加盐哈希 + JWT 会话），默认密码首次登录强制修改；所有页面与数据接口均需登录；后台可在线调整降噪参数、GeoIP、日志级别、CORS 并轮换采集令牌 |
+| 账号与后台 | 管理员账号密码登录（PBKDF2-SHA256 加盐哈希 + JWT 会话），初始密码随机生成、首次登录强制修改，登录失败有限流；所有页面与数据接口均需登录；后台可在线调整降噪参数、GeoIP、日志级别、CORS 并轮换采集令牌 |
 | 告警聚合降噪 | 冷却窗口内同规则同分组合并为一条告警并累加次数、IP 白名单、内网源抑制、最低等级过滤、样本留存 |
 | 可视化 | 指标卡、日志/告警趋势双轴折线图、等级分布、TOP 攻击源、TOP 规则、来源类型与主机分布、GeoIP 世界攻击地图 |
+| AI 研判（可选） | 后台可配置大模型接口（DeepSeek / OpenAI / 通义千问 / Anthropic / 本地 Ollama / 自定义网关），在告警详情页**按需**把**这一条**告警及其有限条日志样本交给模型研判，输出结论、判断依据、攻击链推测与处置建议；结果落库可复查，密钥只存本机且接口只回掩码 |
 | 运维 | systemd 裸机一键部署（低负载）或 Docker Compose、规则文件热加载、日志按保留期自动清理、健康检查接口、`reset_admin.py` 密码重置工具 |
 
 ## 二、技术栈
@@ -115,7 +116,7 @@ echo "vm.max_map_count=262144" | sudo tee -a /etc/sysctl.conf   # 永久生效
 ```bash
 git clone <你的仓库地址> mini-siem && cd mini-siem
 cp .env.example .env
-vim .env          # 必须修改 AGENT_TOKEN；ADMIN_PASSWORD 可在此预设（留空则首登用 admin123 并强制修改）
+vim .env          # 必须修改 AGENT_TOKEN；ADMIN_PASSWORD 可在此预设（留空则由后端随机生成并打印到启动日志）
 docker compose up -d --build
 ```
 
@@ -137,7 +138,7 @@ docker compose logs -f backend      # 观察就绪日志
 
 ### 4. 首次登录
 
-浏览器打开控制台后会跳转登录页，使用默认账号 **admin / admin123** 登录，**首次登录强制修改密码**（至少 8 位）。密码以 PBKDF2-SHA256 加盐哈希保存在系统库 `data/system.db` 中；忘记密码可在服务器执行：
+浏览器打开控制台后会跳转登录页，使用账号 **admin** 登录。未在 `.env` 中设置 `ADMIN_PASSWORD` 时，初始密码由后端随机生成并**只在启动日志中打印一次**（裸机：`journalctl -u mini-siem -n 30 | grep 初始密码`；Docker：`docker compose logs backend | grep 初始密码`），**首次登录强制修改密码**（至少 8 位）。密码以 PBKDF2-SHA256 加盐哈希保存在系统库 `data/system.db` 中；忘记密码可在服务器执行：
 
 ```bash
 cd /opt/mini-siem/backend          # Docker 部署可忽略本方式
@@ -351,7 +352,7 @@ suppression:
 | `AGENT_TOKEN` | `change-me-agent-token` | Agent 上报令牌（`X-Agent-Token`），**必须修改**；也可在后台重新生成 |
 | `API_TOKEN` | 空 | 第三方调用数据/上传接口的静态 Bearer 令牌（可选）；浏览器端始终使用管理员登录，与此无关 |
 | `ADMIN_USERNAME` | `admin` | 管理员账号，首次启动时自动创建 |
-| `ADMIN_PASSWORD` | 空 | 管理员初始密码，留空为 `admin123`（首次登录强制改密）；修改密码后以系统库为准 |
+| `ADMIN_PASSWORD` | 空 | 管理员初始密码；留空则首次启动随机生成并打印到日志（首次登录强制改密）；修改密码后以系统库为准 |
 | `JWT_SECRET` | 空 | JWT 签名密钥，留空则首次启动随机生成并持久化到系统库 |
 | `TOKEN_EXPIRE_HOURS` | `12` | 登录令牌有效期（小时） |
 | `SYSTEM_DB_PATH` | `data/system.db` | 账号、密码、后台配置的独立系统库路径 |
@@ -415,7 +416,7 @@ SQLITE_PATH=/opt/mini-siem/data/siem.db
 
 **③ 调整日志保留天数**：`ES_RETENTION_DAYS=30`（两种后端都生效，后台每小时清理一次过期日志，告警不会被清理）。
 
-**④ 加固访问**：浏览器端必须使用管理员账号登录（JWT 会话，默认 12 小时过期），首次登录请立刻改掉 `admin123` 默认密码；把 `AGENT_TOKEN` 改成随机长字符串（或在「系统设置」页重新生成）；需要给脚本/第三方系统开放查询与上传接口时，再设置 `API_TOKEN` 作为静态 Bearer 令牌。
+**④ 加固访问**：浏览器端必须使用管理员账号登录（JWT 会话，默认 12 小时过期），首次登录请立刻改掉随机初始密码；把 `AGENT_TOKEN` 改成随机长字符串（或在「系统设置」页重新生成）；`CORS_ORIGINS` 默认 `*` 仅便于内网首次调试，请改成控制台实际访问地址；需要给脚本/第三方系统开放查询与上传接口时，再设置 `API_TOKEN` 作为静态 Bearer 令牌。
 
 **⑤ 减少误报**：`IP_WHITELIST` 为**精确 IP 匹配**（不支持网段），例如 `IP_WHITELIST=127.0.0.1,::1,47.98.10.20`；若整片内网都不需要告警，直接设 `IGNORE_INTERNAL_SRC=true` 只关注外网攻击。规则级还可用 `suppression.ignore_ips` 单独豁免。
 
@@ -464,14 +465,50 @@ sudo systemctl start mini-siem
 2. **在线接口**：未配置离线库且 `GEOIP_ONLINE_FALLBACK=true` 时，调用 `ip-api.com` 免费接口（带 1.4 秒节流与内存缓存，仅解析公网 IP）。
 3. **降级**：都不可用时地图显示为空提示，不影响检测与告警功能。
 
-## 九、API 概览
+## 九、AI 告警研判（可选）
+
+Mini SIEM 可以接入大模型，帮助值班人员快速判断一条告警是否值得深入追查。**默认关闭**，需要管理员在后台显式配置。
+
+### 9.1 设计原则：只分析「你点的那一条」
+
+- AI **不会**自动把全部日志或全部告警送给模型，也不会在后台周期性地「批量研判」。
+- 分析动作只在「告警中心 → 点开某条告警 → AI 研判 → AI 分析这条告警」时触发一次。
+- 发送给模型的内容仅包含：这一条告警的规则名/等级/状态/首末时间/次数/分组/源目 IP/主机/用户/描述/标签/地理位置，以及最多 `max_sample_events` 条（默认 5 条，每条截断 1500 字）命中日志样本。
+- 结果会写入系统库 `ai_analyses` 表（每条告警最多保留最近 5 次），10 分钟内重复点击会直接复用历史结果；需要重新问模型时点「重新研判」。
+
+### 9.2 配置步骤
+
+1. 用管理员登录 → 左侧「系统设置」→ 页面底部「AI 分析」卡片。
+2. 打开「启用 AI 分析」，选择服务商，填写 API Key：
+
+| 服务商 | 接口地址（base_url） | 常用模型 | 备注 |
+| --- | --- | --- | --- |
+| DeepSeek | `https://api.deepseek.com/v1` | `deepseek-chat` | 默认选项 |
+| OpenAI | `https://api.openai.com/v1` | `gpt-4o-mini` | 需要能访问 OpenAI |
+| 通义千问 | `https://dashscope.aliyuncs.com/compatible-mode/v1` | `qwen-plus` | 阿里云百炼 |
+| Anthropic | `https://api.anthropic.com` | `claude-3-5-sonnet-latest` | 走 `/v1/messages` 协议 |
+| Ollama（本地） | `http://127.0.0.1:11434/v1` | `qwen2.5:7b` | 无需 API Key |
+| 自定义 | 自行填写 | 自行填写 | 任何 OpenAI 兼容网关（vLLM、One-API 等） |
+
+3. 点「测试连通性」验证地址、模型与密钥是否正确（会真实调用一次模型），再点「保存 AI 配置」。
+4. 若服务商地址需经代理或国内直连受限，请填自定义网关地址；密钥仅保存在本机 `data/system.db`，接口只返回形如 `sk-****cdef` 的掩码，不会回传明文。
+
+### 9.3 数据外发与安全提示
+
+- 被分析的告警描述与日志样本会发送到你所配置的第三方接口，**请自行评估数据敏感度**；涉及敏感业务日志时建议改用本地 Ollama 或公司内部网关。
+- 后台会限制同时进行的分析数为 2，避免误触导致并发调用过多。
+- 密钥、提示词与模型选择都保存在本机系统库中，随 `data/system.db` 一起备份。
+- 日志中只记录模型名与 token 用量，不记录 API Key。
+- 相关接口：`GET/PUT/DELETE /api/v1/admin/ai`、`POST /api/v1/admin/ai/test`、`POST /api/v1/alerts/{id}/analyze`、`GET/DELETE /api/v1/alerts/{id}/analysis`（全部需要管理员登录）。
+
+## 十、API 概览
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
 | POST | `/api/v1/ingest` | 批量上报日志（需 `X-Agent-Token`） |
 | POST | `/api/v1/ingest/raw` | 上报纯文本日志（每行一条） |
 | POST | `/api/v1/ingest/upload` | 上传文本日志或 `.evtx` 文件并解析入库（multipart，需登录 JWT 或 `API_TOKEN`） |
-| POST | `/api/v1/auth/login` | 管理员登录，返回 JWT（默认 admin/admin123，首登强制改密） |
+| POST | `/api/v1/auth/login` | 管理员登录，返回 JWT（账号 admin，初始密码见启动日志，首登强制改密；失败限流） |
 | GET | `/api/v1/auth/me` | 获取当前登录用户 |
 | POST | `/api/v1/auth/change-password` | 修改自身密码 |
 | GET | `/api/v1/admin/settings` | 读取可在线编辑的运行参数与只读部署信息 |
@@ -496,8 +533,12 @@ sudo systemctl start mini-siem
 | GET | `/api/v1/stats/geo` | 攻击地图数据 |
 | GET | `/api/v1/stats/attackers` | 攻击源排行榜 |
 | GET | `/api/v1/health` | 健康检查 |
+| GET/PUT/DELETE | `/api/v1/admin/ai` | 读取 / 保存 / 清空 AI 分析配置（管理员） |
+| POST | `/api/v1/admin/ai/test` | 测试大模型接口连通性（管理员） |
+| POST | `/api/v1/alerts/{id}/analyze` | 用 AI 研判这一条告警（管理员，`?force=true` 忽略缓存） |
+| GET/DELETE | `/api/v1/alerts/{id}/analysis` | 读取 / 删除该告警的历史 AI 研判结果（管理员） |
 
-## 十、目录结构
+## 十一、目录结构
 
 ```
 mini-siem/
@@ -524,7 +565,7 @@ mini-siem/
 │       ├── normalize/
 │       │   ├── parsers.py        # 各来源文本日志归一化解析
 │       │   └── evtx_parser.py    # Windows .evtx 二进制解析
-│       ├── engine/               # rule_loader / matcher / aggregator / pipeline / geoip
+│       ├── engine/               # rule_loader / matcher / aggregator / pipeline / geoip / ai
 │       ├── models/schemas.py     # 数据模型
 │       └── storage/              # 可插拔存储层
 │           ├── sqlite_client.py  # SQLite 实现（默认，低负载）
@@ -534,7 +575,7 @@ mini-siem/
 └── scripts/generate_demo_logs.py # 演示数据生成
 ```
 
-## 十一、常见问题
+## 十二、常见问题
 
 **Elasticsearch 启动失败 / 容器反复重启**
 先确认 `vm.max_map_count >= 262144`；内存不足时改用默认的 SQLite 后端（`STORAGE_BACKEND=sqlite`，不启用 es profile），或调小 `ES_HEAP`（如 `512m`）。
@@ -573,15 +614,16 @@ Docker 部署可进入容器执行：`docker compose exec backend python reset_a
 **时间显示不对**
 服务已设置 `TZ=Asia/Shanghai`（Docker 在 `docker-compose.yml` 中，裸机在 systemd 单元中），前端按浏览器本地时区展示。
 
-## 十二、安全加固建议
+## 十三、安全加固建议
 
-1. 首次登录后立即修改默认密码 `admin123`；修改默认 `AGENT_TOKEN`；仅在确有第三方系统对接需要时设置 `API_TOKEN`。
+1. 首次登录后立即修改随机初始密码（登录接口已带失败限流：同账号 5 次 / 同 IP 20 次，窗口 5 分钟）；修改默认 `AGENT_TOKEN`；仅在确有第三方系统对接需要时设置 `API_TOKEN`。
 2. 生产环境请前置 HTTPS（裸机部署可用 Nginx 或 Caddy 反代 8000 端口），或只通过内网/VPN 暴露控制台端口。
 3. 若启用了 Elasticsearch，其端口已在编排中限制为 `127.0.0.1` 访问，请勿改为 `0.0.0.0`。
 4. 远程 Agent 上报建议走内网或专用通道，避免令牌在公网明文传输。
 5. 定期检查 `ES_RETENTION_DAYS`、磁盘水位以及数据库文件大小（默认 `data/siem.db`，另有 `siem.db-wal`），避免磁盘写满导致写入失败。
+6. 启用 AI 研判前请确认数据外发合规：告警描述与日志样本会发送到你配置的第三方接口，敏感环境请改用本地 Ollama 或公司内部网关（见「九、AI 告警研判」）。
 
-## 十三、停止与卸载
+## 十四、停止与卸载
 
 **裸机部署（systemd）**
 

@@ -2,8 +2,11 @@
 from __future__ import annotations
 
 import logging
+import threading
+import time
+from collections import deque
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
 
 from app.api.utils import require_admin
 from app.models.schemas import ChangePasswordRequest, LoginRequest, LoginResponse
@@ -17,6 +20,45 @@ router = APIRouter(prefix="/auth", tags=["认证"])
 MIN_PASSWORD_LENGTH = 8
 MAX_PASSWORD_LENGTH = 128
 
+# ---- 登录失败限流 ----
+# 没有限流时，任何人都可以对 admin 账号做无限次口令爆破（每次代价仅一次 PBKDF2）。
+LOGIN_WINDOW_SECONDS = 300
+LOGIN_MAX_FAILURES_PER_USER = 5
+LOGIN_MAX_FAILURES_PER_IP = 20
+LOGIN_RETRY_AFTER_SECONDS = 300
+
+_login_failures: dict[str, deque[float]] = {}
+_login_lock = threading.Lock()
+
+
+def _record_failure(bucket: str, now: float) -> None:
+    """记录一次失败时间戳，并淘汰窗口外的历史记录。"""
+    with _login_lock:
+        stamps = _login_failures.setdefault(bucket, deque())
+        while stamps and stamps[0] < now - LOGIN_WINDOW_SECONDS:
+            stamps.popleft()
+        stamps.append(now)
+
+
+def _failure_status(bucket: str, limit: int, now: float) -> int | None:
+    """返回距解锁剩余秒数；未触发限流时返回 None。"""
+    with _login_lock:
+        stamps = _login_failures.get(bucket)
+        if not stamps:
+            return None
+        while stamps and stamps[0] < now - LOGIN_WINDOW_SECONDS:
+            stamps.popleft()
+        if len(stamps) < limit:
+            return None
+        return max(1, int(LOGIN_RETRY_AFTER_SECONDS - (now - stamps[0])))
+
+
+def _clear_failures(*buckets: str) -> None:
+    """登录成功后清空该账号与来源 IP 的失败记录。"""
+    with _login_lock:
+        for bucket in buckets:
+            _login_failures.pop(bucket, None)
+
 
 def _validate_new_password(password: str) -> None:
     """校验新密码复杂度：长度 8~128，且不能包含空白字符。"""
@@ -29,15 +71,37 @@ def _validate_new_password(password: str) -> None:
 
 
 @router.post("/login", response_model=LoginResponse, summary="管理员登录")
-async def login(payload: LoginRequest) -> LoginResponse:
-    """校验账号密码并签发 JWT。"""
+async def login(payload: LoginRequest, request: Request) -> LoginResponse:
+    """校验账号密码并签发 JWT（带失败限流）。"""
     if state.system is None:
         raise HTTPException(status_code=503, detail="系统尚未初始化完成")
-    user = state.system.authenticate(payload.username.strip(), payload.password)
+
+    username = payload.username.strip()
+    client_ip = request.client.host if request.client else "unknown"
+    now = time.monotonic()
+
+    for bucket, limit, label in (
+        (f"user:{username}", LOGIN_MAX_FAILURES_PER_USER, "该账号"),
+        (f"ip:{client_ip}", LOGIN_MAX_FAILURES_PER_IP, "该来源"),
+    ):
+        remaining = _failure_status(bucket, limit, now)
+        if remaining is not None:
+            logger.warning("登录失败次数过多，已临时拒绝：%s（来源 %s）", username, client_ip)
+            raise HTTPException(
+                status_code=429,
+                detail=f"{label}登录失败次数过多，请 {remaining} 秒后重试",
+                headers={"Retry-After": str(remaining)},
+            )
+
+    user = state.system.authenticate(username, payload.password)
     if not user:
+        _record_failure(f"user:{username}", now)
+        _record_failure(f"ip:{client_ip}", now)
         raise HTTPException(status_code=401, detail="用户名或密码错误")
+
+    _clear_failures(f"user:{username}", f"ip:{client_ip}")
     token, expires_at = state.system.issue_token(user["username"])
-    logger.info("管理员登录成功：%s", user["username"])
+    logger.info("管理员登录成功：%s（来源 %s）", user["username"], client_ip)
     return LoginResponse(
         access_token=token,
         expires_at=expires_at,

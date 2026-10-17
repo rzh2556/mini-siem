@@ -1,4 +1,4 @@
-"""管理后台接口：运行参数查看/修改、采集令牌重置、系统信息。"""
+"""管理后台接口：运行参数查看/修改、采集令牌重置、系统信息、AI 分析配置。"""
 from __future__ import annotations
 
 import logging
@@ -10,12 +10,13 @@ import time
 from pathlib import Path
 from typing import Any
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, HTTPException
 
 from app import __version__
 from app.api.utils import require_admin
 from app.config import settings
-from app.models.schemas import SettingsUpdate
+from app.engine import ai
+from app.models.schemas import AIConfigUpdate, AITestRequest, SettingsUpdate
 from app.state import state
 from app.system.env_file import default_env_path, update_env_file
 from app.system.store import EDITABLE_SETTINGS
@@ -77,6 +78,12 @@ async def update_settings(payload: SettingsUpdate) -> dict[str, Any]:
     changes = payload.model_dump(exclude_none=True)
     if "log_level" in changes and changes["log_level"].upper() not in _VALID_LOG_LEVELS:
         changes["log_level"] = "INFO"
+    # 采集令牌不允许被改成空值：require_agent_token 对空令牌是 fail-closed 的，
+    # 一旦保存空值会让所有 Agent 立即失效（且原因不明显）。
+    if "agent_token" in changes and not str(changes["agent_token"]).strip():
+        raise HTTPException(
+            status_code=400, detail="Agent 采集令牌不能为空，如需更换请使用「重新生成令牌」"
+        )
 
     restart_hint = False
     for key, value in changes.items():
@@ -150,3 +157,98 @@ async def system_info() -> dict[str, Any]:
         "system_db_bytes": _file_size(settings.system_db_path),
         "server_time": time.strftime("%Y-%m-%d %H:%M:%S %z"),
     }
+
+
+# ---------------------------------------------------------------- AI 分析配置
+
+
+def _require_ai_state() -> tuple[Any, ai.AIConfig]:
+    """取出系统库与当前 AI 配置，未初始化时回 503。"""
+    if state.system is None:
+        raise HTTPException(status_code=503, detail="系统尚未初始化完成，请稍后重试")
+    if state.ai is None:
+        state.ai = ai.load_config(state.system)
+    return state.system, state.ai
+
+
+@router.get("/ai", summary="获取 AI 分析配置")
+async def get_ai_config() -> dict[str, Any]:
+    """返回 AI 开关、掩码后的密钥、服务商预设与是否可直接使用。"""
+    _, config = _require_ai_state()
+    return {
+        "config": config.public(),
+        "providers": [
+            {
+                "key": key,
+                "label": preset.label,
+                "base_url": preset.base_url,
+                "model": preset.model,
+                "protocol": preset.protocol,
+            }
+            for key, preset in ai.PROVIDERS.items()
+        ],
+    }
+
+
+@router.put("/ai", summary="保存 AI 分析配置")
+async def update_ai_config(payload: AIConfigUpdate) -> dict[str, Any]:
+    """增量保存 AI 配置；api_key 传空串表示清空，未传表示保持原值。"""
+    system, config = _require_ai_state()
+    changes = payload.model_dump(exclude_unset=True)
+    updated = ai.apply_update(config, changes)
+    if updated.enabled and not updated.effective_base_url:
+        raise HTTPException(status_code=400, detail="启用 AI 分析前必须填写接口地址（base_url）")
+    if updated.enabled and not updated.effective_model:
+        raise HTTPException(status_code=400, detail="启用 AI 分析前必须填写模型名称")
+    ai.save_config(system, updated)
+    state.ai = updated
+    logger.info(
+        "管理员更新了 AI 配置：启用=%s 服务商=%s 模型=%s 密钥=%s",
+        updated.enabled,
+        updated.provider,
+        updated.effective_model,
+        "已设置" if updated.api_key else "未设置",
+    )
+    return {"message": "AI 配置已保存", "config": updated.public()}
+
+
+@router.post("/ai/test", summary="测试 AI 接口连通性")
+async def test_ai_config(payload: AITestRequest) -> dict[str, Any]:
+    """用当前（或请求中携带的）配置真实调用一次模型，验证地址/密钥/模型名。"""
+    _, config = _require_ai_state()
+    merged = ai.apply_update(config, payload.model_dump(exclude_unset=True))
+    if not merged.effective_base_url:
+        raise HTTPException(status_code=400, detail="请先填写接口地址（base_url）")
+    if not merged.effective_model:
+        raise HTTPException(status_code=400, detail="请先填写模型名称")
+    started = time.monotonic()
+    prompt = "这是一次连通性测试。请只回复四个字：连通性正常。"
+    try:
+        async with ai.AnalysisGate(1):
+            text = await ai.complete(merged, prompt, timeout=min(merged.timeout_seconds, 30))
+    except ai.AIError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+    elapsed = round(time.monotonic() - started, 2)
+    logger.info("AI 连通性测试成功：模型=%s 用时=%ss", merged.effective_model, elapsed)
+    return {
+        "ok": True,
+        "elapsed_seconds": elapsed,
+        "model": merged.effective_model,
+        "reply": text[:200],
+        "message": f"连通正常（{elapsed} 秒）",
+    }
+
+
+@router.delete("/ai", summary="清空 AI 分析配置")
+async def reset_ai_config() -> dict[str, Any]:
+    """清空 AI 配置（含密钥），并删除全部历史分析结果。"""
+    system, _ = _require_ai_state()
+    ai.save_config(system, ai.AIConfig())
+    state.ai = ai.AIConfig()
+    removed = system.purge_all_analyses()
+    logger.warning("管理员清空了 AI 配置与 %s 条历史分析结果", removed)
+    return {
+        "message": f"AI 配置与 {removed} 条历史分析结果已清空",
+        "config": state.ai.public(),
+    }
+

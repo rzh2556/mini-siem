@@ -1,8 +1,22 @@
-/** 告警详情抽屉：展示告警全部字段、原始日志样本与地理位置，并支持状态流转。 */
-import { useState } from 'react';
-import { Button, Descriptions, Divider, Drawer, Empty, List, Space, Tag, Typography, message } from 'antd';
-import { updateAlert } from '../api/endpoints';
-import type { Alert, AlertStatus } from '../api/types';
+/** 告警详情抽屉：展示告警全部字段、原始日志样本与地理位置，并支持状态流转与 AI 研判。 */
+import { useCallback, useEffect, useState } from 'react';
+import {
+  Alert as AlertBanner,
+  Button,
+  Descriptions,
+  Divider,
+  Drawer,
+  Empty,
+  List,
+  Space,
+  Spin,
+  Tag,
+  Typography,
+  message,
+} from 'antd';
+import { BulbOutlined, RobotOutlined } from '@ant-design/icons';
+import { analyzeAlert, fetchAlertAnalysis, updateAlert } from '../api/endpoints';
+import type { AIAnalysisResult, Alert, AlertStatus } from '../api/types';
 import { formatTime } from '../utils/format';
 import SeverityTag from './SeverityTag';
 
@@ -43,6 +57,54 @@ export default function AlertDetailDrawer({
   onUpdated,
 }: AlertDetailDrawerProps) {
   const [submitting, setSubmitting] = useState(false);
+  // ---- AI 研判 ----
+  const [analysis, setAnalysis] = useState<AIAnalysisResult | null>(null);
+  const [analysisLoading, setAnalysisLoading] = useState(false);
+  const [analysisError, setAnalysisError] = useState<string | null>(null);
+
+  /** 打开抽屉（或切换告警）时读取已有研判结果，不触发新的模型调用 */
+  useEffect(() => {
+    if (!open || !alert?.id) {
+      setAnalysis(null);
+      setAnalysisError(null);
+      return;
+    }
+    let cancelled = false;
+    setAnalysis(null);
+    setAnalysisError(null);
+    fetchAlertAnalysis(alert.id)
+      .then((data) => {
+        if (!cancelled && data.latest) {
+          setAnalysis({ ...data.latest, alert_id: data.alert_id, cached: true });
+        }
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, [open, alert?.id]);
+
+  /** 请求 AI 分析当前这一条告警 */
+  const runAnalysis = useCallback(
+    async (force: boolean) => {
+      if (!alert?.id) {
+        return;
+      }
+      setAnalysisLoading(true);
+      setAnalysisError(null);
+      try {
+        const result = await analyzeAlert(alert.id, force);
+        setAnalysis(result);
+        message.success(result.cached ? '已展示 10 分钟内的研判结果' : 'AI 研判完成');
+      } catch (error) {
+        const detail = (error as { response?: { data?: { detail?: string } } })?.response?.data?.detail;
+        setAnalysisError(detail || 'AI 分析失败，请检查「系统设置 → AI 分析」中的配置');
+      } finally {
+        setAnalysisLoading(false);
+      }
+    },
+    [alert?.id],
+  );
 
   /** 变更告警状态并提示结果 */
   const changeStatus = (status: AlertStatus, comment?: string) => {
@@ -150,6 +212,47 @@ export default function AlertDetailDrawer({
           ) : (
             <Typography.Text type="secondary">无标签</Typography.Text>
           )}
+
+          <Divider orientation="left">AI 研判</Divider>
+          <Space direction="vertical" style={{ width: '100%' }} size="small">
+            <Space wrap>
+              <Button
+                type="primary"
+                icon={<RobotOutlined />}
+                loading={analysisLoading}
+                onClick={() => runAnalysis(Boolean(analysis))}
+              >
+                {analysis ? '重新研判' : 'AI 分析这条告警'}
+              </Button>
+              <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                只把当前这一条告警及其日志样本发送给模型，不会发送全部日志
+              </Typography.Text>
+            </Space>
+
+            {analysisError ? (
+              <AlertBanner type="warning" showIcon message={analysisError} />
+            ) : null}
+
+            {analysisLoading && !analysis ? (
+              <Spin tip="模型分析中，请稍候…">
+                <div style={{ minHeight: 60 }} />
+              </Spin>
+            ) : null}
+
+            {analysis ? (
+              <div className="ai-analysis">
+                <div className="ai-analysis__meta">
+                  <Tag icon={<BulbOutlined />} color="purple">
+                    {analysis.model}
+                  </Tag>
+                  <span>分析时间：{formatTime(analysis.created_at)}</span>
+                  {analysis.operator ? <span>操作人：{analysis.operator}</span> : null}
+                  {analysis.cached ? <Tag color="gold">复用历史结果</Tag> : null}
+                </div>
+                <pre className="raw-block ai-analysis__body">{analysis.content}</pre>
+              </div>
+            ) : null}
+          </Space>
 
           <Divider orientation="left">原始日志样本</Divider>
           {alert.samples && alert.samples.length > 0 ? (

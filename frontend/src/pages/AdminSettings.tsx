@@ -20,6 +20,7 @@ import {
   message,
 } from 'antd';
 import { ReloadOutlined, SaveOutlined } from '@ant-design/icons';
+import AISettingsCard from '../components/AISettingsCard';
 import {
   fetchSettings,
   fetchSystemInfo,
@@ -306,7 +307,7 @@ export default function AdminSettings() {
                 <Form.Item
                   name="max_upload_lines"
                   label="单文件最多解析条数"
-                  extra="超出部分计入 skipped，防止超大文件拖垮服务。"
+                  extra="超出部分会被丢弃（上传结果会提示 truncated/dropped_lines），防止超大文件拖垮服务。"
                 >
                   <InputNumber
                     min={10000}
@@ -379,6 +380,8 @@ export default function AdminSettings() {
               <Typography.Text code>python reset_admin.py</Typography.Text> 重置。
             </Typography.Paragraph>
           </Form>
+
+          <AISettingsCard />
         </Col>
       </Row>
     </div>
