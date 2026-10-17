@@ -1,6 +1,8 @@
 /** 指标卡组件：用于仪表盘顶部展示关键指标数值。 */
 import type { ReactNode } from 'react';
-import { Card, Statistic } from 'antd';
+import { Card } from 'antd';
+import { formatNumber } from '../utils/format';
+import { PALETTE } from '../theme';
 
 /** 指标卡属性 */
 interface StatCardProps {
@@ -23,16 +25,20 @@ export default function StatCard({ title, value, icon, color, hint }: StatCardPr
       <div className="stat-card__body">
         <div
           className="stat-card__icon"
-          style={{ color, backgroundColor: `${color}1f`, border: `1px solid ${color}59` }}
+          style={{
+            color,
+            background: `linear-gradient(135deg, ${color}2e 0%, ${color}0d 100%)`,
+            border: `1px solid ${color}4d`,
+            boxShadow: `inset 0 0 22px ${color}14`,
+          }}
         >
           {icon}
         </div>
         <div className="stat-card__content">
-          <Statistic
-            title={title}
-            value={value}
-            valueStyle={{ color: '#e6f0fa', fontSize: 26, fontWeight: 600 }}
-          />
+          <div className="stat-card__title">{title}</div>
+          <div className="stat-card__value" style={{ color: PALETTE.text }}>
+            {formatNumber(value)}
+          </div>
           {hint ? <div className="stat-card__hint">{hint}</div> : null}
         </div>
       </div>

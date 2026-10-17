@@ -318,7 +318,7 @@ export default function Rules() {
           loading={loading}
           columns={columns}
           dataSource={items}
-          scroll={{ x: 1560 }}
+          scroll={{ x: 1380 }}
           locale={{ emptyText: '暂无规则' }}
           expandable={{
             expandedRowRender: (record) => (

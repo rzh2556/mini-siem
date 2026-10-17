@@ -213,6 +213,7 @@ export default function GeoSettingsCard() {
     <Card
       size="small"
       loading={loading}
+      className="settings-card"
       title={
         <Space>
           <GlobalOutlined />

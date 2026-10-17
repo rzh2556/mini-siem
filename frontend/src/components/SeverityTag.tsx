@@ -1,6 +1,7 @@
 /** 严重等级展示：统一的颜色与中文文案映射，供标签与图表共用。 */
 import { Tag } from 'antd';
 import type { Severity } from '../api/types';
+import { CHART } from '../theme';
 
 /** 严重等级 -> 中文文案 */
 export const SEVERITY_LABELS: Record<Severity, string> = {
@@ -10,12 +11,12 @@ export const SEVERITY_LABELS: Record<Severity, string> = {
   low: '低危',
 };
 
-/** 严重等级 -> 展示颜色 */
+/** 严重等级 -> 展示颜色（暗色背景下取更亮的色值） */
 export const SEVERITY_COLORS: Record<Severity, string> = {
-  critical: '#cf1322',
-  high: '#fa541c',
-  medium: '#faad14',
-  low: '#52c41a',
+  critical: CHART.severity.critical,
+  high: CHART.severity.high,
+  medium: CHART.severity.medium,
+  low: CHART.severity.low,
 };
 
 /** 严重等级权重，用于比较高低（数值越大越严重） */
@@ -40,7 +41,21 @@ interface SeverityTagProps {
 /** 渲染中文严重等级标签，未知等级按原值展示。 */
 export default function SeverityTag({ severity }: SeverityTagProps) {
   if (severity && isSeverity(severity)) {
-    return <Tag color={SEVERITY_COLORS[severity]}>{SEVERITY_LABELS[severity]}</Tag>;
+    const color = SEVERITY_COLORS[severity];
+    return (
+      <Tag
+        className="severity-tag"
+        style={{
+          color,
+          background: `${color}1f`,
+          borderColor: `${color}59`,
+          marginInlineEnd: 0,
+        }}
+      >
+        <span className="severity-tag__dot" style={{ background: color }} />
+        {SEVERITY_LABELS[severity]}
+      </Tag>
+    );
   }
   return <Tag>{severity || '-'}</Tag>;
 }

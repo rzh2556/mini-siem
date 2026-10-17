@@ -55,6 +55,17 @@ const LOG_LEVEL_OPTIONS = ['DEBUG', 'INFO', 'WARNING', 'ERROR', 'CRITICAL'].map(
 /** 使用共享 Form 的标签页（保存按钮只在这些页出现） */
 const FORM_TABS = new Set(['ingest', 'detection', 'geoip']);
 
+/** 全部设置分区（与地址栏 hash 对应） */
+const SETTING_TABS = [
+  'overview',
+  'ingest',
+  'detection',
+  'firewall',
+  'geoip',
+  'ai',
+  'maintenance',
+];
+
 /** 字节数转可读文本。 */
 function formatBytes(bytes: number): string {
   if (!bytes || bytes <= 0) {
@@ -111,7 +122,11 @@ export default function AdminSettings() {
   const [saving, setSaving] = useState(false);
   const [purging, setPurging] = useState(false);
   const [purgingAlerts, setPurgingAlerts] = useState(false);
-  const [activeTab, setActiveTab] = useState('overview');
+  // 当前标签页与地址栏 #hash 同步，便于直接分享到某个设置分区
+  const [activeTab, setActiveTab] = useState<string>(() => {
+    const hash = window.location.hash.replace('#', '');
+    return SETTING_TABS.includes(hash) ? hash : 'overview';
+  });
   // 上次从后端加载的参数，用于计算改动项
   const baselineRef = useRef<EditableSettings | null>(null);
 
@@ -372,7 +387,7 @@ export default function AdminSettings() {
   );
 
   const detectionTab = (
-    <Card title="检测与降噪" size="small">
+    <Card title="检测与降噪" size="small" className="settings-card">
       <Row gutter={16}>
         <Col xs={24} md={8}>
           <Form.Item name="es_retention_days" label="日志保留天数" extra="超期日志自动清理，告警不受影响。">
@@ -406,7 +421,7 @@ export default function AdminSettings() {
   const geoipTab = (
     <Space direction="vertical" size={16} style={{ width: '100%' }}>
       <GeoSettingsCard />
-      <Card title="GeoIP 离线库与运行参数" size="small">
+      <Card title="GeoIP 离线库与运行参数" size="small" className="settings-card">
         <Form.Item
           name="geoip_db_path"
           label="GeoIP 数据库路径（.mmdb）"
@@ -452,7 +467,7 @@ export default function AdminSettings() {
 
   const maintenanceTab = (
     <Space direction="vertical" size={16} style={{ width: '100%' }}>
-      <Card title="数据清理" size="small">
+      <Card title="数据清理" size="small" className="settings-card">
         <Typography.Paragraph type="secondary" style={{ fontSize: 12 }}>
           两个操作互不影响且均不可恢复：清空日志只删日志，清空告警只删告警（含对应 AI 研判）。
         </Typography.Paragraph>
@@ -483,7 +498,7 @@ export default function AdminSettings() {
           </Popconfirm>
         </Space>
       </Card>
-      <Card title="管理员账号" size="small">
+      <Card title="管理员账号" size="small" className="settings-card">
         <Typography.Paragraph type="secondary" style={{ fontSize: 12, marginBottom: 0 }}>
           修改密码：点击左下角用户名 →「修改密码」。忘记密码时，在服务器 backend 目录执行{' '}
           <Typography.Text code>python reset_admin.py</Typography.Text> 重置。
@@ -514,7 +529,10 @@ export default function AdminSettings() {
       <Form form={form} layout="vertical" component={false}>
         <Tabs
           activeKey={activeTab}
-          onChange={setActiveTab}
+          onChange={(key) => {
+            setActiveTab(key);
+            window.history.replaceState(null, '', `#${key}`);
+          }}
           items={[
             { key: 'overview', label: '概览', children: overviewTab },
             { key: 'ingest', label: '采集与上传', children: ingestTab },

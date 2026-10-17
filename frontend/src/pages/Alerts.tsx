@@ -330,7 +330,7 @@ export default function Alerts() {
           loading={loading}
           columns={columns}
           dataSource={items}
-          scroll={{ x: 1500 }}
+          scroll={{ x: 1600 }}
           locale={{ emptyText: '暂无符合条件的告警' }}
           rowSelection={{
             selectedRowKeys: selectedKeys,

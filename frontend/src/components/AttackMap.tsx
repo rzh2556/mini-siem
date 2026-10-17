@@ -8,6 +8,7 @@ import 'leaflet/dist/leaflet.css';
 import type { GeoAttacker } from '../api/types';
 import { formatTime } from '../utils/format';
 import SeverityTag, { SEVERITY_COLORS } from './SeverityTag';
+import { PALETTE } from '../theme';
 
 /** 攻击地图属性 */
 interface AttackMapProps {
@@ -31,7 +32,7 @@ function colorOf(severity: string): string {
   if (severity === 'critical' || severity === 'high' || severity === 'medium' || severity === 'low') {
     return SEVERITY_COLORS[severity];
   }
-  return '#177ddc';
+  return PALETTE.primary;
 }
 
 /** 地图视野控制器：focusIp 变化时飞向对应标记并自动打开弹窗。 */

@@ -314,7 +314,7 @@ export default function Logs() {
             </Tag>
           ))
         ) : (
-          <span style={{ color: '#8b98a5' }}>未命中任何规则</span>
+          <span className="text-tertiary">未命中任何规则</span>
         )}
 
         {record.tags && record.tags.length > 0 ? (

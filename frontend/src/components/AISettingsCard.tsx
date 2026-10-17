@@ -175,6 +175,7 @@ export default function AISettingsCard() {
         </Space>
       }
       style={{ marginTop: 16 }}
+      className="settings-card"
       loading={loading}
       extra={
         <Space>

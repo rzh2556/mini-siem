@@ -273,6 +273,7 @@ export default function FirewallSettingsCard() {
 
   return (
     <Card
+      className="settings-card"
       title={
         <Space>
           <SafetyCertificateOutlined />

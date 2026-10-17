@@ -19,6 +19,7 @@ import AttackMap from '../components/AttackMap';
 import SeverityTag, { SEVERITY_COLORS, SEVERITY_LABELS } from '../components/SeverityTag';
 import StatCard from '../components/StatCard';
 import { formatNumber } from '../utils/format';
+import { CHART, PALETTE } from '../theme';
 
 /** 可选统计时间范围 */
 const RANGE_OPTIONS = [
@@ -38,13 +39,13 @@ const INTERVAL_BY_HOURS: Record<number, string> = {
   720: '1d',
 };
 
-/** 图表坐标轴与分割线配色 */
-const AXIS_COLOR = '#8b98a5';
-const SPLIT_COLOR = '#243040';
+/** 图表坐标轴与分割线配色（统一取自主题调色板） */
+const AXIS_COLOR = CHART.axis;
+const SPLIT_COLOR = CHART.split;
 const TOOLTIP_STYLE = {
-  backgroundColor: '#1a222c',
-  borderColor: '#2a3441',
-  textStyle: { color: '#e6f0fa' },
+  backgroundColor: CHART.tooltipBg,
+  borderColor: CHART.tooltipBorder,
+  textStyle: { color: PALETTE.text },
 };
 
 /** 自动刷新间隔（毫秒） */
@@ -128,9 +129,9 @@ export default function Dashboard() {
           smooth: true,
           showSymbol: false,
           data: points.map((point) => point.logs),
-          itemStyle: { color: '#177ddc' },
-          lineStyle: { width: 2 },
-          areaStyle: { color: 'rgba(23,125,220,0.18)' },
+          itemStyle: { color: CHART.primary },
+          lineStyle: { width: 2, shadowBlur: 12, shadowColor: 'rgba(63,140,255,0.35)' },
+          areaStyle: { color: 'rgba(63,140,255,0.16)' },
         },
         {
           name: '告警量',
@@ -139,7 +140,7 @@ export default function Dashboard() {
           showSymbol: false,
           yAxisIndex: 1,
           data: points.map((point) => point.alerts),
-          itemStyle: { color: '#fa541c' },
+          itemStyle: { color: CHART.severity.high },
           lineStyle: { width: 2 },
         },
       ],
@@ -159,8 +160,8 @@ export default function Dashboard() {
           type: 'pie',
           radius: ['46%', '70%'],
           center: ['50%', '45%'],
-          itemStyle: { borderColor: '#1a222c', borderWidth: 2 },
-          label: { color: '#c7d0d9', formatter: '{b}: {c}' },
+          itemStyle: { borderColor: CHART.card, borderWidth: 2 },
+          label: { color: PALETTE.textSecondary, formatter: '{b}: {c}' },
           data: severities.map((level) => ({
             name: SEVERITY_LABELS[level],
             value: distribution ? distribution[level] : 0,
@@ -194,7 +195,7 @@ export default function Dashboard() {
           type: 'bar',
           barWidth: 14,
           data: ordered.map((rule) => rule.count),
-          itemStyle: { color: '#13c2c2', borderRadius: [0, 4, 4, 0] },
+          itemStyle: { color: CHART.cyan, borderRadius: [0, 4, 4, 0] },
           label: { show: true, position: 'right', color: AXIS_COLOR },
         },
       ],
@@ -212,7 +213,8 @@ export default function Dashboard() {
           type: 'pie',
           radius: '68%',
           center: ['50%', '44%'],
-          label: { color: '#c7d0d9', formatter: '{b}: {c}' },
+          itemStyle: { borderColor: CHART.card, borderWidth: 2 },
+          label: { color: PALETTE.textSecondary, formatter: '{b}: {c}' },
           data: sourceTypes.map((item) => ({ name: item.name, value: item.count })),
         },
       ],
@@ -300,7 +302,7 @@ export default function Dashboard() {
             title="日志总量"
             value={overview?.logs_total ?? 0}
             icon={<FileTextOutlined />}
-            color="#177ddc"
+            color={PALETTE.primary}
             hint={`统计范围：${rangeLabel}`}
           />
         </Col>
@@ -309,7 +311,7 @@ export default function Dashboard() {
             title="告警总量"
             value={alertsTotal}
             icon={<AlertOutlined />}
-            color="#13c2c2"
+            color={PALETTE.cyan}
             hint={`未处理 ${formatNumber(openAlerts)} 条`}
           />
         </Col>
@@ -318,7 +320,7 @@ export default function Dashboard() {
             title="未处理告警"
             value={openAlerts}
             icon={<BugOutlined />}
-            color="#faad14"
+            color={PALETTE.warning}
             hint={
               alertsTotal > 0
                 ? `占全部告警 ${((openAlerts / alertsTotal) * 100).toFixed(1)}%`
@@ -331,7 +333,7 @@ export default function Dashboard() {
             title="严重告警数"
             value={seriousAlerts}
             icon={<ThunderboltOutlined />}
-            color="#cf1322"
+            color={PALETTE.danger}
             hint={`严重 ${severityDistribution.critical} · 高危 ${severityDistribution.high}`}
           />
         </Col>
