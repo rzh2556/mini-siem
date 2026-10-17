@@ -675,4 +675,30 @@ export interface FirewallBansResponse {
   provider: string;
 }
 
+/** 某条告警源 IP 的封禁状态 */
+export interface AlertFirewallState {
+  src_ip: string;
+  banned: boolean;
+  ban: FirewallBanRow | null;
+  /** 自动封禁总开关是否打开 */
+  enabled: boolean;
+  /** 当前是否为演练模式（手动封禁不受影响） */
+  dry_run: boolean;
+  provider_label: string;
+  /** 是否探测到可用防火墙 */
+  available: boolean;
+}
+
+/** 在告警详情页封禁源 IP 的入参 */
+export interface AlertBanRequest {
+  seconds?: number;
+  reason?: string;
+}
+
+/** 告警封禁结果 */
+export interface AlertBanResponse {
+  message: string;
+  ban: FirewallBanRow;
+}
+
 

@@ -469,3 +469,10 @@ class FirewallBanRequest(BaseModel):
     reason: str = Field(default="", max_length=200)
 
 
+class AlertBanRequest(BaseModel):
+    """在告警详情页封禁源 IP 的入参（IP 取自告警本身）。"""
+
+    seconds: int | None = Field(default=None, ge=60, le=2_592_000)
+    reason: str = Field(default="", max_length=200)
+
+

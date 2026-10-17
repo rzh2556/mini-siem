@@ -35,6 +35,7 @@ COMMAND_TIMEOUT = 10
 IPTABLES_CHAIN = "MINISIEM_BAN"
 NFT_TABLE = "minisiem"
 NFT_SET = "banned"
+NFT_SET_V6 = "banned6"
 WIN_RULE_PREFIX = "MiniSIEM-Ban-"
 
 PERMISSION_HINTS = (
@@ -86,17 +87,30 @@ def _run(argv: list[str], input_text: str | None = None, timeout: int = COMMAND_
     except OSError as exc:
         raise FirewallError(f"命令无法执行：{exc}") from exc
     if completed.returncode != 0:
-        detail = (completed.stderr or completed.stdout or "").strip()
+        detail = _sanitize((completed.stderr or completed.stdout or "").strip())
         lowered = detail.lower()
+        logger.warning(
+            "防火墙命令失败：%s（退出码 %s）%s",
+            " ".join(argv),
+            completed.returncode,
+            f"：{detail}" if detail else "（无错误输出）",
+        )
         if any(hint in lowered for hint in PERMISSION_HINTS):
             raise FirewallError(
                 "权限不足：封禁需要 root 或 CAP_NET_ADMIN 权限。"
-                "裸机部署请给 systemd 单元加 AmbientCapabilities=CAP_NET_ADMIN（见 README）"
+                "裸机部署请给 systemd 单元加 AmbientCapabilities=CAP_NET_ADMIN 后 "
+                "systemctl daemon-reload && systemctl restart mini-siem（见 README）"
             )
         raise FirewallError(
-            f"{' '.join(argv[:3])} 执行失败：{detail[:300] or f'退出码 {completed.returncode}'}"
+            f"{' '.join(argv[:3])} 执行失败（退出码 {completed.returncode}）："
+            f"{detail[:300] or '没有错误输出，请手动执行该命令确认原因'}"
         )
     return completed.stdout or ""
+
+
+def _sanitize(text: str) -> str:
+    """压缩多余空白，便于展示在界面上。"""
+    return " ".join(text.split())
 
 
 def _try_run(argv: list[str]) -> bool:
@@ -119,6 +133,24 @@ class FirewallProvider:
     def available(cls) -> bool:
         """本机是否具备该防火墙。"""
         return False
+
+    @classmethod
+    def probe(cls) -> tuple[bool, str]:
+        """尝试一条只读命令，确认当前进程真的能操作该防火墙。
+
+        返回 (是否可用, 不可用原因)。`available()` 只看命令是否存在，
+        权限不足时命令依然存在，所以封禁会在真正下发时才失败 —— 这里提前暴露。
+        """
+        command = cls.PROBE_COMMAND
+        if not command:
+            return cls.available(), ""
+        try:
+            _run(list(command))
+        except FirewallError as exc:
+            return False, _sanitize(str(exc))[:160]
+        return True, ""
+
+    PROBE_COMMAND: tuple[str, ...] = ()
 
     def describe(self) -> str:
         """返回一段用于界面展示的实现说明。"""
@@ -146,6 +178,7 @@ class FirewalldProvider(FirewallProvider):
     name = "firewalld"
     label = "firewalld"
     priority = 10
+    PROBE_COMMAND = ("firewall-cmd", "--list-all")
 
     @classmethod
     def available(cls) -> bool:
@@ -193,6 +226,7 @@ class UfwProvider(FirewallProvider):
     name = "ufw"
     label = "ufw"
     priority = 20
+    PROBE_COMMAND = ("ufw", "status")
 
     @classmethod
     def available(cls) -> bool:
@@ -240,52 +274,100 @@ class NftProvider(FirewallProvider):
     name = "nftables"
     label = "nftables"
     priority = 30
+    PROBE_COMMAND = ("nft", "list", "ruleset")
 
     @classmethod
     def available(cls) -> bool:
         return shutil.which("nft") is not None
 
     def describe(self) -> str:
-        return f"nftables 集合 inet {NFT_TABLE} / {NFT_SET}"
+        return f"nftables 集合 inet {NFT_TABLE} / {NFT_SET}、{NFT_SET_V6}"
 
     def _table_exists(self) -> bool:
         return _try_run(["nft", "list", "table", "inet", NFT_TABLE])
 
+    def _add(self, args: list[str]) -> None:
+        """执行一条 nft 命令；对象已存在（File exists）视为成功。"""
+        try:
+            _run(["nft", *args])
+        except FirewallError as exc:
+            text = str(exc).lower()
+            if "exist" in text or "file exists" in text:
+                return
+            raise
+
     def ensure(self) -> None:
-        if self._table_exists():
-            return
-        script = (
-            f"add table inet {NFT_TABLE}\n"
-            f"add set inet {NFT_TABLE} {NFT_SET} {{ type ipv4_addr; }}\n"
-            f"add chain inet {NFT_TABLE} input {{ type filter hook input priority 0; policy accept; }}\n"
-            f"add rule inet {NFT_TABLE} input ip saddr @{NFT_SET} drop\n"
+        """幂等地准备好 table / 两个集合 / input 链与 drop 规则。"""
+        self._add(["add", "table", "inet", NFT_TABLE])
+        self._add(["add", "set", "inet", NFT_TABLE, NFT_SET, "{", "type", "ipv4_addr;", "}"])
+        self._add(["add", "set", "inet", NFT_TABLE, NFT_SET_V6, "{", "type", "ipv6_addr;", "}"])
+        self._add(
+            [
+                "add",
+                "chain",
+                "inet",
+                NFT_TABLE,
+                "input",
+                "{",
+                "type",
+                "filter",
+                "hook",
+                "input",
+                "priority",
+                "0;",
+                "policy",
+                "accept;",
+                "}",
+            ]
         )
-        _run(["nft", "-f", "-"], input_text=script)
+        rules = self._list_chain()
+        if f"@{NFT_SET}" not in rules:
+            self._add(["add", "rule", "inet", NFT_TABLE, "input", "ip", "saddr", f"@{NFT_SET}", "drop"])
+        if f"@{NFT_SET_V6}" not in rules:
+            self._add(
+                ["add", "rule", "inet", NFT_TABLE, "input", "ip6", "saddr", f"@{NFT_SET_V6}", "drop"]
+            )
+
+    def _list_chain(self) -> str:
+        try:
+            return _run(["nft", "list", "chain", "inet", NFT_TABLE, "input"])
+        except FirewallError:
+            return ""
+
+    @staticmethod
+    def _set_for(ip: str) -> str:
+        return NFT_SET_V6 if ":" in ip else NFT_SET
 
     def ban(self, ip: str) -> None:
         self.ensure()
+        target = self._set_for(ip)
         try:
-            _run(["nft", "add", "element", "inet", NFT_TABLE, NFT_SET, "{", ip, "}"])
+            _run(["nft", "add", "element", "inet", NFT_TABLE, target, "{", ip, "}"])
         except FirewallError as exc:
             # 集合里已存在同 IP 时 nft 会报 File exists，视为成功
-            if "exists" not in str(exc).lower():
+            if "exist" not in str(exc).lower():
                 raise
 
     def unban(self, ip: str) -> None:
         if not self._table_exists():
             return
+        target = self._set_for(ip)
         try:
-            _run(["nft", "delete", "element", "inet", NFT_TABLE, NFT_SET, "{", ip, "}"])
+            _run(["nft", "delete", "element", "inet", NFT_TABLE, target, "{", ip, "}"])
         except FirewallError as exc:
-            if "no such" not in str(exc).lower():
+            lowered = str(exc).lower()
+            if "no such" not in lowered and "does not exist" not in lowered:
                 logger.debug("nft 解封 %s 失败：%s", ip, exc)
 
     def list_banned(self) -> list[str]:
-        try:
-            output = _run(["nft", "list", "set", "inet", NFT_TABLE, NFT_SET])
-        except FirewallError:
-            return []
-        return _extract_addresses(output)
+        found: list[str] = []
+        for name in (NFT_SET, NFT_SET_V6):
+            try:
+                output = _run(["nft", "list", "set", "inet", NFT_TABLE, name])
+            except FirewallError:
+                continue
+            found.extend(_extract_addresses(output))
+        return found
 
 
 class IptablesProvider(FirewallProvider):
@@ -294,6 +376,7 @@ class IptablesProvider(FirewallProvider):
     name = "iptables"
     label = "iptables"
     priority = 40
+    PROBE_COMMAND = ("iptables", "-S")
 
     @classmethod
     def available(cls) -> bool:
@@ -341,6 +424,7 @@ class WindowsFirewallProvider(FirewallProvider):
     name = "windows"
     label = "Windows 防火墙"
     priority = 5
+    PROBE_COMMAND = ("netsh", "advfirewall", "show", "allprofiles", "state")
 
     @classmethod
     def available(cls) -> bool:
@@ -403,19 +487,32 @@ PROVIDER_BY_NAME = {cls.name: cls for cls in PROVIDER_CLASSES}
 
 
 def detect_providers() -> list[dict[str, Any]]:
-    """探测本机可用的防火墙，返回按优先级排序的列表。"""
+    """探测本机可用的防火墙，返回按优先级排序的列表。
+
+    除了检查命令是否存在，还会执行一条只读命令确认当前进程真的有权限操作，
+    否则「探测到 nftables」但封禁时才发现没权限，用户只能看到一条失败记录。
+    """
     result: list[dict[str, Any]] = []
     for cls in sorted(PROVIDER_CLASSES, key=lambda item: item.priority):
         try:
             available = cls.available()
         except (OSError, subprocess.SubprocessError):
             available = False
+        note = cls().describe()
+        if available:
+            try:
+                ok, reason = cls.probe()
+            except (OSError, subprocess.SubprocessError) as exc:  # pragma: no cover - 环境异常
+                ok, reason = False, str(exc)
+            if not ok:
+                available = False
+                note = f"{note}；但当前进程无法操作（{reason}），请检查 CAP_NET_ADMIN 权限"
         result.append(
             {
                 "name": cls.name,
                 "label": cls.label,
                 "available": available,
-                "note": cls().describe(),
+                "note": note,
             }
         )
     return result

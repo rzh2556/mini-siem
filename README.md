@@ -366,9 +366,24 @@ suppression:
 
 **权限要求**：
 
-- 裸机部署：`deploy/mini-siem.service` 已为用户授予 `CAP_NET_ADMIN`（配合 `NoNewPrivileges` 的 ambient 能力），无需 root 运行；不需要自动封禁时可把这两行注释掉。
+- 裸机部署：`deploy/mini-siem.service` 已为用户授予 `CAP_NET_ADMIN`（配合 `NoNewPrivileges` 的 ambient 能力），无需 root 运行；不需要自动封禁时可把这两行注释掉。**改了单元文件必须 `systemctl daemon-reload && systemctl restart mini-siem` 才生效**。
 - Docker 部署：编排中已加 `cap_add: [NET_ADMIN]`，但**容器内封禁只作用于容器自己的网络命名空间**，要真正封宿主机流量请改用裸机部署或 host 网络。
 - 手动封禁（界面上的「立即封禁」）不受演练模式限制，会立即真实下发，同样会拒绝内网/回环地址。
+
+**封禁入口有两个**：
+
+1. 「系统设置 → 防火墙封禁」：填 IP 手动封禁，管理全部封禁记录。
+2. 「告警中心 → 点开任一条告警 → 处置 · 封禁源 IP」：直接封禁这条告警的源 IP，可选时长，封禁后按钮变成「解封该 IP」。这个入口同样**不受演练模式限制**（点击即真实下发）。
+
+「重新探测」会真正执行一条只读命令（`nft list ruleset` / `iptables -S` / `ufw status` / `firewall-cmd --list-all` / `netsh advfirewall show`）确认当前进程有没有权限，而不只是看命令是否存在。若探测结果写着「但当前进程无法操作（…）」，说明命令存在但缺权限，按提示修权限即可，不必等封禁失败才发现。
+
+**nftables 说明**：封禁使用独立表 `inet minisiem`，集合 `banned` / `banned6` 分别存 IPv4 与 IPv6，创建过程幂等，重复执行不会重复加规则。若 `nft` 报权限错误会直接提示「权限不足：封禁需要 root 或 CAP_NET_ADMIN 权限」。排查命令：
+
+```bash
+systemctl show mini-siem | grep -E 'AmbientCapabilities|CapabilityBoundingSet'
+sudo -u minisiem nft list ruleset                      # 验证该用户能否操作 nft
+journalctl -u mini-siem -n 50 | grep 防火墙命令失败      # 失败时会记录完整命令与 stderr
+```
 
 封禁记录保存在系统库（`firewall_bans` 表），可查历史、可一键解封；服务重启后仍能继续处理未到期的解封。
 
@@ -556,6 +571,11 @@ Mini SIEM 可以接入大模型，帮助值班人员快速判断一条告警是�
 | PATCH | `/api/v1/alerts/{id}` | 更新告警状态与备注 |
 | POST | `/api/v1/alerts/bulk` | 批量更新告警状态 |
 | POST | `/api/v1/alerts/purge` | 清空全部告警及其 AI 研判结果（管理员，不影响日志） |
+| GET | `/api/v1/alerts/{id}/firewall` | 查看该告警源 IP 是否已在封禁中 |
+| POST | `/api/v1/alerts/{id}/ban` | 一键封禁该告警的源 IP（管理员，真实下发） |
+| DELETE | `/api/v1/alerts/{id}/ban` | 解封该告警的源 IP（管理员） |
+| GET | `/api/v1/alerts/{id}/analysis` | 查看该告警的历史 AI 研判 |
+| POST | `/api/v1/alerts/{id}/analyze` | 用 AI 研判这一条告警（管理员） |
 | GET | `/api/v1/rules` | 规则列表（含内置/自定义来源标识） |
 | POST | `/api/v1/rules` | 新增自定义规则（管理员） |
 | PUT | `/api/v1/rules/{id}` | 修改自定义规则（管理员，内置规则不可改） |
@@ -655,7 +675,10 @@ Docker 部署可进入容器执行：`docker compose exec backend python reset_a
 参考第八节配置 GeoIP；内网 IP 与保留地址不会解析，属正常现象。
 
 **自动封禁没有生效**
-按顺序排查：①「系统设置 → 防火墙封禁」里总开关是否打开；②是否仍处于**演练模式**（演练只记录不下发）；③告警等级是否达到「触发的最低等级」；④「仅对这些规则生效」是否把该规则排除在外；⑤对方 IP 是否内网/回环或在忽略列表中（这些永远不封禁）；⑥本机是否真的装了防火墙（点「重新探测」查看结果）；⑦裸机部署是否给服务授予了 `CAP_NET_ADMIN`。上传的历史日志不会触发封禁，这是设计如此。
+按顺序排查：①「系统设置 → 防火墙封禁」里总开关是否打开；②是否仍处于**演练模式**（演练只记录不下发）；③告警等级是否达到「触发的最低等级」；④「仅对这些规则生效」是否把该规则排除在外；⑤对方 IP 是否内网/回环或在忽略列表中（这些永远不封禁）；⑥点「重新探测」看是否报「当前进程无法操作（…）」——命令存在但没权限时探测里会直接写明原因；⑦裸机部署是否给服务授予了 `CAP_NET_ADMIN` 并 `daemon-reload` 重启过。上传的历史日志不会触发封禁，这是设计如此。
+
+**封禁记录显示「最近一次封禁失败」**
+卡片上会直接显示失败原因（已包含命令的 stderr）。常见两种：一是权限不足（按上面的 ⑦ 处理）；二是防火墙实现选错（例如机器上没有 firewalld 却手动选死了它），把「防火墙实现」改回「自动选择」，或按探测结果指定可用的那个。想看完整命令与输出执行 `journalctl -u mini-siem -n 50 | grep 防火墙命令失败`。
 
 **版本号是怎么来的**
 版本号形如 `1.1.0+a1b2c3d`：前半段是发版号（`backend/app/__init__.py` 的 `__version__`，只在发版时递增），后半段是当前代码的 git 提交短哈希，工作区有未提交改动时再加 `.dirty`。所以每次代码更新后重启服务，界面左下角与「系统设置 → 概览」的版本号会自动变化。无 git 环境（例如只拷贝了代码目录）时会退化为纯发版号，也可用环境变量 `APP_VERSION` 覆盖。

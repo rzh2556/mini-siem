@@ -15,7 +15,8 @@ from app.api.utils import (
     time_range_filter,
 )
 from app.engine import ai
-from app.models.schemas import AlertUpdate, BulkAlertUpdate, SearchResult
+from app.engine.firewall import FirewallError, FirewallManager, format_ban_row
+from app.models.schemas import AlertBanRequest, AlertUpdate, BulkAlertUpdate, SearchResult
 from app.state import state
 
 logger = logging.getLogger(__name__)
@@ -161,6 +162,23 @@ async def _load_alert(alert_id: str) -> dict[str, Any]:
     return alert
 
 
+def _require_firewall() -> FirewallManager:
+    """取出防火墙管理器；未初始化时 503。"""
+    if state.firewall is None:
+        raise HTTPException(status_code=503, detail="系统尚未初始化完成，请稍后重试")
+    return state.firewall
+
+
+def _active_ban_for(ip: str) -> dict[str, Any] | None:
+    """在生效中的封禁列表里找这个 IP。"""
+    if not ip or state.system is None:
+        return None
+    for row in state.system.active_firewall_bans():
+        if row.get("ip") == ip:
+            return format_ban_row(row)
+    return None
+
+
 @router.get("/{alert_id}/analysis", summary="查看该告警的历史 AI 研判")
 async def get_analysis(alert_id: str, limit: int = Query(default=5, ge=1, le=20)) -> dict[str, Any]:
     """返回某条告警最近一次的研判结果与历史记录（不会触发新的模型调用）。"""
@@ -226,5 +244,85 @@ async def delete_analysis(alert_id: str) -> dict[str, Any]:
         raise HTTPException(status_code=503, detail="系统尚未初始化完成，请稍后重试")
     removed = state.system.purge_analyses(alert_id)
     return {"deleted": removed}
+
+
+@router.get("/{alert_id}/firewall", summary="查看该告警源 IP 的封禁状态")
+async def get_alert_firewall(alert_id: str) -> dict[str, Any]:
+    """返回该告警源 IP 当前是否处于封禁中，供详情页展示按钮状态。"""
+    firewall = _require_firewall()
+    alert = await _load_alert(alert_id)
+    src_ip = str(alert.get("src_ip") or "")
+    banned = _active_ban_for(src_ip)
+    status = await firewall.status()
+    return {
+        "src_ip": src_ip,
+        "banned": banned is not None,
+        "ban": banned,
+        "enabled": bool(status["config"]["enabled"]),
+        "dry_run": bool(status["config"]["dry_run"]),
+        "provider_label": status["provider_label"],
+        "available": bool(status["available"]),
+    }
+
+
+@router.post(
+    "/{alert_id}/ban",
+    summary="封禁该告警的源 IP",
+    dependencies=[Depends(require_admin)],
+)
+async def ban_alert_source(
+    alert_id: str,
+    payload: AlertBanRequest | None = None,
+    operator: str = Depends(require_admin),
+) -> dict[str, Any]:
+    """在告警详情页一键封禁源 IP（真实下发，不受演练模式限制）。"""
+    firewall = _require_firewall()
+    alert = await _load_alert(alert_id)
+    src_ip = str(alert.get("src_ip") or "").strip()
+    if not src_ip:
+        raise HTTPException(status_code=400, detail="该告警没有源 IP，无法封禁")
+    options = payload or AlertBanRequest()
+    reason = (options.reason or "").strip() or f"告警处置：{alert.get('rule_name') or alert_id}"
+    try:
+        result = await firewall.ban(
+            src_ip,
+            seconds=options.seconds,
+            reason=reason,
+            rule_id=str(alert.get("rule_id") or ""),
+            alert_id=alert_id,
+            operator="manual",
+            respect_dry_run=False,
+        )
+    except FirewallError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    logger.info("管理员 %s 从告警 %s 封禁了 %s", operator, alert_id, src_ip)
+    row = format_ban_row(result)
+    row["reason"] = reason
+    return {
+        "message": f"已封禁 {src_ip}（{result['provider']}，到期 {result['expires_at'] or '永久'}）",
+        "ban": row,
+    }
+
+
+@router.delete(
+    "/{alert_id}/ban",
+    summary="解封该告警的源 IP",
+    dependencies=[Depends(require_admin)],
+)
+async def unban_alert_source(alert_id: str, operator: str = Depends(require_admin)) -> dict[str, Any]:
+    """解封该告警源 IP（等价于在系统设置里解封）。"""
+    firewall = _require_firewall()
+    alert = await _load_alert(alert_id)
+    src_ip = str(alert.get("src_ip") or "").strip()
+    if not src_ip:
+        raise HTTPException(status_code=400, detail="该告警没有源 IP")
+    try:
+        closed = await firewall.unban(src_ip, reason="告警处置解封")
+    except FirewallError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if not closed:
+        raise HTTPException(status_code=404, detail=f"{src_ip} 当前不在封禁列表中")
+    logger.info("管理员 %s 从告警 %s 解封了 %s", operator, alert_id, src_ip)
+    return {"message": f"已解封 {src_ip}"}
 
 

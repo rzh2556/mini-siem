@@ -8,15 +8,29 @@ import {
   Drawer,
   Empty,
   List,
+  Popconfirm,
+  Select,
   Space,
   Spin,
   Tag,
   Typography,
   message,
 } from 'antd';
-import { BulbOutlined, RobotOutlined } from '@ant-design/icons';
-import { analyzeAlert, fetchAlertAnalysis, updateAlert } from '../api/endpoints';
-import type { AIAnalysisResult, Alert, AlertStatus } from '../api/types';
+import { BulbOutlined, RobotOutlined, SafetyCertificateOutlined } from '@ant-design/icons';
+import {
+  analyzeAlert,
+  banAlertSource,
+  fetchAlertAnalysis,
+  fetchAlertFirewall,
+  unbanAlertSource,
+  updateAlert,
+} from '../api/endpoints';
+import type {
+  AIAnalysisResult,
+  Alert,
+  AlertFirewallState,
+  AlertStatus,
+} from '../api/types';
 import { formatTime } from '../utils/format';
 import SeverityTag from './SeverityTag';
 
@@ -33,6 +47,16 @@ export const STATUS_COLORS: Record<AlertStatus, string> = {
   acknowledged: 'gold',
   closed: 'default',
 };
+
+/** 封禁时长预设（与后端 ban_seconds 的 60~2592000 约束一致） */
+const BAN_DURATION_OPTIONS = [
+  { value: 600, label: '10 分钟' },
+  { value: 1800, label: '30 分钟' },
+  { value: 3600, label: '1 小时' },
+  { value: 21600, label: '6 小时' },
+  { value: 86400, label: '1 天' },
+  { value: 604800, label: '7 天' },
+];
 
 /** 抽屉属性 */
 interface AlertDetailDrawerProps {
@@ -61,6 +85,69 @@ export default function AlertDetailDrawer({
   const [analysis, setAnalysis] = useState<AIAnalysisResult | null>(null);
   const [analysisLoading, setAnalysisLoading] = useState(false);
   const [analysisError, setAnalysisError] = useState<string | null>(null);
+  // ---- 源 IP 封禁 ----
+  const [firewallState, setFirewallState] = useState<AlertFirewallState | null>(null);
+  const [banLoading, setBanLoading] = useState(false);
+  const [banSeconds, setBanSeconds] = useState(3600);
+
+  /** 打开抽屉时读取该告警源 IP 的封禁状态 */
+  useEffect(() => {
+    if (!open || !alert?.id || !alert.src_ip) {
+      setFirewallState(null);
+      return;
+    }
+    let cancelled = false;
+    fetchAlertFirewall(alert.id)
+      .then((data) => {
+        if (!cancelled) {
+          setFirewallState(data);
+        }
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, [open, alert?.id, alert?.src_ip]);
+
+  /** 一键封禁源 IP */
+  const handleBan = async () => {
+    if (!alert?.id) {
+      return;
+    }
+    setBanLoading(true);
+    try {
+      const result = await banAlertSource(alert.id, { seconds: banSeconds });
+      message.success(result.message);
+      setFirewallState(await fetchAlertFirewall(alert.id));
+    } catch (error) {
+      const detail = (error as { response?: { data?: { detail?: string } } })?.response?.data?.detail;
+      if (detail) {
+        message.error(detail);
+      }
+    } finally {
+      setBanLoading(false);
+    }
+  };
+
+  /** 解封源 IP */
+  const handleUnban = async () => {
+    if (!alert?.id) {
+      return;
+    }
+    setBanLoading(true);
+    try {
+      const result = await unbanAlertSource(alert.id);
+      message.success(result.message);
+      setFirewallState(await fetchAlertFirewall(alert.id));
+    } catch (error) {
+      const detail = (error as { response?: { data?: { detail?: string } } })?.response?.data?.detail;
+      if (detail) {
+        message.error(detail);
+      }
+    } finally {
+      setBanLoading(false);
+    }
+  };
 
   /** 打开抽屉（或切换告警）时读取已有研判结果，不触发新的模型调用 */
   useEffect(() => {
@@ -211,6 +298,75 @@ export default function AlertDetailDrawer({
             ))
           ) : (
             <Typography.Text type="secondary">无标签</Typography.Text>
+          )}
+
+          <Divider orientation="left">处置 · 封禁源 IP</Divider>
+          {alert.src_ip ? (
+            <Space direction="vertical" style={{ width: '100%' }} size="small">
+              <Space wrap>
+                <span>
+                  源 IP：<Typography.Text code>{alert.src_ip}</Typography.Text>
+                </span>
+                {firewallState?.banned ? <Tag color="red">已封禁</Tag> : null}
+                {firewallState?.dry_run ? (
+                  <Tag color="gold">策略为演练模式，手动封禁仍会真实下发</Tag>
+                ) : null}
+                {firewallState?.provider_label ? (
+                  <Tag>{firewallState.provider_label}</Tag>
+                ) : null}
+              </Space>
+
+              {firewallState?.banned && firewallState.ban ? (
+                <>
+                  <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                    {firewallState.ban.reason || '无原因'} · 到期 {firewallState.ban.expires_at_text}
+                  </Typography.Text>
+                  <Button
+                    size="small"
+                    icon={<SafetyCertificateOutlined />}
+                    loading={banLoading}
+                    onClick={handleUnban}
+                  >
+                    解封该 IP
+                  </Button>
+                </>
+              ) : (
+                <Space wrap>
+                  <Select
+                    size="small"
+                    value={banSeconds}
+                    onChange={setBanSeconds}
+                    options={BAN_DURATION_OPTIONS}
+                    style={{ width: 110 }}
+                  />
+                  <Popconfirm
+                    title={`确认封禁 ${alert.src_ip}？`}
+                    description="会立即在本机防火墙下发阻断规则，该 IP 将无法访问本机。"
+                    okText="确认封禁"
+                    okButtonProps={{ danger: true }}
+                    cancelText="取消"
+                    onConfirm={handleBan}
+                  >
+                    <Button
+                      size="small"
+                      type="primary"
+                      danger
+                      icon={<SafetyCertificateOutlined />}
+                      loading={banLoading}
+                    >
+                      封禁源 IP
+                    </Button>
+                  </Popconfirm>
+                  {firewallState && !firewallState.available ? (
+                    <Typography.Text type="danger" style={{ fontSize: 12 }}>
+                      未探测到可用防火墙，请在系统设置中检查权限
+                    </Typography.Text>
+                  ) : null}
+                </Space>
+              )}
+            </Space>
+          ) : (
+            <Typography.Text type="secondary">该告警没有源 IP，无法封禁</Typography.Text>
           )}
 
           <Divider orientation="left">AI 研判</Divider>

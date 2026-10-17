@@ -7,6 +7,9 @@ import type {
   AIConfigSaveResponse,
   AITestResponse,
   Alert,
+  AlertBanRequest,
+  AlertBanResponse,
+  AlertFirewallState,
   AlertQuery,
   AlertStatus,
   AttackersResponse,
@@ -422,6 +425,29 @@ export async function unbanIp(ip: string): Promise<{ message: string }> {
   const { data } = await client.delete<{ message: string }>(
     `/admin/firewall/bans/${encodeURIComponent(ip)}`,
   );
+  return data;
+}
+
+// ---------------------------------------------------------------- 告警处置：封禁源 IP
+
+/** 查看某条告警源 IP 当前的封禁状态。 */
+export async function fetchAlertFirewall(alertId: string): Promise<AlertFirewallState> {
+  const { data } = await client.get<AlertFirewallState>(`/alerts/${alertId}/firewall`);
+  return data;
+}
+
+/** 在告警详情页一键封禁源 IP（真实下发，不受演练模式限制）。 */
+export async function banAlertSource(
+  alertId: string,
+  payload: AlertBanRequest = {},
+): Promise<AlertBanResponse> {
+  const { data } = await client.post<AlertBanResponse>(`/alerts/${alertId}/ban`, payload);
+  return data;
+}
+
+/** 解封某条告警的源 IP。 */
+export async function unbanAlertSource(alertId: string): Promise<{ message: string }> {
+  const { data } = await client.delete<{ message: string }>(`/alerts/${alertId}/ban`);
   return data;
 }
 
