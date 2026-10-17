@@ -24,6 +24,7 @@ import AISettingsCard from '../components/AISettingsCard';
 import {
   fetchSettings,
   fetchSystemInfo,
+  purgeAlerts,
   purgeLogs,
   regenerateAgentToken,
   saveSettings,
@@ -87,6 +88,8 @@ export default function AdminSettings() {
   const [saving, setSaving] = useState(false);
   // 清空全部日志（危险操作）的执行状态
   const [purging, setPurging] = useState(false);
+  // 清空全部告警（危险操作）的执行状态
+  const [purgingAlerts, setPurgingAlerts] = useState(false);
 
   /** 加载系统信息与全部配置 */
   const load = useCallback(async () => {
@@ -144,6 +147,22 @@ export default function AdminSettings() {
       // 错误提示由 axios 拦截器统一处理
     } finally {
       setPurging(false);
+    }
+  };
+
+  /** 清空全部告警与这些告警的 AI 研判结果（危险操作，不可恢复，不影响日志） */
+  const handlePurgeAlerts = async () => {
+    setPurgingAlerts(true);
+    try {
+      const result = await purgeAlerts();
+      const suffix = result.analyses ? `，同时清理 ${result.analyses} 条 AI 研判记录` : '';
+      message.success(`已清空 ${result.deleted} 条告警${suffix}`);
+      const systemInfo = await fetchSystemInfo();
+      setInfo(systemInfo);
+    } catch {
+      // 错误提示由 axios 拦截器统一处理
+    } finally {
+      setPurgingAlerts(false);
     }
   };
 
@@ -359,20 +378,34 @@ export default function AdminSettings() {
 
             <Card title="数据清理" size="small" style={{ marginBottom: 16 }}>
               <Typography.Paragraph type="secondary" style={{ fontSize: 12 }}>
-                一次性清空日志库中的<strong>全部日志</strong>与上传批次记录，操作不可恢复；告警数据不受影响。
+                两个操作互不影响、均不可恢复：清空日志只删日志库，清空告警只删告警记录（含这些告警的 AI 研判结果）。
               </Typography.Paragraph>
-              <Popconfirm
-                title="确认清空全部日志？"
-                description="将永久删除数据库中的全部日志与上传记录，且无法恢复。"
-                okText="确认清空"
-                okButtonProps={{ danger: true }}
-                cancelText="取消"
-                onConfirm={handlePurgeLogs}
-              >
-                <Button danger loading={purging}>
-                  清空全部日志
-                </Button>
-              </Popconfirm>
+              <Space wrap>
+                <Popconfirm
+                  title="确认清空全部日志？"
+                  description="将永久删除数据库中的全部日志与上传记录，且无法恢复；告警数据不受影响。"
+                  okText="确认清空"
+                  okButtonProps={{ danger: true }}
+                  cancelText="取消"
+                  onConfirm={handlePurgeLogs}
+                >
+                  <Button danger loading={purging}>
+                    清空全部日志
+                  </Button>
+                </Popconfirm>
+                <Popconfirm
+                  title="确认清空全部告警？"
+                  description="将永久删除数据库中的全部告警记录及其 AI 研判结果，且无法恢复；日志数据不受影响。"
+                  okText="确认清空"
+                  okButtonProps={{ danger: true }}
+                  cancelText="取消"
+                  onConfirm={handlePurgeAlerts}
+                >
+                  <Button danger loading={purgingAlerts}>
+                    清空全部告警
+                  </Button>
+                </Popconfirm>
+              </Space>
             </Card>
 
             <Typography.Paragraph type="secondary" style={{ fontSize: 12 }}>

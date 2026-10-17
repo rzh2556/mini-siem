@@ -517,10 +517,12 @@ Mini SIEM 可以接入大模型，帮助值班人员快速判断一条告警是�
 | GET | `/api/v1/admin/system` | 系统运行信息（版本/Python/CPU/内存/磁盘/运行时长） |
 | GET | `/api/v1/logs/search` | 多条件日志检索（全文/类型/主机/IP/等级/命中规则/时间） |
 | GET | `/api/v1/logs/filters` | 获取筛选项（类型、主机、等级） |
+| POST | `/api/v1/logs/purge` | 清空全部日志与上传批次记录（管理员，不影响告警） |
 | GET | `/api/v1/alerts` | 告警列表（状态/等级/规则/源IP/关键词/时间） |
 | GET | `/api/v1/alerts/{id}` | 告警详情（含原始日志样本） |
 | PATCH | `/api/v1/alerts/{id}` | 更新告警状态与备注 |
 | POST | `/api/v1/alerts/bulk` | 批量更新告警状态 |
+| POST | `/api/v1/alerts/purge` | 清空全部告警及其 AI 研判结果（管理员，不影响日志） |
 | GET | `/api/v1/rules` | 规则列表（含内置/自定义来源标识） |
 | POST | `/api/v1/rules` | 新增自定义规则（管理员） |
 | PUT | `/api/v1/rules/{id}` | 修改自定义规则（管理员，内置规则不可改） |

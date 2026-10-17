@@ -594,6 +594,17 @@ class SQLiteStorage:
         self._conn.commit()
         return removed
 
+    async def purge_alerts(self) -> int:
+        """清空全部告警，返回被清除的告警条数（日志不受影响）。"""
+        return await self._call(self._purge_alerts_sync)
+
+    def _purge_alerts_sync(self) -> int:
+        """同步清空 alerts 表。"""
+        removed = int(self._conn.execute("SELECT COUNT(*) FROM alerts").fetchone()[0])
+        self._conn.execute("DELETE FROM alerts")
+        self._conn.commit()
+        return removed
+
     async def index_alert(self, doc: dict[str, Any], alert_id: str | None = None) -> str:
         """写入或覆盖一条告警，返回告警 ID。"""
         new_id = alert_id or uuid.uuid4().hex

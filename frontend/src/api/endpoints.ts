@@ -116,6 +116,12 @@ export async function bulkUpdateAlerts(
   return data;
 }
 
+/** 清空全部告警（含这些告警的 AI 研判结果，不影响日志）。 */
+export async function purgeAlerts(): Promise<{ deleted: number; analyses: number }> {
+  const { data } = await client.post<{ deleted: number; analyses: number }>('/alerts/purge');
+  return data;
+}
+
 /** 检索归一化日志，返回服务端分页结果。 */
 export async function searchLogs(params: LogQuery): Promise<PageResult<LogEvent>> {
   const { data } = await client.get<PageResult<LogEvent>>('/logs/search', {

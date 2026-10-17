@@ -114,6 +114,25 @@ async def bulk_update(payload: BulkAlertUpdate) -> dict[str, Any]:
     return {"updated": updated}
 
 
+@router.post("/purge", summary="清空全部告警", dependencies=[Depends(require_admin)])
+async def purge_alerts() -> dict[str, Any]:
+    """一次性清空全部告警记录，返回被清除的告警条数与随同清理的 AI 研判条数。
+
+    与「清空全部日志」不同的是这个操作方向相反：日志库不受影响，只删告警。
+    还需要同时处理两处派生状态，否则清空后会出问题：
+
+    * 聚合器内存里的冷却表保存着「已有告警 ID」，不重置的话后续命中会对
+      已不存在的告警做增量更新，增量失败后事件被静默丢弃；
+    * AI 研判结果按 alert_id 存放在系统库，告警删掉后会变成查不到的孤儿记录。
+    """
+    removed = await state.storage.purge_alerts()
+    if state.aggregator is not None:
+        state.aggregator.reset()
+    analyses = state.system.purge_all_analyses() if state.system is not None else 0
+    logger.info("已清空全部告警：告警 %s 条，AI 研判 %s 条", removed, analyses)
+    return {"deleted": removed, "analyses": analyses}
+
+
 # ---------------------------------------------------------------- AI 研判
 
 

@@ -179,3 +179,12 @@ class AlertAggregator:
         now = datetime.now(timezone.utc)
         for key in [k for k, v in self._active.items() if v["expire"] < now]:
             self._active.pop(key, None)
+
+    def reset(self) -> None:
+        """清空内存中的冷却状态（告警被整体删除后必须调用）。
+
+        冷却表里存的是「已有告警的 ID」。告警被清空后若继续沿用这些 ID，
+        :meth:`~AlertAggregator.open_or_update` 会对已不存在的告警做增量更新，
+        增量失败后事件被丢弃，导致清空告警后一段时间内该规则「不再告警」。
+        """
+        self._active.clear()

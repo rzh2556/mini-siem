@@ -247,6 +247,18 @@ class ESStorage:
         )
         return removed
 
+    async def purge_alerts(self) -> int:
+        """清空全部告警，返回被清除的告警条数（日志不受影响）。"""
+        if not await self.client.indices.exists(index=self.alert_index):
+            return 0
+        resp = await self.client.delete_by_query(
+            index=self.alert_index,
+            query={"match_all": {}},
+            refresh=True,
+            conflicts="proceed",
+        )
+        return int(resp.get("deleted", 0))
+
     async def index_alert(self, doc: dict[str, Any], alert_id: str | None = None) -> str:
         """写入或覆盖一条告警，返回告警 ID。"""
         resp = await self.client.index(
