@@ -65,6 +65,21 @@ CREATE TABLE IF NOT EXISTS ai_analyses (
     content    TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_ai_analyses_alert ON ai_analyses (alert_id, id DESC);
+CREATE TABLE IF NOT EXISTS firewall_bans (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    ip            TEXT NOT NULL,
+    rule_id       TEXT,
+    alert_id      TEXT,
+    reason        TEXT NOT NULL DEFAULT '',
+    provider      TEXT NOT NULL DEFAULT '',
+    operator      TEXT NOT NULL DEFAULT 'auto',
+    dry_run       INTEGER NOT NULL DEFAULT 0,
+    created_at    TEXT NOT NULL,
+    expires_at    TEXT,
+    removed_at    TEXT,
+    remove_reason TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_firewall_bans_active ON firewall_bans (ip, removed_at);
 """
 
 
@@ -299,6 +314,107 @@ class SystemStore:
                 (key, json.dumps(value, ensure_ascii=False)),
             )
             self._conn.commit()
+
+    # ---------------- 防火墙封禁记录 ----------------
+
+    def upsert_firewall_ban(
+        self,
+        ip: str,
+        *,
+        rule_id: str | None = None,
+        alert_id: str | None = None,
+        reason: str,
+        provider: str,
+        operator: str,
+        dry_run: bool,
+        expires_at: str | None,
+    ) -> dict[str, Any]:
+        """记录一次封禁；同 IP 已有生效记录时改为续期，避免一次攻击刷出多条。"""
+        now = datetime.now(timezone.utc).isoformat()
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT id, created_at FROM firewall_bans "
+                "WHERE ip = ? AND removed_at IS NULL ORDER BY id DESC LIMIT 1",
+                (ip,),
+            ).fetchone()
+            if row:
+                self._conn.execute(
+                    "UPDATE firewall_bans SET expires_at = ?, reason = ?, provider = ?, "
+                    "operator = ?, dry_run = ? WHERE id = ?",
+                    (expires_at, reason, provider, operator, 1 if dry_run else 0, row["id"]),
+                )
+                self._conn.commit()
+                return {"id": row["id"], "ip": ip, "created_at": row["created_at"], "renewed": True}
+            cursor = self._conn.execute(
+                "INSERT INTO firewall_bans (ip, rule_id, alert_id, reason, provider, operator, "
+                "dry_run, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    ip,
+                    rule_id,
+                    alert_id,
+                    reason,
+                    provider,
+                    operator,
+                    1 if dry_run else 0,
+                    now,
+                    expires_at,
+                ),
+            )
+            self._conn.commit()
+            return {"id": int(cursor.lastrowid or 0), "ip": ip, "created_at": now, "renewed": False}
+
+    def active_firewall_bans(self) -> list[dict[str, Any]]:
+        """返回当前生效的封禁（未解封且未过期）。"""
+        now = datetime.now(timezone.utc).isoformat()
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM firewall_bans WHERE removed_at IS NULL "
+                "AND (expires_at IS NULL OR expires_at > ?) ORDER BY id DESC",
+                (now,),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def firewall_ban_history(self, limit: int = 100) -> list[dict[str, Any]]:
+        """返回最近的封禁记录（含已解封/已过期）。"""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM firewall_bans ORDER BY id DESC LIMIT ?", (limit,)
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def due_firewall_bans(self) -> list[dict[str, Any]]:
+        """返回已到期但还没解封的记录。"""
+        now = datetime.now(timezone.utc).isoformat()
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM firewall_bans WHERE removed_at IS NULL "
+                "AND expires_at IS NOT NULL AND expires_at <= ?",
+                (now,),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def close_firewall_ban(self, ip: str, reason: str) -> int:
+        """把某个 IP 的所有生效封禁标记为已解封。"""
+        now = datetime.now(timezone.utc).isoformat()
+        with self._lock:
+            cursor = self._conn.execute(
+                "UPDATE firewall_bans SET removed_at = ?, remove_reason = ? "
+                "WHERE ip = ? AND removed_at IS NULL",
+                (now, reason, ip),
+            )
+            self._conn.commit()
+            return cursor.rowcount
+
+    def count_firewall_bans(self, operator: str | None = None) -> int:
+        """统计封禁记录总条数（可只统计自动封禁，用于限流）。"""
+        with self._lock:
+            if operator is None:
+                row = self._conn.execute("SELECT COUNT(*) AS c FROM firewall_bans").fetchone()
+            else:
+                row = self._conn.execute(
+                    "SELECT COUNT(*) AS c FROM firewall_bans WHERE operator = ?", (operator,)
+                ).fetchone()
+        return int(row["c"]) if row else 0
 
     def get_settings_overrides(self) -> dict[str, Any]:
         """读取全部受管理的运行参数覆盖值（自动忽略白名单之外的脏数据）。"""

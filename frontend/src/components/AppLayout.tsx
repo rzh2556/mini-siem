@@ -136,7 +136,7 @@ export default function AppLayout({ children }: AppLayoutProps) {
           <Tooltip
             title={
               health
-                ? `版本 ${health.version} · 规则 ${health.rules_enabled}/${health.rules_loaded} 启用 · 存储 ${health.backend} ${
+                ? `版本 ${health.version}${health.commit_date ? `（提交于 ${health.commit_date}）` : ''} · 规则 ${health.rules_enabled}/${health.rules_loaded} 启用 · 存储 ${health.backend} ${
                     health.storage ? '已连接' : '未连接'
                   }`
                 : '暂时无法获取后端信息'
@@ -164,7 +164,8 @@ export default function AppLayout({ children }: AppLayoutProps) {
             </div>
           </Dropdown>
           <Typography.Text type="secondary" className="app-sider__version">
-            {health ? `v${health.version}` : 'v-'}
+            {health ? `v${health.base_version ?? health.version}` : 'v-'}
+            {health?.commit ? <span className="app-sider__commit"> · {health.commit}</span> : null}
           </Typography.Text>
         </div>
       </Layout.Sider>

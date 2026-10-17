@@ -12,11 +12,11 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
-from app import __version__
 from app.api import admin, alerts, auth, ingest, logs, rules, stats
 from app.config import settings
 from app.engine.ai import AnalysisGate, load_config as load_ai_config
 from app.engine.aggregator import AlertAggregator
+from app.engine.firewall import FirewallManager
 from app.engine.geoip import GeoIPResolver
 from app.engine.matcher import RuleEngine
 from app.engine.pipeline import IngestPipeline
@@ -26,6 +26,7 @@ from app.storage.es_client import ESStorage
 from app.storage.sqlite_client import SQLiteStorage
 from app.system import SystemStore
 from app.system.store import EDITABLE_SETTINGS
+from app.version import get_version_info, startup_banner, version_string
 
 logging.basicConfig(
     level=getattr(logging, settings.log_level.upper(), logging.INFO),
@@ -59,6 +60,9 @@ async def _maintenance_loop() -> None:
                     logger.info("存储后端就绪（%s）", settings.storage_backend)
 
             state.pipeline.prune_state()
+
+            # 到期解封：封禁是有期限的，必须由后台任务负责收尾
+            await state.firewall.sweep()
 
             if state.loader.reload_if_changed():
                 state.engine.set_rules(state.loader.rules)
@@ -149,7 +153,8 @@ async def lifespan(app: FastAPI):
     geoip = GeoIPResolver(
         settings.geoip_db_path, settings.geoip_online_fallback, settings.geoip_offline_only
     )
-    pipeline = IngestPipeline(storage, loader, engine, aggregator, geoip)
+    firewall = FirewallManager(system)
+    pipeline = IngestPipeline(storage, loader, engine, aggregator, geoip, firewall)
 
     state.system = system
     state.storage = storage
@@ -158,13 +163,16 @@ async def lifespan(app: FastAPI):
     state.aggregator = aggregator
     state.geoip = geoip
     state.pipeline = pipeline
+    # 防火墙联动：只处理实时采集产生的新告警，配置持久化在系统库
+    state.firewall = firewall
     # AI 分析配置常驻内存，后台保存时热更新；并发闸门限制同时请求的模型调用数
     state.ai = load_ai_config(system)
     state.ai_gate = AnalysisGate()
 
     task = asyncio.create_task(_maintenance_loop())
     logger.info(
-        "Mini SIEM 后端启动完成，规则 %s 条，存储后端 %s，AI 分析 %s",
+        "Mini SIEM 后端启动完成 %s，规则 %s 条，存储后端 %s，AI 分析 %s",
+        startup_banner(),
         len(engine.rules),
         settings.storage_backend,
         "已启用" if state.ai.enabled else "未启用",
@@ -173,6 +181,7 @@ async def lifespan(app: FastAPI):
     yield
 
     task.cancel()
+    await pipeline.close()
     await geoip.close()
     await storage.close()
     system.close()
@@ -182,7 +191,7 @@ async def lifespan(app: FastAPI):
 app = FastAPI(
     title="Mini SIEM",
     description="迷你 SIEM / 日志威胁检测平台：日志采集、规则检测、告警聚合与攻击地图",
-    version=__version__,
+    version=version_string(),
     lifespan=lifespan,
 )
 
@@ -218,9 +227,13 @@ for module in (auth, ingest, logs, alerts, rules, stats, admin):
 async def health() -> dict[str, object]:
     """返回服务与存储后端的健康状态。"""
     storage_ok = await state.storage.ping() if state.storage else False
+    info = get_version_info()
     return {
         "status": "ok" if storage_ok else "degraded",
-        "version": __version__,
+        "version": info.version,
+        "base_version": info.base,
+        "commit": info.commit,
+        "commit_date": info.commit_date,
         "backend": settings.storage_backend,
         "storage": storage_ok,
         "rules_loaded": len(state.loader.rules) if state.loader else 0,

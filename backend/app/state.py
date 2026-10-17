@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from app.engine.ai import AIConfig, AnalysisGate
 from app.engine.aggregator import AlertAggregator
+from app.engine.firewall import FirewallManager
 from app.engine.geoip import GeoIPResolver
 from app.engine.matcher import RuleEngine
 from app.engine.pipeline import IngestPipeline
@@ -21,6 +22,8 @@ class AppState:
     aggregator: AlertAggregator | None = None
     geoip: GeoIPResolver | None = None
     pipeline: IngestPipeline | None = None
+    # 防火墙联动：只对实时采集（Agent 上报）产生的告警生效
+    firewall: FirewallManager | None = None
     # AI 分析：配置常驻内存（后台保存时热更新），并发闸门限制同时请求数
     ai: AIConfig | None = None
     ai_gate: AnalysisGate | None = None

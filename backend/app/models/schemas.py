@@ -443,3 +443,29 @@ class AIAnalysisResult(BaseModel):
     operator: str = ""
     cached: bool = False
 
+
+# ---------------------------------------------------------------- 防火墙封禁
+
+
+class FirewallConfigUpdate(BaseModel):
+    """防火墙联动配置增量更新：只提交要改的字段。"""
+
+    enabled: bool | None = None
+    provider: str | None = None
+    dry_run: bool | None = None
+    min_severity: str | None = None
+    ban_seconds: int | None = Field(default=None, ge=60, le=2_592_000)
+    trigger_rules: list[str] | None = None
+    ignore_ips: str | None = None
+    max_active_bans: int | None = Field(default=None, ge=1, le=10_000)
+    max_bans_per_hour: int | None = Field(default=None, ge=1, le=6_000)
+
+
+class FirewallBanRequest(BaseModel):
+    """手动封禁入参。"""
+
+    ip: str = Field(min_length=1, max_length=64)
+    seconds: int | None = Field(default=None, ge=60, le=2_592_000)
+    reason: str = Field(default="", max_length=200)
+
+

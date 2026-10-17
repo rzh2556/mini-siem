@@ -12,14 +12,21 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException
 
-from app import __version__
 from app.api.utils import require_admin
 from app.config import settings
 from app.engine import ai
-from app.models.schemas import AIConfigUpdate, AITestRequest, SettingsUpdate
+from app.engine.firewall import FirewallError, FirewallManager, format_ban_row
+from app.models.schemas import (
+    AIConfigUpdate,
+    AITestRequest,
+    FirewallBanRequest,
+    FirewallConfigUpdate,
+    SettingsUpdate,
+)
 from app.state import state
 from app.system.env_file import default_env_path, update_env_file
 from app.system.store import EDITABLE_SETTINGS
+from app.version import get_version_info
 
 router = APIRouter(prefix="/admin", tags=["管理后台"], dependencies=[Depends(require_admin)])
 
@@ -147,8 +154,13 @@ async def regenerate_agent_token() -> dict[str, str]:
 async def system_info() -> dict[str, Any]:
     """返回版本、主机、运行时长、存储状态与数据库占用等运维信息。"""
     storage_ok = await state.storage.ping() if state.storage else False
+    info = get_version_info()
     return {
-        "version": __version__,
+        "version": info.version,
+        "base_version": info.base,
+        "commit": info.commit,
+        "commit_date": info.commit_date,
+        **({"dirty": True} if info.dirty else {}),
         "hostname": socket.gethostname(),
         "platform": platform.platform(),
         "python": sys.version.split()[0],
@@ -255,4 +267,107 @@ async def reset_ai_config() -> dict[str, Any]:
         "message": f"AI 配置与 {removed} 条历史分析结果已清空",
         "config": state.ai.public(),
     }
+
+
+# ---------------------------------------------------------------- 防火墙封禁
+
+
+def _require_firewall() -> FirewallManager:
+    """取出防火墙管理器，未初始化时回 503。"""
+    if state.firewall is None:
+        raise HTTPException(status_code=503, detail="系统尚未初始化完成，请稍后重试")
+    return state.firewall
+
+
+@router.get("/firewall", summary="获取防火墙封禁状态")
+async def get_firewall() -> dict[str, Any]:
+    """返回配置、本机防火墙探测结果与当前生效的封禁列表。"""
+    manager = _require_firewall()
+    status = await manager.status()
+    status["bans"] = [format_ban_row(row) for row in status.get("active_bans", [])]
+    status.pop("active_bans", None)
+    status["history"] = [format_ban_row(row) for row in state.system.firewall_ban_history(limit=50)]  # type: ignore[union-attr]
+    return status
+
+
+@router.put("/firewall", summary="保存防火墙封禁配置")
+async def update_firewall(payload: FirewallConfigUpdate) -> dict[str, Any]:
+    """增量保存封禁策略（默认关闭且为演练模式，确认无误后再关闭演练）。"""
+    manager = _require_firewall()
+    changes = payload.model_dump(exclude_none=True)
+    config = manager.save_config(changes)
+    if config["enabled"] and not config["dry_run"]:
+        logger.warning("防火墙自动封禁已启用（真实下发），最低等级=%s", config["min_severity"])
+    hints = ["封禁策略已保存"]
+    if not config["enabled"]:
+        hints.append("当前为关闭状态，不会封禁任何 IP")
+    elif config["dry_run"]:
+        hints.append("当前为演练模式，只记录不真正下发")
+    return {"message": "，".join(hints), "config": config}
+
+
+@router.post("/firewall/detect", summary="重新探测本机防火墙")
+async def detect_firewall() -> dict[str, Any]:
+    """强制重新探测可用的防火墙实现（firewalld / ufw / nftables / iptables / Windows）。"""
+    manager = _require_firewall()
+    providers = manager.providers(force=True)
+    available = [item for item in providers if item["available"]]
+    return {
+        "providers": providers,
+        "available": [item["name"] for item in available],
+        "message": (
+            f"已探测到 {len(available)} 种可用防火墙"
+            if available
+            else "未探测到任何可用的防火墙：请确认已安装 firewalld/ufw/nftables/iptables 之一"
+        ),
+    }
+
+
+@router.get("/firewall/bans", summary="获取封禁记录")
+async def list_firewall_bans(limit: int = 100) -> dict[str, Any]:
+    """返回生效中的封禁与最近的历史记录。"""
+    manager = _require_firewall()
+    limit = max(1, min(limit, 500))
+    active = [format_ban_row(row) for row in state.system.active_firewall_bans()]  # type: ignore[union-attr]
+    history = [format_ban_row(row) for row in state.system.firewall_ban_history(limit=limit)]  # type: ignore[union-attr]
+    return {
+        "active": active,
+        "history": history,
+        "provider": manager.active_provider().name if manager.active_provider() else "",
+    }
+
+
+@router.post("/firewall/bans", summary="手动封禁 IP")
+async def create_firewall_ban(
+    payload: FirewallBanRequest, operator: str = Depends(require_admin)
+) -> dict[str, Any]:
+    """手动封禁一个 IP；内网/回环地址会被拒绝（避免切断自己的管理通道）。"""
+    manager = _require_firewall()
+    manager.providers()
+    try:
+        result = await manager.ban(
+            payload.ip,
+            seconds=payload.seconds,
+            reason=payload.reason or "手动封禁",
+            operator="manual",
+            respect_dry_run=False,
+        )
+    except FirewallError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    logger.info("管理员 %s 手动封禁了 %s", operator, payload.ip)
+    return {"message": f"已封禁 {payload.ip}", "ban": format_ban_row(result)}
+
+
+@router.delete("/firewall/bans/{ip}", summary="解封 IP")
+async def delete_firewall_ban(ip: str, operator: str = Depends(require_admin)) -> dict[str, Any]:
+    """立即解封一个 IP 并结束其封禁记录。"""
+    manager = _require_firewall()
+    try:
+        closed = await manager.unban(ip, reason="手动解封")
+    except FirewallError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if not closed:
+        raise HTTPException(status_code=404, detail=f"{ip} 当前不在封禁列表中")
+    logger.info("管理员 %s 解封了 %s", operator, ip)
+    return {"message": f"已解封 {ip}"}
 

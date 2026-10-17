@@ -86,6 +86,9 @@ services:
     ports:
       # 需要被远程 Agent 直连时开放；前端已通过 nginx 反向代理 /api，可不暴露
       - "${BACKEND_PORT:-8000}:8000"
+    # 防火墙联动需要操作本机防火墙（容器内只能改容器自己的 netns，用于演示/测试）
+    cap_add:
+      - NET_ADMIN
     depends_on:
       # Elasticsearch 为可选组件，未启用 es profile 时后端仍以 SQLite 正常启动
       elasticsearch:

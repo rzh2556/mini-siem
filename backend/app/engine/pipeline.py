@@ -1,11 +1,13 @@
 """日志处理管道：归一化 -> GeoIP 富化 -> 规则匹配 -> 告警聚合 -> 落库。"""
 from __future__ import annotations
 
+import asyncio
 import logging
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from app.engine.aggregator import AlertAggregator, ThresholdCounter
+from app.engine.firewall import FirewallManager
 from app.engine.geoip import GeoIPResolver
 from app.engine.matcher import (
     LOCAL_TZ,
@@ -39,6 +41,7 @@ class IngestPipeline:
         engine: RuleEngine,
         aggregator: AlertAggregator,
         geoip: GeoIPResolver,
+        firewall: FirewallManager | None = None,
     ) -> None:
         """注入各依赖组件。"""
         self.storage = storage
@@ -46,7 +49,10 @@ class IngestPipeline:
         self.engine = engine
         self.aggregator = aggregator
         self.geoip = geoip
+        self.firewall = firewall
         self.counter = ThresholdCounter()
+        # 封禁动作（可能包含外部命令）放到独立任务里执行，避免拖慢日志接收
+        self._firewall_tasks: set[asyncio.Task[Any]] = set()
 
     def reload_rules(self) -> int:
         """重新加载规则并同步到匹配引擎，返回启用规则数量。"""
@@ -62,11 +68,15 @@ class IngestPipeline:
         source_type: str,
         events: list[IngestEvent],
         batch_id: str | None = None,
+        realtime: bool = False,
     ) -> IngestResponse:
         """处理一批上报事件，返回接收条数与产生/合并的告警数。
 
         batch_id 为日志文件上传批次号（Agent 直报时为 None），会写入每条日志，
         供日志检索页按批次整体查看与删除。
+
+        ``realtime=True`` 表示这是 Agent 实时上报的数据，新告警会触发防火墙封禁；
+        网页/API 上传的历史日志一律为 False——离线数据不代表正在发生的攻击。
         """
         geo_cache: dict[str, Any] = {}
         docs: list[tuple[str, dict[str, Any]]] = []
@@ -104,7 +114,7 @@ class IngestPipeline:
                 logger.error("规则匹配异常，已跳过该事件: %s", exc, exc_info=True)
                 hits = []
             for hit in hits:
-                created = await self._handle_hit(hit, geo_cache, now)
+                created = await self._handle_hit(hit, geo_cache, now, realtime)
                 if created:
                     alert_count += 1
                 event.matched_rules.append(hit.rule.id)
@@ -123,7 +133,11 @@ class IngestPipeline:
         return IngestResponse(accepted=accepted, alerts=alert_count)
 
     async def _handle_hit(
-        self, hit: RuleHit, geo_cache: dict[str, Any], observed_at: datetime
+        self,
+        hit: RuleHit,
+        geo_cache: dict[str, Any],
+        observed_at: datetime,
+        realtime: bool = False,
     ) -> bool:
         """处理单次规则命中：阈值判断、首次出现判断、告警创建/合并。
 
@@ -174,7 +188,7 @@ class IngestPipeline:
             "user": event.user or hit.extracted.get("user"),
         }
         geo = geo_cache.get(event.src_ip) if event.src_ip else None
-        _, is_new = await self.aggregator.open_or_update(
+        alert_id, is_new = await self.aggregator.open_or_update(
             storage=self.storage,
             rule=rule,
             group_key=group_key,
@@ -185,7 +199,41 @@ class IngestPipeline:
             geo=geo.model_dump() if geo else None,
             observed_at=observed_at,
         )
+        if is_new and realtime and self.firewall is not None:
+            # 只有实时采集的新告警才触发封禁，且不阻塞日志接收
+            self._schedule_ban(
+                {
+                    "id": alert_id,
+                    "src_ip": event.src_ip,
+                    "severity": rule.severity,
+                },
+                rule.id,
+                rule.name,
+            )
         return is_new
+
+    def _schedule_ban(self, alert: dict[str, Any], rule_id: str, rule_name: str) -> None:
+        """把封禁动作排到后台任务，失败只记日志。"""
+        if self.firewall is None:
+            return
+        firewall = self.firewall
+
+        async def runner() -> None:
+            try:
+                await firewall.handle_alert(alert, rule_id, rule_name)
+            except Exception as exc:  # 封禁属于旁路能力，绝不能影响日志处理
+                logger.warning("自动封禁执行异常（规则 %s）：%s", rule_id, exc)
+
+        task = asyncio.create_task(runner())
+        self._firewall_tasks.add(task)
+        task.add_done_callback(self._firewall_tasks.discard)
+
+    async def wait_firewall_tasks(self) -> None:
+        """等待所有在途封禁任务结束（供关闭服务与测试使用）。"""
+        if not self._firewall_tasks:
+            return
+        pending = list(self._firewall_tasks)
+        await asyncio.gather(*pending, return_exceptions=True)
 
     async def _is_first_seen(self, rule: Rule, hit: RuleHit) -> bool:
         """判断“该组合是否首次出现”，用于识别异常登录（新 IP/新账号）。
@@ -225,3 +273,7 @@ class IngestPipeline:
         now = datetime.now(timezone.utc)
         self.counter.prune(now - timedelta(hours=1))
         self.aggregator.prune()
+
+    async def close(self) -> None:
+        """关闭时等待在途的封禁任务，避免任务被丢弃。"""
+        await self.wait_firewall_tasks()

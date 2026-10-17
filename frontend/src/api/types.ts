@@ -16,6 +16,12 @@ export type RuleType = 'match' | 'threshold' | 'first_seen';
 export interface HealthResponse {
   status: 'ok' | 'degraded';
   version: string;
+  /** 语义版本（发版号） */
+  base_version?: string;
+  /** 当前代码提交短哈希 */
+  commit?: string;
+  /** 提交日期 YYYY-MM-DD */
+  commit_date?: string;
   /** 当前使用的存储后端：sqlite / elasticsearch */
   backend: string;
   /** 存储后端是否可用 */
@@ -372,6 +378,14 @@ export interface SettingsSaveResponse {
 /** 系统信息 */
 export interface SystemInfo {
   version: string;
+  /** 语义版本（发版号），完整 version 形如 1.1.0+a1b2c3d */
+  base_version?: string;
+  /** 当前代码提交短哈希（无 git 环境时为空） */
+  commit?: string;
+  /** 提交日期 YYYY-MM-DD */
+  commit_date?: string;
+  /** 工作区存在未提交改动时为 true */
+  dirty?: boolean;
   hostname: string;
   platform: string;
   python: string;
@@ -563,3 +577,102 @@ export interface AIAnalysisHistory {
   latest: Omit<AIAnalysisResult, 'alert_id' | 'cached'> | null;
   history: Omit<AIAnalysisResult, 'alert_id' | 'cached'>[];
 }
+
+/** 防火墙联动策略（仅对实时采集产生的新告警生效） */
+export interface FirewallConfig {
+  enabled: boolean;
+  /** auto 表示自动选择本机可用防火墙，也可写死 firewalld/ufw/nft/iptables/windows */
+  provider: string;
+  /** 演练模式：只记录不真正下发封禁命令 */
+  dry_run: boolean;
+  /** 达到该等级的告警才触发封禁 */
+  min_severity: Severity;
+  /** 封禁时长（秒），到期自动解封 */
+  ban_seconds: number;
+  /** 只对这些规则 ID 生效，空表示全部规则 */
+  trigger_rules: string[];
+  /** 不封禁的 IP，逗号分隔 */
+  ignore_ips: string;
+  /** 同时生效的封禁条数上限 */
+  max_active_bans: number;
+  /** 每小时最多封禁次数 */
+  max_bans_per_hour: number;
+}
+
+/** 本机检测到的防火墙实现 */
+export interface FirewallProviderInfo {
+  name: string;
+  label: string;
+  available: boolean;
+  note: string;
+}
+
+/** 一条封禁记录 */
+export interface FirewallBanRow {
+  id: number;
+  ip: string;
+  rule_id: string | null;
+  alert_id: string | null;
+  reason: string;
+  provider: string;
+  /** auto = 告警自动封禁，manual = 手动封禁 */
+  operator: string;
+  dry_run: boolean;
+  created_at: string;
+  expires_at: string | null;
+  removed_at: string | null;
+  remove_reason: string | null;
+  /** 人类可读的到期时间（永久 / YYYY-MM-DD HH:MM:SS） */
+  expires_at_text: string;
+  created_at_text: string;
+}
+
+/** 防火墙状态 */
+export interface FirewallStatus {
+  config: FirewallConfig;
+  providers: FirewallProviderInfo[];
+  /** 可用的防火墙实现名称列表 */
+  available: string[];
+  provider: string;
+  provider_label: string;
+  active_count: number;
+  auto_bans_total: number;
+  last_error: string;
+  last_action_at: string | null;
+}
+
+/** 防火墙总览响应（状态 + 生效中的封禁 + 历史） */
+export interface FirewallResponse extends FirewallStatus {
+  bans: FirewallBanRow[];
+  history: FirewallBanRow[];
+}
+
+/** 本机防火墙探测响应 */
+export interface FirewallDetectResponse {
+  providers: FirewallProviderInfo[];
+  /** 可用的防火墙实现名称列表 */
+  available: string[];
+  message: string;
+}
+
+/** 手动封禁请求 */
+export interface FirewallBanRequest {
+  ip: string;
+  seconds?: number;
+  reason?: string;
+}
+
+/** 封禁结果 */
+export interface FirewallBanResponse {
+  message: string;
+  ban: FirewallBanRow;
+}
+
+/** 封禁记录列表响应 */
+export interface FirewallBansResponse {
+  active: FirewallBanRow[];
+  history: FirewallBanRow[];
+  provider: string;
+}
+
+

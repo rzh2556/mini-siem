@@ -17,6 +17,7 @@ from app.models.schemas import (
     UploadResult,
 )
 from app.normalize.parsers import build_event, guess_source_type
+from app.engine.matcher import LOCAL_TZ
 from app.state import state
 from app.normalize.evtx_parser import is_evtx_content, parse_evtx
 
@@ -49,7 +50,9 @@ async def ingest_batch(
                 "请拆分后重试"
             ),
         )
-    return await state.pipeline.process(payload.host, payload.source_type, payload.events)
+    return await state.pipeline.process(
+        payload.host, payload.source_type, payload.events, realtime=True
+    )
 
 
 @router.post("/raw", response_model=IngestResponse, summary="上报原始文本日志")
@@ -74,7 +77,7 @@ async def ingest_raw(
                 f"单次上报行数 {len(events)} 超过上限 {MAX_EVENTS_PER_REQUEST}，请拆分后重试"
             ),
         )
-    return await state.pipeline.process(host, source_type, events)
+    return await state.pipeline.process(host, source_type, events, realtime=True)
 
 
 async def _read_upload(file: UploadFile) -> bytes:
@@ -119,7 +122,9 @@ def _build_preview(host: str, source_type: str, events: list[IngestEvent]) -> li
     for item in events[:PREVIEW_SIZE]:
         event = build_event(host, source_type, item.raw, item.fields)
         if item.timestamp:
-            event.timestamp = item.timestamp
+            # 与入库管道保持一致：无时区的采集时间按本地时区理解
+            ts = item.timestamp
+            event.timestamp = ts if ts.tzinfo else ts.replace(tzinfo=LOCAL_TZ)
         hits = state.engine.evaluate(event)
         preview.append(
             UploadPreviewItem(

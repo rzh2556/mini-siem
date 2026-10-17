@@ -32,6 +32,7 @@
 | 规则检测 | YAML 规则，支持正则/等值/包含/数值比较、`all_of`/`any_of` 组合、时间窗条件；三类规则：`match`（单条即告警）、`threshold`（窗口内 N 次计数）、`first_seen`（首次出现，识别陌生来源登录）；**内置规则 + 管理后台可视化新增/编辑/删除自定义规则** |
 | 账号与后台 | 管理员账号密码登录（PBKDF2-SHA256 加盐哈希 + JWT 会话），初始密码随机生成、首次登录强制修改，登录失败有限流；所有页面与数据接口均需登录；后台可在线调整降噪参数、GeoIP、日志级别、CORS 并轮换采集令牌 |
 | 告警聚合降噪 | 冷却窗口内同规则同分组合并为一条告警并累加次数、IP 白名单、内网源抑制、最低等级过滤、样本留存 |
+| 防火墙封禁（可选） | 自动探测本机防火墙（firewalld / ufw / nftables / iptables / Windows），命中规则后可按等级、规则、时长自动封禁攻击源 IP 并到期自动解封；默认关闭 + 演练模式，只对**实时采集**的新告警生效，上传的历史日志不触发 |
 | 可视化 | 指标卡、日志/告警趋势双轴折线图、等级分布、TOP 攻击源、TOP 规则、来源类型与主机分布、GeoIP 世界攻击地图 |
 | AI 研判（可选） | 后台可配置大模型接口（DeepSeek / OpenAI / 通义千问 / Anthropic / 本地 Ollama / 自定义网关），在告警详情页**按需**把**这一条**告警及其有限条日志样本交给模型研判，输出结论、判断依据、攻击链推测与处置建议；结果落库可复查，密钥只存本机且接口只回掩码 |
 | 运维 | systemd 裸机一键部署（低负载）或 Docker Compose、规则文件热加载、日志按保留期自动清理、健康检查接口、`reset_admin.py` 密码重置工具 |
@@ -334,13 +335,42 @@ suppression:
 | Web | SQL 注入、目录穿越、XSS、命令注入、敏感文件探测、WebShell 访问、目录扫描/爆破、已知扫描器 UA、5xx 错误激增 |
 | Windows | 登录爆破(4625)、账号锁定(4740)、显式凭据登录(4648)、授予特殊权限(4672)、新建账号(4720)、加入管理员组(4732)、日志清空(1102)、安装服务(7045)、非工作时间 RDP 登录 |
 
-## 六、告警降噪机制
+## 六、告警降噪与自动处置
+
+### 6.1 降噪机制
 
 1. **阈值计数**：频率类规则在滑动窗口内计数，达标才告警（避免单条噪音）。
 2. **冷却合并**：同规则 + 同分组在 `cooldown` 秒内只保留一条告警，后续命中使 `count` 累加并刷新 `last_seen`。
 3. **白名单与内网抑制**：`.env` 的 `IP_WHITELIST`、规则级 `ignore_ips`、`ignore_internal`。
 4. **等级过滤**：`MIN_ALERT_SEVERITY` 以下的告警直接丢弃。
 5. **样本截断**：每条告警最多保留 10 条原始日志样本，控制存储膨胀。
+
+### 6.2 防火墙联动（自动封禁，可选）
+
+命中规则后可以自动把攻击源 IP 封禁一段时间。配置入口在「系统设置 → 防火墙封禁」。
+
+**作用范围（重要）**：只有**实时采集**（Agent 上报）产生的新告警会触发封禁；
+通过网页或 API **上传的历史日志**只入库与告警，不会执行任何封禁动作——避免补传旧日志时把早已离线的 IP 或合作方 IP 封掉。
+
+| 配置项 | 默认值 | 说明 |
+| --- | --- | --- |
+| 自动封禁 | 关闭 | 总开关，关闭时不封禁任何 IP |
+| 演练模式 | 开启 | 只写封禁记录、不下发命令；确认策略无误后再关掉 |
+| 防火墙实现 | 自动 | 按 firewalld → ufw → nftables → iptables → Windows 防火墙 顺序探测 |
+| 触发的最低等级 | `high` | 等级低于该值的告警不封禁 |
+| 封禁时长 | 1 小时 | 到期由后台任务自动解封（每 60 秒巡检一次） |
+| 仅对这些规则生效 | 空 | 留空表示全部规则 |
+| 不封禁的 IP | 空 | 逗号分隔；**内网与回环地址始终不封禁**（防止切断管理通道） |
+| 生效封禁上限 | 500 | 超过后新的封禁请求被跳过 |
+| 每小时封禁上限 | 60 | 防止被刷成海量规则 |
+
+**权限要求**：
+
+- 裸机部署：`deploy/mini-siem.service` 已为用户授予 `CAP_NET_ADMIN`（配合 `NoNewPrivileges` 的 ambient 能力），无需 root 运行；不需要自动封禁时可把这两行注释掉。
+- Docker 部署：编排中已加 `cap_add: [NET_ADMIN]`，但**容器内封禁只作用于容器自己的网络命名空间**，要真正封宿主机流量请改用裸机部署或 host 网络。
+- 手动封禁（界面上的「立即封禁」）不受演练模式限制，会立即真实下发，同样会拒绝内网/回环地址。
+
+封禁记录保存在系统库（`firewall_bans` 表），可查历史、可一键解封；服务重启后仍能继续处理未到期的解封。
 
 ## 七、配置项（.env）
 
@@ -542,6 +572,10 @@ Mini SIEM 可以接入大模型，帮助值班人员快速判断一条告警是�
 | POST | `/api/v1/admin/ai/test` | 测试大模型接口连通性（管理员） |
 | POST | `/api/v1/alerts/{id}/analyze` | 用 AI 研判这一条告警（管理员，`?force=true` 忽略缓存） |
 | GET/DELETE | `/api/v1/alerts/{id}/analysis` | 读取 / 删除该告警的历史 AI 研判结果（管理员） |
+| GET/PUT | `/api/v1/admin/firewall` | 读取 / 保存防火墙封禁策略（管理员） |
+| POST | `/api/v1/admin/firewall/detect` | 重新探测本机防火墙实现（管理员） |
+| GET/POST | `/api/v1/admin/firewall/bans` | 查询封禁记录 / 手动封禁 IP（管理员） |
+| DELETE | `/api/v1/admin/firewall/bans/{ip}` | 解封 IP（管理员） |
 
 ## 十一、目录结构
 
@@ -570,12 +604,16 @@ mini-siem/
 │       ├── normalize/
 │       │   ├── parsers.py        # 各来源文本日志归一化解析
 │       │   └── evtx_parser.py    # Windows .evtx 二进制解析
-│       ├── engine/               # rule_loader / matcher / aggregator / pipeline / geoip / ai
+│       ├── engine/               # rule_loader / matcher / aggregator / pipeline / geoip / ai / firewall
+│       ├── version.py            # 版本号（发版号 + git 提交哈希）
 │       ├── models/schemas.py     # 数据模型
 │       └── storage/              # 可插拔存储层
 │           ├── sqlite_client.py  # SQLite 实现（默认，低负载）
 │           └── es_client.py      # Elasticsearch 实现（可选）
 ├── frontend/                     # React 控制台（Vite + AntD + ECharts + Leaflet）
+│   └── src/components/
+│       ├── FirewallSettingsCard.tsx  # 防火墙封禁设置面板
+│       └── AISettingsCard.tsx        # AI 分析设置面板
 ├── agent/                        # 采集 Agent（Linux/Windows 通用）
 └── scripts/generate_demo_logs.py # 演示数据生成
 ```
@@ -616,6 +654,12 @@ Docker 部署可进入容器执行：`docker compose exec backend python reset_a
 **攻击地图没有数据**
 参考第八节配置 GeoIP；内网 IP 与保留地址不会解析，属正常现象。
 
+**自动封禁没有生效**
+按顺序排查：①「系统设置 → 防火墙封禁」里总开关是否打开；②是否仍处于**演练模式**（演练只记录不下发）；③告警等级是否达到「触发的最低等级」；④「仅对这些规则生效」是否把该规则排除在外；⑤对方 IP 是否内网/回环或在忽略列表中（这些永远不封禁）；⑥本机是否真的装了防火墙（点「重新探测」查看结果）；⑦裸机部署是否给服务授予了 `CAP_NET_ADMIN`。上传的历史日志不会触发封禁，这是设计如此。
+
+**版本号是怎么来的**
+版本号形如 `1.1.0+a1b2c3d`：前半段是发版号（`backend/app/__init__.py` 的 `__version__`，只在发版时递增），后半段是当前代码的 git 提交短哈希，工作区有未提交改动时再加 `.dirty`。所以每次代码更新后重启服务，界面左下角与「系统设置 → 概览」的版本号会自动变化。无 git 环境（例如只拷贝了代码目录）时会退化为纯发版号，也可用环境变量 `APP_VERSION` 覆盖。
+
 **时间显示不对**
 服务已设置 `TZ=Asia/Shanghai`（Docker 在 `docker-compose.yml` 中，裸机在 systemd 单元中），前端按浏览器本地时区展示。
 
@@ -627,6 +671,7 @@ Docker 部署可进入容器执行：`docker compose exec backend python reset_a
 4. 远程 Agent 上报建议走内网或专用通道，避免令牌在公网明文传输。
 5. 定期检查 `ES_RETENTION_DAYS`、磁盘水位以及数据库文件大小（默认 `data/siem.db`，另有 `siem.db-wal`），避免磁盘写满导致写入失败。
 6. 启用 AI 研判前请确认数据外发合规：告警描述与日志样本会发送到你配置的第三方接口，敏感环境请改用本地 Ollama 或公司内部网关（见「九、AI 告警研判」）。
+7. 启用防火墙自动封禁时：先保持**演练模式**观察一段时间，确认不会误封合作方或 CDN 出口 IP 后再关闭演练；内网与回环地址已被强制排除。若不需要该能力，直接保持关闭并注释掉 systemd 单元里的 `AmbientCapabilities`，服务权限更低。
 
 ## 十四、停止与卸载
 

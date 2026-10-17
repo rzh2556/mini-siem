@@ -13,6 +13,12 @@ import type {
   CurrentUser,
   DeleteResult,
   EditableSettings,
+  FirewallBanRequest,
+  FirewallBanResponse,
+  FirewallBansResponse,
+  FirewallConfig,
+  FirewallDetectResponse,
+  FirewallResponse,
   GeoResponse,
   HealthResponse,
   LoginRequest,
@@ -371,3 +377,51 @@ export async function deleteAlertAnalysis(alertId: string): Promise<DeleteResult
   const { data } = await client.delete<DeleteResult>(`/alerts/${alertId}/analysis`);
   return data;
 }
+
+// ---------------------------------------------------------------- 防火墙封禁
+
+/** 获取防火墙封禁策略、本机探测结果与当前封禁记录。 */
+export async function fetchFirewall(): Promise<FirewallResponse> {
+  const { data } = await client.get<FirewallResponse>('/admin/firewall');
+  return data;
+}
+
+/** 增量保存防火墙封禁策略。 */
+export async function saveFirewall(
+  payload: Partial<FirewallConfig>,
+): Promise<{ message: string; config: FirewallConfig }> {
+  const { data } = await client.put<{ message: string; config: FirewallConfig }>(
+    '/admin/firewall',
+    payload,
+  );
+  return data;
+}
+
+/** 强制重新探测本机可用的防火墙实现。 */
+export async function detectFirewall(): Promise<FirewallDetectResponse> {
+  const { data } = await client.post<FirewallDetectResponse>('/admin/firewall/detect');
+  return data;
+}
+
+/** 查询生效中的封禁与历史记录。 */
+export async function fetchFirewallBans(limit = 100): Promise<FirewallBansResponse> {
+  const { data } = await client.get<FirewallBansResponse>('/admin/firewall/bans', {
+    params: { limit },
+  });
+  return data;
+}
+
+/** 手动封禁一个 IP（不受演练模式限制，立即真实下发）。 */
+export async function banIp(payload: FirewallBanRequest): Promise<FirewallBanResponse> {
+  const { data } = await client.post<FirewallBanResponse>('/admin/firewall/bans', payload);
+  return data;
+}
+
+/** 解封一个 IP。 */
+export async function unbanIp(ip: string): Promise<{ message: string }> {
+  const { data } = await client.delete<{ message: string }>(
+    `/admin/firewall/bans/${encodeURIComponent(ip)}`,
+  );
+  return data;
+}
+

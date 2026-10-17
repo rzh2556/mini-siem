@@ -121,6 +121,13 @@ body {
 
 .app-sider__version {
   font-size: 11px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.app-sider__commit {
+  opacity: 0.75;
 }
 
 .app-content {
