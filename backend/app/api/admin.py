@@ -15,12 +15,15 @@ from fastapi import APIRouter, Depends, HTTPException
 from app.api.utils import require_admin
 from app.config import settings
 from app.engine import ai
+from app.engine import geoip as geo_engine
 from app.engine.firewall import FirewallError, FirewallManager, format_ban_row
 from app.models.schemas import (
     AIConfigUpdate,
     AITestRequest,
     FirewallBanRequest,
     FirewallConfigUpdate,
+    GeoConfigUpdate,
+    GeoTestRequest,
     SettingsUpdate,
 )
 from app.state import state
@@ -370,4 +373,84 @@ async def delete_firewall_ban(ip: str, operator: str = Depends(require_admin)) -
         raise HTTPException(status_code=404, detail=f"{ip} 当前不在封禁列表中")
     logger.info("管理员 %s 解封了 %s", operator, ip)
     return {"message": f"已解封 {ip}"}
+
+
+# ---------------------------------------------------------------- 在线 IP 解析
+
+
+def _require_geoip() -> Any:
+    """取出 GeoIP 解析器，未初始化时回 503。"""
+    if state.geoip is None:
+        raise HTTPException(status_code=503, detail="系统尚未初始化完成，请稍后重试")
+    return state.geoip
+
+
+@router.get("/geoip", summary="获取在线 IP 解析配置")
+async def get_geoip_config() -> dict[str, Any]:
+    """返回当前在线解析配置（密钥掩码）、预设接口列表与运行状态。"""
+    resolver = _require_geoip()
+    config = resolver.online
+    providers = [
+        {
+            "name": name,
+            "label": item["label"],
+            "url_template": item["url_template"],
+            "need_key": bool(item.get("need_key")),
+            "note": item.get("note", ""),
+            "fields": {
+                "country": item.get("field_country", ""),
+                "country_code": item.get("field_country_code", ""),
+                "city": item.get("field_city", ""),
+                "lat": item.get("field_lat", ""),
+                "lon": item.get("field_lon", ""),
+            },
+            "coord_order": item.get("coord_order", "latlon"),
+            "key_param": item.get("key_param", ""),
+            "success_path": item.get("success_path", ""),
+            "success_value": item.get("success_value", ""),
+        }
+        for name, item in geo_engine.ONLINE_PROVIDERS.items()
+    ]
+    return {
+        "config": config.public(),
+        "providers": providers,
+        "offline_loaded": resolver.offline_loaded(),
+        "offline_db": settings.geoip_db_path,
+        "online_fallback": resolver.online_fallback,
+        "cache_size": resolver.cache_size(),
+        "last_error": resolver.last_error,
+    }
+
+
+@router.put("/geoip", summary="保存在线 IP 解析配置")
+async def update_geoip_config(payload: GeoConfigUpdate) -> dict[str, Any]:
+    """增量保存在线解析配置并立即热生效（清空旧缓存）。"""
+    resolver = _require_geoip()
+    changes = payload.model_dump(exclude_none=True)
+    config = geo_engine.apply_update(resolver.online, changes)
+    if config.enabled and not config.is_ready():
+        raise HTTPException(
+            status_code=400, detail="启用在线解析时，请求地址模板必须包含 {ip} 占位符"
+        )
+    config = geo_engine.save_config(state.system, config)
+    resolver.apply_config(config)
+    hints = ["在线 IP 解析配置已保存并生效"]
+    if not config.enabled:
+        hints.append("在线解析已关闭")
+    elif not resolver.online_fallback:
+        hints.append("「无离线库时回退在线解析」处于关闭状态，在线配置暂时不会生效")
+    return {"message": "，".join(hints), "config": config.public()}
+
+
+@router.post("/geoip/test", summary="测试解析一个 IP")
+async def test_geoip(payload: GeoTestRequest) -> dict[str, Any]:
+    """用当前配置（或请求里携带的临时配置）真实解析一个 IP，便于排查字段映射。"""
+    resolver = _require_geoip()
+    if payload.config is not None:
+        changes = payload.config.model_dump(exclude_none=True)
+        temp = geo_engine.apply_update(resolver.online, changes)
+        if not temp.is_ready():
+            raise HTTPException(status_code=400, detail="请求地址模板必须包含 {ip} 占位符")
+        return await resolver.test_with(payload.ip, temp)
+    return await resolver.test(payload.ip)
 

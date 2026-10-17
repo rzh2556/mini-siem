@@ -17,7 +17,7 @@ from app.config import settings
 from app.engine.ai import AnalysisGate, load_config as load_ai_config
 from app.engine.aggregator import AlertAggregator
 from app.engine.firewall import FirewallManager
-from app.engine.geoip import GeoIPResolver
+from app.engine.geoip import GeoIPResolver, load_config as load_geo_config
 from app.engine.matcher import RuleEngine
 from app.engine.pipeline import IngestPipeline
 from app.engine.rule_loader import RuleLoader
@@ -151,7 +151,10 @@ async def lifespan(app: FastAPI):
         min_severity=settings.min_alert_severity,
     )
     geoip = GeoIPResolver(
-        settings.geoip_db_path, settings.geoip_online_fallback, settings.geoip_offline_only
+        settings.geoip_db_path,
+        settings.geoip_online_fallback,
+        settings.geoip_offline_only,
+        online_config=load_geo_config(system),
     )
     firewall = FirewallManager(system)
     pipeline = IngestPipeline(storage, loader, engine, aggregator, geoip, firewall)

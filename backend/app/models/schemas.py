@@ -476,3 +476,80 @@ class AlertBanRequest(BaseModel):
     reason: str = Field(default="", max_length=200)
 
 
+class GeoConfigUpdate(BaseModel):
+    """在线 IP 解析配置的增量更新（全部可选，未传表示不改）。"""
+
+    enabled: bool | None = None
+    provider: str | None = Field(default=None, max_length=32)
+    url_template: str | None = Field(default=None, max_length=500)
+    api_key: str | None = Field(default=None, max_length=500)
+    key_param: str | None = Field(default=None, max_length=64)
+    field_country: str | None = Field(default=None, max_length=120)
+    field_country_code: str | None = Field(default=None, max_length=120)
+    field_city: str | None = Field(default=None, max_length=120)
+    field_lat: str | None = Field(default=None, max_length=120)
+    field_lon: str | None = Field(default=None, max_length=120)
+    success_path: str | None = Field(default=None, max_length=120)
+    success_value: str | None = Field(default=None, max_length=120)
+    coord_order: str | None = Field(default=None, max_length=16)
+    timeout_seconds: int | None = Field(default=None, ge=1, le=30)
+    min_interval: float | None = Field(default=None, ge=0, le=60)
+    cache_seconds: int | None = Field(default=None, ge=0, le=2_592_000)
+
+
+class GeoConfigOut(BaseModel):
+    """给前端的在线 IP 解析配置视图（密钥只回掩码）。"""
+
+    enabled: bool
+    provider: str
+    provider_label: str
+    url_template: str
+    api_key: str
+    api_key_set: bool
+    key_param: str
+    field_country: str
+    field_country_code: str
+    field_city: str
+    field_lat: str
+    field_lon: str
+    success_path: str
+    success_value: str
+    coord_order: str
+    timeout_seconds: int
+    min_interval: float
+    cache_seconds: int
+    ready: bool
+
+
+class GeoProviderItem(BaseModel):
+    """预设接口说明（含默认字段映射，便于前端切换时自动回填）。"""
+
+    name: str
+    label: str
+    url_template: str
+    need_key: bool
+    note: str
+    fields: dict[str, str] = Field(default_factory=dict)
+    coord_order: str = "latlon"
+    key_param: str = ""
+    success_path: str = ""
+    success_value: str = ""
+
+
+class GeoTestRequest(BaseModel):
+    """测试解析入参：不传则使用当前已保存的配置。"""
+
+    ip: str = Field(min_length=1, max_length=64)
+    config: GeoConfigUpdate | None = None
+
+
+class GeoTestResponse(BaseModel):
+    """测试解析结果。"""
+
+    ok: bool
+    message: str
+    geo: GeoInfo | None = None
+    raw: dict | None = None
+    url: str = ""
+
+

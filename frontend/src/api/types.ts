@@ -701,4 +701,96 @@ export interface AlertBanResponse {
   ban: FirewallBanRow;
 }
 
+/** 在线 IP 解析接口预设 */
+export interface GeoProvider {
+  name: string;
+  label: string;
+  url_template: string;
+  need_key: boolean;
+  note: string;
+  /** 默认字段映射，切换服务商时用于自动回填 */
+  fields: Record<string, string>;
+  coord_order: 'latlon' | 'lonlat';
+  key_param: string;
+  success_path: string;
+  success_value: string;
+}
+
+/** 在线 IP 解析配置（密钥只回掩码） */
+export interface GeoConfig {
+  enabled: boolean;
+  provider: string;
+  provider_label: string;
+  url_template: string;
+  /** 掩码形式，如 ama****7890 */
+  api_key: string;
+  api_key_set: boolean;
+  key_param: string;
+  field_country: string;
+  field_country_code: string;
+  field_city: string;
+  field_lat: string;
+  field_lon: string;
+  success_path: string;
+  success_value: string;
+  coord_order: 'latlon' | 'lonlat';
+  timeout_seconds: number;
+  min_interval: number;
+  cache_seconds: number;
+  ready: boolean;
+}
+
+/** 在线 IP 解析配置响应 */
+export interface GeoConfigResponse {
+  config: GeoConfig;
+  providers: GeoProvider[];
+  /** 离线 mmdb 是否加载成功 */
+  offline_loaded: boolean;
+  offline_db: string;
+  online_fallback: boolean;
+  cache_size: number;
+  last_error: string;
+}
+
+/** 在线 IP 解析配置保存结果 */
+export interface GeoConfigSaveResponse {
+  message: string;
+  config: GeoConfig;
+}
+
+/** 在线 IP 解析配置更新入参 */
+export interface GeoConfigUpdate {
+  enabled?: boolean;
+  provider?: string;
+  url_template?: string;
+  api_key?: string;
+  key_param?: string;
+  field_country?: string;
+  field_country_code?: string;
+  field_city?: string;
+  field_lat?: string;
+  field_lon?: string;
+  success_path?: string;
+  success_value?: string;
+  coord_order?: 'latlon' | 'lonlat';
+  timeout_seconds?: number;
+  min_interval?: number;
+  cache_seconds?: number;
+}
+
+/** 测试解析入参 */
+export interface GeoTestRequest {
+  ip: string;
+  config?: GeoConfigUpdate;
+}
+
+/** 测试解析结果 */
+export interface GeoTestResponse {
+  ok: boolean;
+  message: string;
+  geo: GeoInfo | null;
+  raw: Record<string, unknown> | null;
+  url: string;
+}
+
 

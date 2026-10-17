@@ -27,6 +27,7 @@ import {
 import { ReloadOutlined, SaveOutlined } from '@ant-design/icons';
 import AISettingsCard from '../components/AISettingsCard';
 import FirewallSettingsCard from '../components/FirewallSettingsCard';
+import GeoSettingsCard from '../components/GeoSettingsCard';
 import {
   fetchSettings,
   fetchSystemInfo,
@@ -403,46 +404,50 @@ export default function AdminSettings() {
   );
 
   const geoipTab = (
-    <Card title="GeoIP 与运行参数" size="small">
-      <Form.Item
-        name="geoip_db_path"
-        label="GeoIP 数据库路径（.mmdb）"
-        extra="修改后需重启服务生效；留空且开启在线兜底时使用在线查询。"
-      >
-        <Input placeholder="如 geoip/GeoLite2-City.mmdb" />
-      </Form.Item>
-      <Form.Item
-        name="geoip_online_fallback"
-        valuePropName="checked"
-        label="无本地库时使用在线地理位置查询"
-      >
-        <Switch checkedChildren="开启" unCheckedChildren="关闭" />
-      </Form.Item>
-      <Form.Item
-        name="geoip_offline_only"
-        valuePropName="checked"
-        label="离线库可用时禁用在线解析"
-        extra="避免批量解析时逐个 IP 联网造成卡顿。"
-      >
-        <Switch checkedChildren="开启" unCheckedChildren="关闭" />
-      </Form.Item>
-      <Row gutter={16}>
-        <Col xs={24} md={8}>
-          <Form.Item name="log_level" label="日志级别">
-            <Select options={LOG_LEVEL_OPTIONS} />
-          </Form.Item>
-        </Col>
-        <Col xs={24} md={16}>
-          <Form.Item
-            name="cors_origins"
-            label="允许的跨域来源"
-            extra="英文逗号分隔；修改后需重启服务生效。"
-          >
-            <Input placeholder="如 http://localhost:5173" />
-          </Form.Item>
-        </Col>
-      </Row>
-    </Card>
+    <Space direction="vertical" size={16} style={{ width: '100%' }}>
+      <GeoSettingsCard />
+      <Card title="GeoIP 离线库与运行参数" size="small">
+        <Form.Item
+          name="geoip_db_path"
+          label="GeoIP 数据库路径（.mmdb）"
+          extra="修改后需重启服务生效；留空则只能依赖上面的在线接口。"
+        >
+          <Input placeholder="如 geoip/GeoLite2-City.mmdb" />
+        </Form.Item>
+        <Form.Item
+          name="geoip_online_fallback"
+          valuePropName="checked"
+          label="无本地库时使用在线地理位置查询"
+          extra="关闭后在线接口完全不生效，攻击地图将只有离线库能覆盖的 IP。"
+        >
+          <Switch checkedChildren="开启" unCheckedChildren="关闭" />
+        </Form.Item>
+        <Form.Item
+          name="geoip_offline_only"
+          valuePropName="checked"
+          label="离线库可用时禁用在线解析"
+          extra="避免批量解析时逐个 IP 联网造成卡顿。"
+        >
+          <Switch checkedChildren="开启" unCheckedChildren="关闭" />
+        </Form.Item>
+        <Row gutter={16}>
+          <Col xs={24} md={8}>
+            <Form.Item name="log_level" label="日志级别">
+              <Select options={LOG_LEVEL_OPTIONS} />
+            </Form.Item>
+          </Col>
+          <Col xs={24} md={16}>
+            <Form.Item
+              name="cors_origins"
+              label="允许的跨域来源"
+              extra="英文逗号分隔；修改后需重启服务生效。"
+            >
+              <Input placeholder="如 http://localhost:5173" />
+            </Form.Item>
+          </Col>
+        </Row>
+      </Card>
+    </Space>
   );
 
   const maintenanceTab = (
@@ -515,7 +520,7 @@ export default function AdminSettings() {
             { key: 'ingest', label: '采集与上传', children: ingestTab },
             { key: 'detection', label: '检测与降噪', children: detectionTab },
             { key: 'firewall', label: '防火墙封禁', children: <FirewallSettingsCard /> },
-            { key: 'geoip', label: 'GeoIP 与系统', children: geoipTab },
+            { key: 'geoip', label: 'IP 定位与系统', children: geoipTab },
             { key: 'ai', label: 'AI 分析', children: <AISettingsCard /> },
             { key: 'maintenance', label: '数据维护', children: maintenanceTab },
           ]}

@@ -405,7 +405,7 @@ journalctl -u mini-siem -n 50 | grep 防火墙命令失败      # 失败时会�
 | `TOKEN_EXPIRE_HOURS` | `12` | 登录令牌有效期（小时） |
 | `SYSTEM_DB_PATH` | `data/system.db` | 账号、密码、后台配置的独立系统库路径 |
 | `GEOIP_DB_PATH` | `/app/geoip/GeoLite2-City.mmdb` | GeoLite2 离线库路径 |
-| `GEOIP_ONLINE_FALLBACK` | `true` | 无离线库时是否使用 ip-api.com 在线解析 |
+| `GEOIP_ONLINE_FALLBACK` | `true` | 无离线库时是否允许走在线解析（在线接口本身在「系统设置 → IP 定位与系统」里配置） |
 | `ALERT_COOLDOWN` | `300` | 全局告警合并窗口（秒） |
 | `MIN_ALERT_SEVERITY` | `low` | 低于该等级的告警丢弃 |
 | `IP_WHITELIST` | `127.0.0.1,::1` | 全局白名单 IP |
@@ -510,8 +510,32 @@ sudo systemctl start mini-siem
 攻击地图需要 IP 归属地数据，按以下优先级解析：
 
 1. **离线库（推荐，内网可用）**：把 `GeoLite2-City.mmdb` 放到 `geoip/` 目录（[MaxMind 免费注册下载](https://dev.maxmind.com/geoip/geolite2-free-geolocation-data)），重启后端即可。
-2. **在线接口**：未配置离线库且 `GEOIP_ONLINE_FALLBACK=true` 时，调用 `ip-api.com` 免费接口（带 1.4 秒节流与内存缓存，仅解析公网 IP）。
+2. **在线接口**：没有离线库（或离线库未收录该 IP）时，按「系统设置 → IP 定位与系统 → 在线 IP 解析」里的配置联网查询，内置 4 个预设：
+
+| 预设 | 请求地址模板 | 说明 |
+| --- | --- | --- |
+| ip-api.com | `http://ip-api.com/json/{ip}` | 默认，免费无需 Key，限 45 次/分钟，建议间隔 ≥ 1.4 秒 |
+| ipinfo.io | `https://ipinfo.io/{ip}/json` | 经纬度在 `loc` 字段（`纬度,经度`），会自动拆分 |
+| 高德 IP 定位 | `https://restapi.amap.com/v3/ip?ip={ip}&key={key}` | 需 Web 服务 Key，返回中文省市，坐标取 `rectangle` 中心 |
+| 自定义接口 | 自己填 | 任何返回 JSON 的 IP 定位服务 |
+
 3. **降级**：都不可用时地图显示为空提示，不影响检测与告警功能。
+
+### 8.1 自定义在线接口
+
+接自建或第三方接口时，只需要三样东西：
+
+- **请求地址模板**：必须包含 `{ip}`（会被替换成待解析 IP）；如果模板里有 `{key}`，则替换成 API Key，否则可把 Key 配成查询参数（「Key 查询参数名」，例如 `token`）。
+- **返回字段映射**：用点号表示层级（`data.location.lat`，数组写 `list.0.name`），分别填国家、国家代码、城市、纬度、经度；经纬度也可以只给一个「纬度,经度」字段，此时「经度」留空并在「坐标顺序」里选对顺序。
+- **成功判定**（可选）：例如 `status` 等于 `success`、`code` 等于 `0`，不满足就当作查询失败。
+
+配置页的「测试解析」会用当前表单里的配置真实请求一次，并显示请求地址与接口原始 JSON，方便核对字段路径；**测试不会保存配置，也不会写缓存**。
+
+其他行为说明：
+
+- 成功结果按「缓存时长」缓存在内存里，命中缓存不再请求；**失败与限流不写缓存**，所以网络恢复后会重新尝试（旧版本会把「没查到」永久缓存，已修复）。
+- 修改接口配置后会自动清空旧缓存，之前查不到结果的 IP 会重新查询。
+- 关闭「无本地库时使用在线地理位置查询」后，在线接口完全不生效。
 
 ## 九、AI 告警研判（可选）
 
@@ -596,6 +620,8 @@ Mini SIEM 可以接入大模型，帮助值班人员快速判断一条告警是�
 | POST | `/api/v1/admin/firewall/detect` | 重新探测本机防火墙实现（管理员） |
 | GET/POST | `/api/v1/admin/firewall/bans` | 查询封禁记录 / 手动封禁 IP（管理员） |
 | DELETE | `/api/v1/admin/firewall/bans/{ip}` | 解封 IP（管理员） |
+| GET/PUT | `/api/v1/admin/geoip` | 读取 / 保存在线 IP 解析配置（管理员，密钥只回掩码） |
+| POST | `/api/v1/admin/geoip/test` | 用当前或临时配置真实解析一个 IP（管理员，返回原始响应便于核对字段） |
 
 ## 十一、目录结构
 

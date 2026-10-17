@@ -22,7 +22,12 @@ import type {
   FirewallConfig,
   FirewallDetectResponse,
   FirewallResponse,
+  GeoConfigResponse,
+  GeoConfigSaveResponse,
+  GeoConfigUpdate,
   GeoResponse,
+  GeoTestRequest,
+  GeoTestResponse,
   HealthResponse,
   LoginRequest,
   LoginResponse,
@@ -448,6 +453,30 @@ export async function banAlertSource(
 /** 解封某条告警的源 IP。 */
 export async function unbanAlertSource(alertId: string): Promise<{ message: string }> {
   const { data } = await client.delete<{ message: string }>(`/alerts/${alertId}/ban`);
+  return data;
+}
+
+// ---------------------------------------------------------------- 在线 IP 解析
+
+/** 读取在线 IP 解析配置、预设接口与运行状态。 */
+export async function fetchGeoConfig(): Promise<GeoConfigResponse> {
+  const { data } = await client.get<GeoConfigResponse>('/admin/geoip');
+  return data;
+}
+
+/** 增量保存在线 IP 解析配置（未传的字段保持不变）。 */
+export async function saveGeoConfig(
+  payload: GeoConfigUpdate,
+): Promise<GeoConfigSaveResponse> {
+  const { data } = await client.put<GeoConfigSaveResponse>('/admin/geoip', payload);
+  return data;
+}
+
+/** 用当前配置（或临时配置）真实解析一个 IP。 */
+export async function testGeoConfig(payload: GeoTestRequest): Promise<GeoTestResponse> {
+  const { data } = await client.post<GeoTestResponse>('/admin/geoip/test', payload, {
+    timeout: 60000,
+  });
   return data;
 }
 
