@@ -119,6 +119,10 @@ async def update_settings(payload: SettingsUpdate) -> dict[str, Any]:
         hints.append("已同步到 .env")
     if restart_hint:
         hints.append("部分参数需重启服务后生效")
+    if "agent_ingest_enabled" in changes:
+        hints.append(
+            "Agent 自动采集已开启" if settings.agent_ingest_enabled else "Agent 自动采集已关闭，采集接口暂停接收上报"
+        )
     return {
         "message": "，".join(hints),
         "restart_required": restart_hint,

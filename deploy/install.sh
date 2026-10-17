@@ -185,6 +185,8 @@ MAX_UPLOAD_LINES=200000
 FRONTEND_DIST=${INSTALL_DIR}/frontend/dist
 
 # ---- 采集鉴权（务必修改）----
+# 是否允许 Agent 自动采集上报；关闭后仅保留网页/API 手动上传（后台可热切换）
+AGENT_INGEST_ENABLED=true
 AGENT_TOKEN=${token}
 # 第三方 API 静态令牌（可留空）；浏览器端请使用管理员账号登录
 API_TOKEN=

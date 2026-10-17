@@ -39,6 +39,7 @@ EDITABLE_SETTINGS: dict[str, type] = {
     "cors_origins": str,
     "api_token": str,
     "agent_token": str,
+    "agent_ingest_enabled": bool,
     "rules_reload_interval": int,
     "max_upload_mb": int,
     "max_upload_lines": int,

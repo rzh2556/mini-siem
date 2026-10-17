@@ -143,6 +143,12 @@ class Reporter:
                 raise SendError(f"单批体积超限（413）：{detail}", retryable=False, split=True) from exc
             if exc.code == 429:
                 raise SendError(f"服务端限流（429）：{detail}", retryable=False) from exc
+            if exc.code == 403:
+                # 服务端在「系统设置」里关掉了自动采集：不是令牌问题，也不该高频重试
+                raise SendError(
+                    f"服务端已关闭自动采集（403）：{detail}；游标已保留，重新开启后会自动续传",
+                    retryable=False,
+                ) from exc
             retryable = exc.code >= 500
             raise SendError(f"上报失败 HTTP {exc.code}: {detail}", retryable=retryable) from exc
         except urllib.error.URLError as exc:

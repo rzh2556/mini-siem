@@ -334,6 +334,8 @@ export interface EditableSettings {
   cors_origins: string;
   api_token: string;
   agent_token: string;
+  /** 是否允许 Agent 自动采集上报（关闭后采集接口一律拒绝） */
+  agent_ingest_enabled: boolean;
   rules_reload_interval: number;
   /** 单文件上传大小上限（MB） */
   max_upload_mb: number;

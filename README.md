@@ -157,6 +157,8 @@ python3 scripts/generate_demo_logs.py --url http://127.0.0.1:8000 --token <你�
 
 ## 四、部署采集 Agent
 
+> 采集总开关：服务端「系统设置 → 日志采集」里可以关掉「允许 Agent 自动采集日志」。关闭后 `/api/v1/ingest` 系列接口一律返回 403（Agent 侧日志会打 `Agent 自动采集已在后台关闭`），网页上传与 API 上传日志不受影响；重新打开开关即恢复接收，无需重启服务。
+
 ### Linux 主机
 
 ```bash
@@ -349,6 +351,7 @@ suppression:
 | `FRONTEND_DIST` | 空 | 前端构建产物目录，非空且存在时由后端直接托管前端（免装 nginx） |
 | `ES_URL` | `http://elasticsearch:9200` | Elasticsearch 地址（`STORAGE_BACKEND=elasticsearch` 时生效） |
 | `ES_RETENTION_DAYS` | `30` | 日志保留天数，超期自动清理（两种后端都生效） |
+| `AGENT_INGEST_ENABLED` | `true` | 是否允许 Agent 自动采集上报；关闭后 `/api/v1/ingest` 系列接口一律返回 403，只保留网页/API 手动上传日志。后台「系统设置 → 日志采集」可随时热切换，无需重启 |
 | `AGENT_TOKEN` | `change-me-agent-token` | Agent 上报令牌（`X-Agent-Token`），**必须修改**；也可在后台重新生成 |
 | `API_TOKEN` | 空 | 第三方调用数据/上传接口的静态 Bearer 令牌（可选）；浏览器端始终使用管理员登录，与此无关 |
 | `ADMIN_USERNAME` | `admin` | 管理员账号，首次启动时自动创建 |

@@ -81,6 +81,8 @@ function formatUptime(seconds: number): string {
 /** 渲染系统设置后台页面。 */
 export default function AdminSettings() {
   const [form] = Form.useForm<EditableSettings>();
+  // 自动采集开关：关闭后隐藏 Agent 令牌等采集配置（未加载时按开启处理，避免闪烁）
+  const agentIngestEnabled = Form.useWatch<boolean | undefined>('agent_ingest_enabled', form) ?? true;
   const [info, setInfo] = useState<SystemInfo | null>(null);
   const [readOnly, setReadOnly] = useState<ReadOnlySettings | null>(null);
   const [restartKeys, setRestartKeys] = useState<string[]>([]);
@@ -251,23 +253,48 @@ export default function AdminSettings() {
 
         <Col xs={24} lg={16}>
           <Form form={form} layout="vertical">
-            <Card title="访问令牌" size="small" style={{ marginBottom: 16 }}>
+            <Card title="日志采集" size="small" style={{ marginBottom: 16 }}>
               <Form.Item
-                name="agent_token"
-                label="Agent 采集令牌（X-Agent-Token）"
-                extra="所有采集 Agent 必须携带此令牌上报；重新生成后旧令牌立即失效。"
+                name="agent_ingest_enabled"
+                label="允许 Agent 自动采集日志"
+                valuePropName="checked"
+                extra={
+                  agentIngestEnabled
+                    ? '关闭后立即生效：采集接口暂停接收上报，Agent 配置与令牌在本页隐藏；网页上传与 API 上传日志不受影响。'
+                    : '自动采集已关闭：Agent 上报一律被拒绝，只能通过网页或 API 手动上传日志。开启后需同步恢复各主机 Agent 的运行。'
+                }
               >
-                <Input.Password autoComplete="new-password" />
+                <Switch checkedChildren="开启" unCheckedChildren="关闭" />
               </Form.Item>
-              <Popconfirm
-                title="重新生成 Agent 采集令牌？"
-                description="生成后需同步修改每台主机 Agent 的 config.yml，否则上报会被拒绝。"
-                okText="确认生成"
-                cancelText="取消"
-                onConfirm={handleRegenerateAgentToken}
-              >
-                <Button danger>重新生成 Agent 令牌</Button>
-              </Popconfirm>
+
+              {agentIngestEnabled ? (
+                <>
+                  <Form.Item
+                    name="agent_token"
+                    label="Agent 采集令牌（X-Agent-Token）"
+                    extra="所有采集 Agent 必须携带此令牌上报；重新生成后旧令牌立即失效。"
+                  >
+                    <Input.Password autoComplete="new-password" />
+                  </Form.Item>
+                  <Popconfirm
+                    title="重新生成 Agent 采集令牌？"
+                    description="生成后需同步修改每台主机 Agent 的 config.yml，否则上报会被拒绝。"
+                    okText="确认生成"
+                    cancelText="取消"
+                    onConfirm={handleRegenerateAgentToken}
+                  >
+                    <Button danger>重新生成 Agent 令牌</Button>
+                  </Popconfirm>
+                </>
+              ) : (
+                <Alert
+                  type="info"
+                  showIcon
+                  style={{ marginBottom: 16 }}
+                  message="自动采集已关闭，Agent 采集配置已隐藏"
+                  description="如需恢复自动采集，先把上面的开关打开并保存，再确认各主机上的 Agent 仍在运行。"
+                />
+              )}
 
               <Form.Item
                 name="api_token"

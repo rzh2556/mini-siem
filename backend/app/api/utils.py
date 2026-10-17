@@ -58,9 +58,17 @@ AGENT_TOKEN_PLACEHOLDER = "change-me-agent-token"
 async def require_agent_token(x_agent_token: str = Header(default="")) -> None:
     """校验 Agent 上报令牌（与后台登录账号相互独立）。
 
-    安全默认：令牌未配置或仍是示例占位值时**拒绝**上报，而不是放行，
-    避免“忘了配 AGENT_TOKEN”直接变成人人可写日志。
+    先看总开关，再看令牌：
+    1. 后台关闭「Agent 自动采集」后，无论令牌是否正确一律 403，
+       这样 Agent 侧能明确知道是采集被停用，而不是令牌配错；
+    2. 安全默认：令牌未配置或仍是示例占位值时**拒绝**上报，而不是放行，
+       避免“忘了配 AGENT_TOKEN”直接变成人人可写日志。
     """
+    if not settings.agent_ingest_enabled:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Agent 自动采集已在后台关闭，采集接口暂停接收上报；如需恢复请到「系统设置」开启",
+        )
     configured = (settings.agent_token or "").strip()
     if not configured or configured == AGENT_TOKEN_PLACEHOLDER:
         raise HTTPException(
