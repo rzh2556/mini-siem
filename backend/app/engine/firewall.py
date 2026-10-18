@@ -21,6 +21,7 @@ import ipaddress
 import logging
 import os
 import platform
+import re
 import shutil
 import subprocess
 import time
@@ -177,6 +178,10 @@ class FirewallProvider:
         """列出防火墙里实际存在的封禁 IP（用于核对，失败返回空列表）。"""
         return []
 
+    def drop_stats(self) -> tuple[int, int] | None:
+        """返回 (已丢弃包数, 字节数)；实现不支持计数时返回 None。"""
+        return None
+
 
 class FirewalldProvider(FirewallProvider):
     """firewalld（CentOS / RHEL / Fedora 默认）。"""
@@ -317,10 +322,23 @@ class NftProvider(FirewallProvider):
         self._add_chain("input", "0")
         self._add_chain("forward", "mangle")
         for chain in ("input", "forward"):
+            # 老版本下发的规则没有 counter，先删除再按新格式重建，界面才能看到拦截计数
+            self._migrate_rule(chain)
             rules = self._list_chain(chain)
             if f"@{NFT_SET}" not in rules:
                 self._add(
-                    ["add", "rule", "inet", NFT_TABLE, chain, "ip", "saddr", f"@{NFT_SET}", "drop"]
+                    [
+                        "add",
+                        "rule",
+                        "inet",
+                        NFT_TABLE,
+                        chain,
+                        "ip",
+                        "saddr",
+                        f"@{NFT_SET}",
+                        "counter",
+                        "drop",
+                    ]
                 )
             if f"@{NFT_SET_V6}" not in rules:
                 self._add(
@@ -333,9 +351,45 @@ class NftProvider(FirewallProvider):
                         "ip6",
                         "saddr",
                         f"@{NFT_SET_V6}",
+                        "counter",
                         "drop",
                     ]
                 )
+
+    def _migrate_rule(self, chain: str) -> None:
+        """把缺少 counter 的旧 drop 规则替换掉（幂等：没有旧规则时什么都不做）。"""
+        rules = self._list_chain(chain)
+        if not rules:
+            return
+        for line in rules.splitlines():
+            if f"@{NFT_SET}" not in line or "counter" in line:
+                continue
+            match = re.search(r"#\s*handle\s+(\d+)", line)
+            if not match:
+                continue
+            if not _try_run(
+                ["nft", "delete", "rule", "inet", NFT_TABLE, chain, "handle", match.group(1)]
+            ):
+                logger.warning("升级封禁规则失败：无法删除 %s 链上的旧规则 %s", chain, line.strip())
+
+    def drop_stats(self) -> tuple[int, int] | None:
+        """统计两条链上 drop 规则累计丢弃的包数与字节数。"""
+        packets = 0
+        bytes_total = 0
+        found = False
+        for chain in ("input", "forward"):
+            rules = self._list_chain(chain)
+            if not rules:
+                continue
+            found = True
+            for line in rules.splitlines():
+                if f"@{NFT_SET}" not in line:
+                    continue
+                match = re.search(r"counter packets (\d+) bytes (\d+)", line)
+                if match:
+                    packets += int(match.group(1))
+                    bytes_total += int(match.group(2))
+        return (packets, bytes_total) if found else None
 
     def _add_chain(self, name: str, priority: str) -> None:
         """创建基础链；已存在时 nft 会报 File exists，由 _add 吞掉。"""
@@ -874,6 +928,12 @@ class FirewallManager:
         available = [item for item in providers if item["available"]]
         provider = self.active_provider()
         active = self.system.active_firewall_bans()
+        stats: tuple[int, int] | None = None
+        if provider is not None:
+            try:
+                stats = provider.drop_stats()
+            except FirewallError as exc:
+                logger.debug("读取封禁计数失败：%s", exc)
         return {
             "config": dict(self.config),
             "providers": providers,
@@ -888,6 +948,9 @@ class FirewallManager:
             "process_user": _process_user(),
             "is_root": _is_root(),
             "platform": platform.platform(),
+            "blocked_packets": stats[0] if stats else 0,
+            "blocked_bytes": stats[1] if stats else 0,
+            "blocked_supported": stats is not None,
         }
 
     async def realtime_ready(self) -> bool:

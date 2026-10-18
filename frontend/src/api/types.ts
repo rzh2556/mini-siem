@@ -335,6 +335,8 @@ export interface EditableSettings {
   geoip_online_fallback: boolean;
   /** 离线库可用时是否跳过在线解析 */
   geoip_offline_only: boolean;
+  /** 解析优先级：true=先请求在线接口，false=先查本地离线库 */
+  geoip_prefer_online: boolean;
   geoip_db_path: string;
   log_level: string;
   cors_origins: string;
@@ -648,6 +650,12 @@ export interface FirewallStatus {
   /** 后端进程是否以 root / 管理员身份运行 */
   is_root: boolean;
   platform: string;
+  /** 封禁规则累计丢弃的数据包数（仅 nftables 支持计数） */
+  blocked_packets: number;
+  /** 封禁规则累计丢弃的字节数 */
+  blocked_bytes: number;
+  /** 当前实现是否支持计数 */
+  blocked_supported: boolean;
 }
 
 /** 防火墙总览响应（状态 + 生效中的封禁 + 历史） */
@@ -791,6 +799,8 @@ export interface GeoConfigUpdate {
 export interface GeoTestRequest {
   ip: string;
   config?: GeoConfigUpdate;
+  /** 跳过本地离线库，直接请求在线接口（配置页默认开启） */
+  force_online?: boolean;
 }
 
 /** 测试解析结果 */
@@ -800,6 +810,8 @@ export interface GeoTestResponse {
   geo: GeoInfo | null;
   raw: Record<string, unknown> | null;
   url: string;
+  /** online / offline，空串表示未解析成功 */
+  source: string;
 }
 
 

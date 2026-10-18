@@ -270,6 +270,7 @@ class SettingsUpdate(BaseModel):
     ignore_internal_src: bool | None = None
     geoip_online_fallback: bool | None = None
     geoip_offline_only: bool | None = None
+    geoip_prefer_online: bool | None = None
     geoip_db_path: str | None = None
     log_level: str | None = None
     cors_origins: str | None = None
@@ -541,6 +542,8 @@ class GeoTestRequest(BaseModel):
 
     ip: str = Field(min_length=1, max_length=64)
     config: GeoConfigUpdate | None = None
+    # 配置页测的是「在线接口」能否用，默认跳过本地离线库，否则常见 IP 会被离线库直接命中
+    force_online: bool = True
 
 
 class GeoTestResponse(BaseModel):
@@ -551,5 +554,7 @@ class GeoTestResponse(BaseModel):
     geo: GeoInfo | None = None
     raw: dict | None = None
     url: str = ""
+    # 本次结果来自哪个通道：online / offline，空串表示未解析成功
+    source: str = ""
 
 

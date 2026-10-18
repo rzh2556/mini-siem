@@ -155,6 +155,7 @@ async def lifespan(app: FastAPI):
         settings.geoip_online_fallback,
         settings.geoip_offline_only,
         online_config=load_geo_config(system),
+        prefer_online=settings.geoip_prefer_online,
     )
     firewall = FirewallManager(system)
     pipeline = IngestPipeline(storage, loader, engine, aggregator, geoip, firewall)

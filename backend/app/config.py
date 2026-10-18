@@ -50,6 +50,8 @@ class Settings(BaseSettings):
     geoip_online_fallback: bool = True
     # 离线库加载成功时是否跳过在线解析（避免上传日志时逐个 IP 联网导致卡顿）
     geoip_offline_only: bool = False
+    # 解析优先级：False=先查本地离线库、未命中再联网（默认）；True=先请求在线接口、失败再回退离线库
+    geoip_prefer_online: bool = False
 
     # ---------- 规则 ----------
     rules_dir: str = "rules"

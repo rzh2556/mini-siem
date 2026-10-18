@@ -379,7 +379,16 @@ suppression:
 
 **nftables 说明**：封禁使用独立表 `inet minisiem`，集合 `banned` / `banned6` 分别存 IPv4 与 IPv6，创建过程幂等，重复执行不会重复加规则。表里同时挂了 **input** 与 **forward** 两条链：前者拦访问本机服务的流量，后者拦 Docker 端口映射等**转发**流量（只挂 input 时，被封 IP 仍能访问 `docker -p` 发布出来的端口）。forward 链优先级取 `mangle`（-150），先于 Docker 与 firewalld 的转发链（`filter` = 0）执行。
 
-iptables 实现同理：除 INPUT 外，若存在 `DOCKER-USER` 链会把自己挂进去。若 `nft` 报权限错误会直接提示「权限不足：封禁需要 root 或 CAP_NET_ADMIN 权限」。排查命令：
+iptables 实现同理：除 INPUT 外，若存在 `DOCKER-USER` 链会把自己挂进去。若 `nft` 报权限错误会直接提示「权限不足：封禁需要 root 或 CAP_NET_ADMIN 权限」。
+
+nftables 的 drop 规则带 `counter`，系统设置页会显示「封禁规则累计丢弃 N 个数据包」。**这个数字不涨，说明没有任何流量命中封禁集合**——先确认要封的 IP 与对方实际访问时的源 IP 一致（动态出口 IP、NAT/反代、云上 SLB 都会让两侧看到不同地址）：
+
+```bash
+nft list chain inet minisiem input     # 看 counter packets / bytes
+tcpdump -ni any 'port <被挡不住的端口>' -c 20   # 看真实源 IP 是不是你封的那个
+```
+
+排查命令：
 
 ```bash
 systemctl show mini-siem | grep -E 'AmbientCapabilities|CapabilityBoundingSet'
@@ -536,6 +545,15 @@ sudo systemctl start mini-siem
 - **成功判定**（可选）：例如 `status` 等于 `success`、`code` 等于 `0`，不满足就当作查询失败。
 
 配置页的「测试解析」会用当前表单里的配置真实请求一次，并显示请求地址与接口原始 JSON，方便核对字段路径；**测试不会保存配置，也不会写缓存**。
+
+测试默认勾选「跳过本地离线库」：配置页测的是**在线通道**，如果先查离线库，常见公网 IP 会被本地库直接命中，看起来像「测了个假的」。取消勾选才会走正常的解析顺序。
+
+解析优先级可以在「系统设置 → IP 定位与系统 → 解析优先级」里切换：
+
+- **优先本地离线库**（默认）：命中即返回，未命中再联机；上传大量日志时不会逐个 IP 联网。
+- **优先在线接口**：先请求接口，失败或没取到再回退离线库；信息更新但更慢，且会把 IP 发给第三方。
+
+（另有「离线库可用时禁用在线解析」开关，勾选后在线通道完全停用，与上面的优先级无关。）
 
 其他行为说明：
 

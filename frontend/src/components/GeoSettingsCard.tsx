@@ -65,6 +65,8 @@ export default function GeoSettingsCard() {
   const [testing, setTesting] = useState(false);
   const [testIp, setTestIp] = useState('45.33.32.156');
   const [testResult, setTestResult] = useState<GeoTestResponse | null>(null);
+  // 默认跳过离线库：这一页测的是「在线接口」能不能用，命中离线库等于没测
+  const [skipOffline, setSkipOffline] = useState(true);
   const [advanced, setAdvanced] = useState<string[]>([]);
   const [cacheSize, setCacheSize] = useState(0);
   const [offlineLoaded, setOfflineLoaded] = useState(false);
@@ -189,10 +191,16 @@ export default function GeoSettingsCard() {
     setTesting(true);
     setTestResult(null);
     try {
-      const result = await testGeoConfig({ ip, config: buildPayload() });
+      const result = await testGeoConfig({
+        ip,
+        config: buildPayload(),
+        force_online: skipOffline,
+      });
       setTestResult(result);
       if (result.ok) {
-        message.success('解析成功');
+        message.success(
+          result.source === 'offline' ? '命中本地离线库' : '在线接口解析成功',
+        );
       } else {
         message.warning(result.message);
       }
@@ -378,6 +386,10 @@ export default function GeoSettingsCard() {
           <Button type="primary" loading={testing} onClick={handleTest} icon={<ApiOutlined />}>
             用当前配置测试
           </Button>
+          <Space size={6}>
+            <Switch size="small" checked={skipOffline} onChange={setSkipOffline} />
+            <Typography.Text style={{ fontSize: 12 }}>跳过本地离线库</Typography.Text>
+          </Space>
           <Typography.Text type="secondary" style={{ fontSize: 12 }}>
             测试不会保存配置，也不会写入缓存。
           </Typography.Text>
@@ -387,7 +399,16 @@ export default function GeoSettingsCard() {
             <Alert
               type={testResult.ok ? 'success' : 'error'}
               showIcon
-              message={testResult.message}
+              message={
+                <Space size={8}>
+                  <span>{testResult.message}</span>
+                  {testResult.source ? (
+                    <Tag color={testResult.source === 'online' ? 'blue' : 'default'}>
+                      {testResult.source === 'online' ? '在线接口' : '本地离线库'}
+                    </Tag>
+                  ) : null}
+                </Space>
+              }
               description={testResult.url ? `请求地址：${testResult.url}` : undefined}
             />
             {testResult.geo ? (

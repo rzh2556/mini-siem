@@ -328,6 +328,14 @@ export default function FirewallSettingsCard() {
                 <Typography.Text type="secondary"> · {status.platform}</Typography.Text>
               ) : null}
             </div>
+            {status?.blocked_supported ? (
+              <div style={{ marginTop: 6, fontSize: 12 }}>
+                封禁规则累计丢弃{' '}
+                <Typography.Text strong>{status.blocked_packets}</Typography.Text> 个数据包
+                （{(status.blocked_bytes / 1024).toFixed(1)} KB）。数字不涨说明没有命中任何封禁
+                IP——先确认要封的 IP 和实际访问来源一致。
+              </div>
+            ) : null}
             <div style={{ marginTop: 8 }}>
               {providers.map((item) => (
                 <div key={item.name} style={{ fontSize: 12, lineHeight: '22px' }}>

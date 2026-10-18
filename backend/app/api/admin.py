@@ -117,6 +117,8 @@ async def update_settings(payload: SettingsUpdate) -> dict[str, Any]:
             state.geoip.online_fallback = settings.geoip_online_fallback
         if "geoip_offline_only" in changes:
             state.geoip.offline_only = settings.geoip_offline_only
+        if "geoip_prefer_online" in changes:
+            state.geoip.prefer_online = settings.geoip_prefer_online
     if "log_level" in changes:
         logging.getLogger().setLevel(getattr(logging, settings.log_level.upper(), logging.INFO))
 
@@ -451,6 +453,6 @@ async def test_geoip(payload: GeoTestRequest) -> dict[str, Any]:
         temp = geo_engine.apply_update(resolver.online, changes)
         if not temp.is_ready():
             raise HTTPException(status_code=400, detail="请求地址模板必须包含 {ip} 占位符")
-        return await resolver.test_with(payload.ip, temp)
-    return await resolver.test(payload.ip)
+        return await resolver.test_with(payload.ip, temp, force_online=payload.force_online)
+    return await resolver.test(payload.ip, force_online=payload.force_online)
 

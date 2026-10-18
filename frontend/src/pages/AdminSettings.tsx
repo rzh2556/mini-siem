@@ -445,6 +445,18 @@ export default function AdminSettings() {
         >
           <Switch checkedChildren="开启" unCheckedChildren="关闭" />
         </Form.Item>
+        <Form.Item
+          name="geoip_prefer_online"
+          label="解析优先级"
+          extra="安全态势与攻击地图按该顺序解析 IP；本地库是离线快照，在线接口信息更新但更慢。"
+        >
+          <Select
+            options={[
+              { label: '优先本地离线库，未命中再联机（推荐）', value: false },
+              { label: '优先在线接口，失败或未取到再回退本地库', value: true },
+            ]}
+          />
+        </Form.Item>
         <Row gutter={16}>
           <Col xs={24} md={8}>
             <Form.Item name="log_level" label="日志级别">

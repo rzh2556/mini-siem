@@ -327,11 +327,14 @@ class GeoIPResolver:
         online_fallback: bool = True,
         offline_only: bool = False,
         online_config: OnlineGeoConfig | None = None,
+        prefer_online: bool = False,
     ) -> None:
         """加载 mmdb 数据库（如存在），并初始化缓存。"""
         self.online_fallback = online_fallback
         # 离线库加载成功时是否跳过在线解析（由后台“离线优先”开关控制）
         self.offline_only = offline_only
+        # 解析优先级：True 表示先请求在线接口，失败再回退本地离线库
+        self.prefer_online = prefer_online
         self.online = online_config or OnlineGeoConfig()
         self._reader = None
         # ip -> (过期时间戳, GeoInfo | None)
@@ -381,11 +384,18 @@ class GeoIPResolver:
                 return geo
             self._cache.pop(ip, None)
 
-        geo = self._resolve_offline(ip)
         # 开启“离线优先”且离线库已加载时，未命中的 IP 直接放弃，不再联网解析
         skip_online = self.offline_only and self._reader is not None
-        if geo is None and self.online_fallback and self.online.enabled and not skip_online:
+        online_ready = self.online_fallback and self.online.enabled and not skip_online
+        if self.prefer_online and online_ready:
+            # 用户选择「优先在线」：先请求接口，失败或没取到再回退本地库
             geo = await self._resolve_online(ip)
+            if geo is None:
+                geo = self._resolve_offline(ip)
+        else:
+            geo = self._resolve_offline(ip)
+            if geo is None and online_ready:
+                geo = await self._resolve_online(ip)
         if geo is not None:
             ttl = self.online.cache_seconds
             if ttl > 0:
@@ -490,21 +500,39 @@ class GeoIPResolver:
     async def _resolve_online(self, ip: str) -> GeoInfo | None:
         return await self._fetch(ip)
 
-    async def test(self, ip: str) -> dict[str, Any]:
-        """手动测试一次解析：不过缓存、不受节流影响，返回中间信息便于排错。"""
+    async def test(self, ip: str, force_online: bool = False) -> dict[str, Any]:
+        """手动测试一次解析：不过缓存、不受节流影响，返回中间信息便于排错。
+
+        force_online 为真时跳过本地离线库，直接请求在线接口——配置页测的就是在线通道，
+        否则常见的公网 IP 会被离线库直接命中，看起来像「测了个假的」。
+        """
         if not is_valid_ip(ip):
-            return {"ok": False, "message": f"{ip} 不是合法 IP", "geo": None, "raw": None}
-        if is_internal_ip(ip):
-            return {"ok": False, "message": f"{ip} 是内网/回环地址，不做解析", "geo": None, "raw": None}
-        offline = self._resolve_offline(ip)
-        if offline is not None:
             return {
-                "ok": True,
-                "message": "命中本地离线库",
-                "geo": offline.model_dump(),
+                "ok": False,
+                "message": f"{ip} 不是合法 IP",
+                "geo": None,
                 "raw": None,
-                "url": "",
+                "source": "",
             }
+        if is_internal_ip(ip):
+            return {
+                "ok": False,
+                "message": f"{ip} 是内网/回环地址，不做解析",
+                "geo": None,
+                "raw": None,
+                "source": "",
+            }
+        if not force_online:
+            offline = self._resolve_offline(ip)
+            if offline is not None:
+                return {
+                    "ok": True,
+                    "message": "命中本地离线库（如需验证在线接口，请勾选「跳过本地离线库」）",
+                    "geo": offline.model_dump(),
+                    "raw": None,
+                    "url": "",
+                    "source": "offline",
+                }
         if not self.online.is_ready():
             return {
                 "ok": False,
@@ -512,6 +540,7 @@ class GeoIPResolver:
                 "geo": None,
                 "raw": None,
                 "url": "",
+                "source": "",
             }
         config = self.online
         client = await self._ensure_client(config)
@@ -535,6 +564,7 @@ class GeoIPResolver:
                 "geo": None,
                 "raw": None,
                 "url": url,
+                "source": "",
             }
         geo = self._parse_payload(ip, payload)
         return {
@@ -543,14 +573,17 @@ class GeoIPResolver:
             "geo": geo.model_dump() if geo else None,
             "raw": payload if isinstance(payload, dict) else {"payload": str(payload)[:500]},
             "url": url,
+            "source": "online",
         }
 
-    async def test_with(self, ip: str, config: OnlineGeoConfig) -> dict[str, Any]:
+    async def test_with(
+        self, ip: str, config: OnlineGeoConfig, force_online: bool = False
+    ) -> dict[str, Any]:
         """用临时配置测试（不清缓存、不影响已保存配置）。"""
         original = self.online
         self.online = config
         try:
-            return await self.test(ip)
+            return await self.test(ip, force_online=force_online)
         finally:
             self.online = original
 
