@@ -6,56 +6,301 @@
 #       适合 1~2GB 内存的小型服务器。后端同时托管前端静态文件，
 #       因此也不需要额外装 nginx。
 #
-# 支持系统：Alibaba Cloud Linux / CentOS / RHEL / Anolis（dnf/yum）
+# 支持系统：Alibaba Cloud Linux / CentOS / RHEL / Anolis / Rocky / Alma（dnf/yum）
 #           Ubuntu / Debian（apt）
 #
 # 用法（在仓库根目录执行）：
 #   sudo bash deploy/install.sh
-#   INSTALL_DIR=/srv/mini-siem sudo -E bash deploy/install.sh
+#   sudo bash deploy/install.sh -y                 # 全部提示自动确认（适合脚本化部署）
+#   sudo SERVICE_PORT=8889 bash deploy/install.sh
+#   sudo INSTALL_DIR=/srv/mini-siem PYTHON_BIN=/usr/local/bin/python3.11 bash deploy/install.sh
 #
 # 可覆盖的环境变量：
 #   INSTALL_DIR   安装目录，默认 /opt/mini-siem
 #   SERVICE_PORT  监听端口，默认 8000
 #   AGENT_TOKEN   采集令牌，默认随机生成
 #   PYPI_MIRROR   pip 源，默认清华镜像（国内服务器下载快很多）
+#   NPM_REGISTRY  npm 源，默认 npmmirror（构建前端时使用）
+#   NODE_VERSION  自动安装 Node.js 时使用的版本，默认 20.19.0
+#   PYTHON_BIN    指定 Python 解释器（>=3.10），默认自动探测
+#   MINI_SIEM_YES=1 等价于 -y
+#
+# 执行流程：环境预检 →（缺什么问什么，默认 y 自动安装）→
+#           准备前端 dist → 创建虚拟环境 → 写 .env → 导入自检 →
+#           安装 systemd 服务 → 健康检查
 # ============================================================
 set -euo pipefail
 
 INSTALL_DIR="${INSTALL_DIR:-/opt/mini-siem}"
 SERVICE_PORT="${SERVICE_PORT:-8000}"
 PYPI_MIRROR="${PYPI_MIRROR:-https://pypi.tuna.tsinghua.edu.cn/simple}"
+NPM_REGISTRY="${NPM_REGISTRY:-https://registry.npmmirror.com}"
+NODE_VERSION="${NODE_VERSION:-20.19.0}"
+PYTHON_BIN="${PYTHON_BIN:-}"
+MIN_PYTHON_MAJOR=3
+MIN_PYTHON_MINOR=10
 SERVICE_USER="minisiem"
+ASSUME_YES="${MINI_SIEM_YES:-}"
 
 # 脚本所在目录的上一级就是仓库根目录
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SRC_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
-log() { echo -e "\033[32m[mini-siem]\033[0m $*"; }
-warn() { echo -e "\033[33m[mini-siem]\033[0m $*"; }
-die() { echo -e "\033[31m[mini-siem] 错误：$*\033[0m" >&2; exit 1; }
+PKG=""      # apt | dnf | yum
+PYTHON=""   # 最终选定的 Python 解释器
+SWAP_FILE="/swapfile-mini-siem"
 
-# 检查是否以 root 运行（安装系统包、写 systemd 单元都需要）
+log()  { echo -e "\033[32m[mini-siem]\033[0m $*"; }
+warn() { echo -e "\033[33m[mini-siem]\033[0m $*"; }
+step() { echo -e "\n\033[36m[mini-siem]\033[0m ===== $* ====="; }
+die()  { echo -e "\033[31m[mini-siem] 错误：$*\033[0m" >&2; exit 1; }
+
+# ---------- 交互：默认 y，非交互（无 TTY / -y）时自动确认 ----------
+ask() {
+    # $1 提示语（不带 [Y/n]）；返回 0 = 同意
+    local prompt="$1" reply=""
+    if [ -n "${ASSUME_YES}" ] || [ ! -t 0 ]; then
+        log "${prompt} [自动确认 y]"
+        return 0
+    fi
+    printf '  ? %s [Y/n] ' "${prompt}"
+    read -r reply || reply=""
+    case "${reply}" in
+        ""|y|Y|yes|YES|Yes) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+usage() {
+    sed -n '2,30p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+}
+
+# ---------- 包管理器 ----------
+detect_pkg() {
+    if command -v apt-get >/dev/null 2>&1; then
+        PKG=apt
+    elif command -v dnf >/dev/null 2>&1; then
+        PKG=dnf
+    elif command -v yum >/dev/null 2>&1; then
+        PKG=yum
+    else
+        PKG=""
+        warn "未识别的包管理器，缺失的依赖需要你手动安装"
+    fi
+    [ -n "${PKG}" ] && log "包管理器：${PKG}"
+}
+
+pkg_install() {
+    [ -n "${PKG}" ] || return 1
+    case "${PKG}" in
+        apt) DEBIAN_FRONTEND=noninteractive apt-get install -y -q "$@" ;;
+        dnf) dnf install -y -q "$@" ;;
+        yum) yum install -y -q "$@" ;;
+        *)   return 1 ;;
+    esac
+}
+
+# ---------- Python 版本判断 ----------
+version_ok() {
+    # $1 解释器：是否为 3.10+
+    "$1" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)' >/dev/null 2>&1
+}
+
+current_python_desc() {
+    local c found=""
+    for c in python3 python3.9 python3.8 python3.7 python3.6; do
+        if command -v "${c}" >/dev/null 2>&1; then
+            found="${found}  ${c} = $("${c}" -V 2>&1)"
+        fi
+    done
+    echo "${found:-  （未检测到任何 python3）}"
+}
+
+find_python() {
+    local candidate
+    if [ -n "${PYTHON_BIN}" ]; then
+        if version_ok "${PYTHON_BIN}"; then
+            echo "${PYTHON_BIN}"
+            return 0
+        fi
+        warn "PYTHON_BIN=${PYTHON_BIN} 版本低于 3.10，已忽略"
+    fi
+    for candidate in python3.13 python3.12 python3.11 python3.10 python3; do
+        command -v "${candidate}" >/dev/null 2>&1 || continue
+        if version_ok "${candidate}"; then
+            echo "${candidate}"
+            return 0
+        fi
+    done
+    return 1
+}
+
+install_python_pkgs() {
+    local p
+    for p in python3.11 python3.12 python3.10; do
+        log "尝试用 ${PKG} 安装 ${p} ..."
+        case "${PKG}" in
+            apt)
+                pkg_install "${p}" "${p}-venv" || pkg_install "${p}" || true
+                ;;
+            *)
+                pkg_install "${p}" || true
+                ;;
+        esac
+        if command -v "${p}" >/dev/null 2>&1; then
+            log "已安装 ${p}：$("${p}" -V 2>&1)"
+            return 0
+        fi
+    done
+    return 1
+}
+
+build_python_from_source() {
+    local ver="3.11.9" tmp="" base url
+    log "准备从源码编译 Python ${ver}（约 5~15 分钟，取决于 CPU）..."
+    case "${PKG}" in
+        apt)
+            pkg_install build-essential libssl-dev zlib1g-dev libbz2-dev libffi-dev \
+                        libreadline-dev libsqlite3-dev liblzma-dev xz-utils || return 1
+            ;;
+        *)
+            pkg_install gcc make openssl-devel bzip2-devel libffi-devel zlib-devel \
+                        readline-devel sqlite-devel xz-devel || return 1
+            ;;
+    esac
+    tmp="$(mktemp -d)"
+    for base in "https://mirrors.huaweicloud.com/python/${ver}" "https://www.python.org/ftp/python/${ver}"; do
+        url="${base}/Python-${ver}.tar.xz"
+        log "下载 ${url}"
+        if curl -fsSL --connect-timeout 20 -o "${tmp}/python.tar.xz" "${url}"; then
+            break
+        fi
+    done
+    if [ ! -s "${tmp}/python.tar.xz" ]; then
+        warn "Python 源码包下载失败"
+        rm -rf "${tmp}"
+        return 1
+    fi
+    tar -xJf "${tmp}/python.tar.xz" -C "${tmp}" || { rm -rf "${tmp}"; return 1; }
+    (
+        cd "${tmp}/Python-${ver}"
+        ./configure --prefix=/usr/local --with-ensurepip=install >/dev/null
+        make -j"$(nproc 2>/dev/null || echo 2)" >/dev/null
+        make altinstall >/dev/null
+    ) || { rm -rf "${tmp}"; return 1; }
+    rm -rf "${tmp}"
+    hash -r
+    command -v python3.11 >/dev/null 2>&1
+}
+
+ensure_python() {
+    local found=""
+    if found="$(find_python)"; then
+        PYTHON="${found}"
+        log "Python 解释器：${PYTHON}（$("${PYTHON}" -V 2>&1)）"
+        return 0
+    fi
+
+    warn "未找到 Python >= ${MIN_PYTHON_MAJOR}.${MIN_PYTHON_MINOR}。"
+    warn "本项目代码使用 list[str] / str | None 等新语法，用 3.8、3.9 会装得上但启动即崩。"
+    warn "当前系统里的 Python："
+    current_python_desc | sed 's/^/    /'
+
+    ask "是否现在安装 Python ${MIN_PYTHON_MAJOR}.${MIN_PYTHON_MINOR}+（推荐 3.11）？" \
+        || die "请先安装 Python 3.10+ 后重试，或用 PYTHON_BIN=/path/to/python3.11 指定解释器"
+
+    if install_python_pkgs && found="$(find_python)"; then
+        PYTHON="${found}"
+        log "Python 就绪：$("${PYTHON}" -V 2>&1)"
+        return 0
+    fi
+
+    if [ "${PKG}" = "apt" ]; then
+        if ask "系统仓库里没有可用的 Python 3.11，是否添加 deadsnakes PPA 安装？"; then
+            pkg_install software-properties-common || true
+            if add-apt-repository -y ppa:deadsnakes/ppa >/dev/null 2>&1; then
+                DEBIAN_FRONTEND=noninteractive apt-get update -y -q >/dev/null 2>&1 || true
+                pkg_install python3.11 python3.11-venv python3.11-dev || true
+                if found="$(find_python)"; then
+                    PYTHON="${found}"
+                    log "Python 就绪：$("${PYTHON}" -V 2>&1)"
+                    return 0
+                fi
+            fi
+            warn "deadsnakes PPA 安装未成功"
+        fi
+    fi
+
+    ask "是否从源码编译安装 Python 3.11（耗时较长，需 gcc 与 make）？" \
+        || die "请手动安装 Python 3.10+ 后重试（CentOS 7 等老系统建议直接升级到 Alma/Rocky 9 或 Ubuntu 22.04）"
+    build_python_from_source && found="$(find_python)" \
+        || die "Python 源码编译失败，请手动安装 3.10+ 后重试"
+    PYTHON="${found}"
+    log "Python 就绪：$("${PYTHON}" -V 2>&1)"
+}
+
+# ---------- 基础命令 ----------
+ensure_base_packages() {
+    local missing="" c
+    for c in curl tar gzip; do
+        command -v "${c}" >/dev/null 2>&1 || missing="${missing} ${c}"
+    done
+    if [ -z "${missing}" ]; then
+        return 0
+    fi
+    warn "缺少基础命令：${missing# }"
+    ask "是否现在安装？" || die "缺少 ${missing# }，请手动安装后重试"
+    if [ "${PKG}" = "apt" ]; then
+        log "更新 apt 索引 ..."
+        DEBIAN_FRONTEND=noninteractive apt-get update -y -q >/dev/null 2>&1 || warn "apt-get update 失败，继续尝试"
+    fi
+    # shellcheck disable=SC2086
+    pkg_install ${missing} || die "安装 ${missing# } 失败，请手动安装后重试"
+}
+
+# ---------- 端口 ----------
+port_busy() {
+    local port="$1" out=""
+    if command -v ss >/dev/null 2>&1; then
+        out="$(ss -ltnH "sport = :${port}" 2>/dev/null | head -n 1)"
+    elif command -v netstat >/dev/null 2>&1; then
+        out="$(netstat -ltn 2>/dev/null | awk -v p=":${port}" '$4 ~ p"$" {print; exit}')"
+    fi
+    [ -n "${out}" ]
+}
+
+ensure_port() {
+    local new_port=""
+    while port_busy "${SERVICE_PORT}"; do
+        if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet mini-siem 2>/dev/null; then
+            log "端口 ${SERVICE_PORT} 由当前 mini-siem 服务占用（本次部署会重启它），继续"
+            return 0
+        fi
+        warn "端口 ${SERVICE_PORT} 已被其它进程占用："
+        ss -ltnp "sport = :${SERVICE_PORT}" 2>/dev/null | sed 's/^/    /' || true
+        ask "是否换一个端口？" || die "请先释放端口 ${SERVICE_PORT}，或使用 SERVICE_PORT=<其它端口> 重新运行"
+        printf '  ? 请输入新端口（1024-65535）: '
+        read -r new_port || new_port=""
+        if [ -z "${new_port}" ]; then
+            die "未提供端口，部署中止"
+        fi
+        case "${new_port}" in
+            *[!0-9]*) warn "端口必须是数字"; continue ;;
+        esac
+        if [ "${new_port}" -lt 1024 ] || [ "${new_port}" -gt 65535 ]; then
+            warn "端口需在 1024-65535 之间"
+            continue
+        fi
+        SERVICE_PORT="${new_port}"
+    done
+    log "端口 ${SERVICE_PORT} 可用"
+}
+
+# ---------- 用户 / 目录 ----------
 require_root() {
     [ "$(id -u)" -eq 0 ] || die "请使用 root 或 sudo 运行本脚本"
 }
 
-# 安装系统依赖：python3 运行环境与 curl（健康检查用）
-install_packages() {
-    log "安装系统依赖（python3 / venv / curl）..."
-    if command -v apt-get >/dev/null 2>&1; then
-        export DEBIAN_FRONTEND=noninteractive
-        apt-get update -y
-        apt-get install -y python3 python3-venv python3-pip curl
-    elif command -v dnf >/dev/null 2>&1; then
-        dnf install -y python3 python3-pip curl
-    elif command -v yum >/dev/null 2>&1; then
-        yum install -y python3 python3-pip curl
-    else
-        die "未识别的包管理器，请手动安装 python3(含 venv) 与 curl"
-    fi
-}
-
-# 创建专用系统用户（不可登录），避免以 root 身份对外提供服务
 ensure_user() {
     if ! id -u "${SERVICE_USER}" >/dev/null 2>&1; then
         log "创建系统用户 ${SERVICE_USER} ..."
@@ -64,12 +309,10 @@ ensure_user() {
     fi
 }
 
-# 判断两个目录是否是同一路径（仓库直接 clone 在 INSTALL_DIR 里是常见做法）
 same_dir() {
     [ "$(cd "$1" 2>/dev/null && pwd -P)" = "$(cd "$2" 2>/dev/null && pwd -P)" ]
 }
 
-# 同步后端代码与检测规则到安装目录
 sync_backend() {
     mkdir -p "${INSTALL_DIR}"/{backend,rules,data,frontend,geoip}
     if same_dir "${SRC_DIR}" "${INSTALL_DIR}"; then
@@ -87,20 +330,136 @@ sync_backend() {
     cp -a "${SRC_DIR}/backend/rules/." "${INSTALL_DIR}/rules/"
 }
 
-# 处理前端产物：优先使用已构建的 dist，缺失时尝试本地 npm 构建
+# ---------- Node.js ----------
+node_major() {
+    node -p 'process.versions.node.split(".")[0]' 2>/dev/null || echo 0
+}
+
+install_node_tarball() {
+    local arch="" ver="" tmp="" base url
+    case "$(uname -m)" in
+        x86_64|amd64) arch="x64" ;;
+        aarch64|arm64) arch="arm64" ;;
+        *) warn "暂不支持自动安装 Node.js 的架构：$(uname -m)"; return 1 ;;
+    esac
+
+    tmp="$(mktemp -d)"
+    for ver in "${NODE_VERSION}" "20.19.0" "18.20.4"; do
+        for base in "https://npmmirror.com/mirrors/node" "https://nodejs.org/dist"; do
+            url="${base}/v${ver}/node-v${ver}-linux-${arch}.tar.gz"
+            log "下载 ${url}"
+            if curl -fsSL --connect-timeout 20 -o "${tmp}/node.tar.gz" "${url}"; then
+                if tar -xzf "${tmp}/node.tar.gz" -C "${tmp}"; then
+                    mkdir -p /usr/local/lib/nodejs
+                    rm -rf "/usr/local/lib/nodejs/node-v${ver}-linux-${arch}"
+                    if mv "${tmp}/node-v${ver}-linux-${arch}" /usr/local/lib/nodejs/; then
+                        ln -sf "/usr/local/lib/nodejs/node-v${ver}-linux-${arch}/bin/node" /usr/local/bin/node || true
+                        ln -sf "/usr/local/lib/nodejs/node-v${ver}-linux-${arch}/bin/npm" /usr/local/bin/npm || true
+                        ln -sf "/usr/local/lib/nodejs/node-v${ver}-linux-${arch}/bin/npx" /usr/local/bin/npx || true
+                        rm -rf "${tmp}"
+                        hash -r
+                        if command -v node >/dev/null 2>&1; then
+                            log "Node.js 安装完成：$(node -v 2>&1)（npm $(npm -v 2>&1)）"
+                            return 0
+                        fi
+                    else
+                        warn "解压后移动到 /usr/local/lib/nodejs 失败"
+                    fi
+                fi
+            fi
+        done
+    done
+    rm -rf "${tmp}"
+    return 1
+}
+
+ensure_node() {
+    local major="0"
+    if command -v node >/dev/null 2>&1 && command -v npm >/dev/null 2>&1; then
+        major="$(node_major)"
+        if [ "${major:-0}" -ge 18 ] 2>/dev/null; then
+            log "Node.js $(node -v)（npm $(npm -v)）可用"
+            return 0
+        fi
+        warn "Node.js $(node -v) 版本过低，vite 5 需要 >= 18"
+    else
+        warn "未检测到 Node.js / npm，无法在服务器上构建前端"
+    fi
+
+    ask "是否下载 Node.js ${NODE_VERSION} 官方二进制包安装到 /usr/local（免编译）？" || return 1
+    if ! install_node_tarball; then
+        if [ -n "${PKG}" ] && ask "二进制包下载失败，是否改用系统包管理器安装 nodejs？"; then
+            pkg_install nodejs || warn "nodejs 安装失败"
+        fi
+    fi
+    command -v node >/dev/null 2>&1 && [ "$(node_major)" -ge 18 ] 2>/dev/null
+}
+
+# ---------- 构建内存 ----------
+ensure_build_memory() {
+    local mem_mb=0 swap_mb=0 total=0
+    [ -r /proc/meminfo ] || return 0
+    mem_mb="$(awk '/^MemTotal:/{printf "%d", $2/1024}' /proc/meminfo)"
+    swap_mb="$(awk '/^SwapTotal:/{printf "%d", $2/1024}' /proc/meminfo)"
+    total=$((mem_mb + swap_mb))
+    if [ "${total}" -ge 1800 ]; then
+        return 0
+    fi
+    warn "可用内存约 ${total}MB（物理 ${mem_mb}MB + swap ${swap_mb}MB），构建前端可能 OOM"
+    ask "是否创建一个 1GB swap 文件再构建？" || {
+        warn "已跳过 swap，若构建失败请手动加 swap 或改在本机构建后上传 dist"
+        return 0
+    }
+    if [ ! -e "${SWAP_FILE}" ]; then
+        fallocate -l 1G "${SWAP_FILE}" 2>/dev/null \
+            || dd if=/dev/zero of="${SWAP_FILE}" bs=1M count=1024 status=none 2>/dev/null \
+            || { warn "创建 ${SWAP_FILE} 失败"; return 0; }
+        chmod 600 "${SWAP_FILE}"
+        if ! mkswap "${SWAP_FILE}" >/dev/null 2>&1; then
+            warn "mkswap 失败，删除临时文件"
+            rm -f "${SWAP_FILE}"
+            return 0
+        fi
+    fi
+    if swapon "${SWAP_FILE}" 2>/dev/null; then
+        grep -q "^${SWAP_FILE} " /etc/fstab 2>/dev/null || echo "${SWAP_FILE} none swap sw 0 0" >> /etc/fstab
+        log "swap 已启用（${SWAP_FILE}，卸载：swapoff ${SWAP_FILE} && rm -f ${SWAP_FILE} 并删除 /etc/fstab 对应行）"
+    else
+        warn "swapon 失败（容器环境常见），继续尝试构建"
+    fi
+}
+
+# ---------- 前端 ----------
+build_frontend() {
+    log "在前端目录构建（npm ci / npm run build）..."
+    (
+        cd "${SRC_DIR}/frontend"
+        export NODE_OPTIONS="${NODE_OPTIONS:---max-old-space-size=1024}"
+        if ! npm ci --no-audit --no-fund --registry="${NPM_REGISTRY}"; then
+            warn "npm ci 失败，改用 npm install 重试 ..."
+            npm install --no-audit --no-fund --registry="${NPM_REGISTRY}"
+        fi
+        npm run build
+    )
+}
+
 prepare_frontend() {
     local dist_src="${SRC_DIR}/frontend/dist"
 
-    if [ ! -f "${dist_src}/index.html" ]; then
-        if command -v npm >/dev/null 2>&1; then
-            warn "未找到 frontend/dist，尝试在服务器上构建前端（较慢且吃内存）..."
-            ( cd "${SRC_DIR}/frontend" && npm ci && npm run build )
-        else
-            die "未找到 ${SRC_DIR}/frontend/dist，且服务器上没有 npm。
-     推荐做法：在本机 frontend 目录执行 npm run build，
-     再把 frontend/dist 上传到服务器的 ${INSTALL_DIR}/frontend/ 后重跑本脚本。"
+    if [ -f "${dist_src}/index.html" ]; then
+        log "已找到前端构建产物：${dist_src}"
+    else
+        warn "未找到 ${dist_src}/index.html"
+        warn "仓库不包含构建产物（dist/ 在 .gitignore 中），需要在服务器上现构建，或本机构建后上传。"
+        ask "是否现在在服务器上构建前端（约 1~3 分钟）？" \
+            || die "已取消。请在本机 frontend 目录执行 npm ci && npm run build，把 dist 上传到 ${INSTALL_DIR}/frontend/ 后重跑本脚本"
+        ensure_node || die "Node.js 不可用，无法构建前端。请手动安装 Node.js 18+ 后重试"
+        ensure_build_memory
+        if ! build_frontend; then
+            die "前端构建失败，请查看上面的日志；也可改在本机构建后上传 frontend/dist 再重跑"
         fi
-        [ -f "${dist_src}/index.html" ] || die "前端构建未生成 index.html，请检查构建日志"
+        [ -f "${dist_src}/index.html" ] || die "构建结束但未生成 ${dist_src}/index.html，请检查构建日志"
+        log "前端构建完成：${dist_src}"
     fi
 
     if same_dir "${SRC_DIR}" "${INSTALL_DIR}"; then
@@ -109,59 +468,84 @@ prepare_frontend() {
     fi
 
     log "复制前端构建产物到 ${INSTALL_DIR}/frontend/dist ..."
+    mkdir -p "${INSTALL_DIR}/frontend"
     rm -rf "${INSTALL_DIR}/frontend/dist"
     cp -a "${dist_src}" "${INSTALL_DIR}/frontend/dist"
 }
 
-# 挑选一个 >=3.8 的 Python 解释器（FastAPI/Pydantic 2 的最低要求）
-find_python() {
-    local candidate
-    for candidate in python3.12 python3.11 python3.10 python3.9 python3.8 python3; do
-        if command -v "${candidate}" >/dev/null 2>&1 \
-            && "${candidate}" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 8) else 1)' 2>/dev/null; then
-            echo "${candidate}"
-            return 0
-        fi
-    done
-    return 1
-}
-
-# 创建 Python 虚拟环境并安装依赖
+# ---------- 虚拟环境 ----------
 setup_venv() {
-    local python_bin
-    python_bin="$(find_python)" || die "未找到 Python 3.8+，请先安装（如 dnf install -y python3.11）后重试"
-    log "使用 ${python_bin} 创建虚拟环境（pip 源：${PYPI_MIRROR}）..."
+    local vpy="${INSTALL_DIR}/venv/bin/python"
+    if [ -x "${vpy}" ] && version_ok "${vpy}"; then
+        log "复用已有虚拟环境：$("${vpy}" -V 2>&1)"
+    else
+        if [ -e "${INSTALL_DIR}/venv" ]; then
+            warn "已有虚拟环境的 Python 版本不满足 3.10+，重建（旧环境会先停服务）"
+            systemctl stop mini-siem >/dev/null 2>&1 || true
+            rm -rf "${INSTALL_DIR}/venv"
+        fi
+        log "用 ${PYTHON} 创建虚拟环境（pip 源：${PYPI_MIRROR}）..."
+        if ! "${PYTHON}" -m venv "${INSTALL_DIR}/venv" 2>/tmp/mini-siem-venv.err; then
+            warn "创建虚拟环境失败：$(tail -n 3 /tmp/mini-siem-venv.err 2>/dev/null | tr '\n' ' ')"
+            rm -f /tmp/mini-siem-venv.err
+            if ask "是否尝试安装 venv 支持包（$(basename "${PYTHON}")-venv / python3-venv）后重试？"; then
+                rm -rf "${INSTALL_DIR}/venv"
+                pkg_install "$(basename "${PYTHON}")-venv" || pkg_install python3-venv || warn "venv 支持包安装失败"
+                "${PYTHON}" -m venv "${INSTALL_DIR}/venv" || die "仍无法创建虚拟环境，请手动安装 venv 支持包后重试"
+            else
+                die "创建虚拟环境失败，请安装 venv 支持包（Debian/Ubuntu: python3-venv，RHEL: python3-libs）"
+            fi
+        fi
+        vpy="${INSTALL_DIR}/venv/bin/python"
+    fi
 
-    "${python_bin}" -m venv "${INSTALL_DIR}/venv"
-
-    # RHEL/CentOS 系默认移除了 ensurepip，venv 里可能没有 pip，用官方脚本补齐
-    if ! "${INSTALL_DIR}/venv/bin/python" -m pip --version >/dev/null 2>&1; then
-        log "虚拟环境缺少 pip，正在引导安装 ..."
-        curl -fsSL https://bootstrap.pypa.io/get-pip.py -o /tmp/get-pip.py
-        "${INSTALL_DIR}/venv/bin/python" /tmp/get-pip.py -i "${PYPI_MIRROR}"
+    if ! "${vpy}" -m pip --version >/dev/null 2>&1; then
+        log "虚拟环境缺少 pip，尝试 ensurepip ..."
+        "${vpy}" -m ensurepip --upgrade >/dev/null 2>&1 || true
+    fi
+    if ! "${vpy}" -m pip --version >/dev/null 2>&1; then
+        log "使用 get-pip 引导安装 pip ..."
+        curl -fsSL https://bootstrap.pypa.io/get-pip.py -o /tmp/get-pip.py \
+            || die "下载 get-pip.py 失败（内网环境请手动准备 pip）"
+        "${vpy}" /tmp/get-pip.py -i "${PYPI_MIRROR}" || die "pip 引导失败"
         rm -f /tmp/get-pip.py
     fi
 
-    "${INSTALL_DIR}/venv/bin/pip" install --upgrade pip -i "${PYPI_MIRROR}"
-    "${INSTALL_DIR}/venv/bin/pip" install -r "${INSTALL_DIR}/backend/requirements.txt" -i "${PYPI_MIRROR}"
+    "${vpy}" -m pip install --upgrade pip -i "${PYPI_MIRROR}" -q \
+        || warn "升级 pip 失败，继续使用现有版本"
+
+    log "安装后端依赖 ..."
+    if ! "${vpy}" -m pip install -r "${INSTALL_DIR}/backend/requirements.txt" -i "${PYPI_MIRROR}" -q; then
+        warn "从 ${PYPI_MIRROR} 安装失败，改用官方 PyPI 重试 ..."
+        "${vpy}" -m pip install -r "${INSTALL_DIR}/backend/requirements.txt" \
+            || die "后端依赖安装失败，请检查网络或手动执行 pip install -r backend/requirements.txt"
+    fi
+    log "依赖安装完成（$("${vpy}" -V 2>&1)）"
 }
 
-# 生成 .env（已存在则保留，避免覆盖用户改动）
+# ---------- .env ----------
+gen_token() {
+    head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n'
+}
+
 write_env() {
+    local token=""
     if [ -f "${INSTALL_DIR}/.env" ]; then
         log "已存在 ${INSTALL_DIR}/.env，保留原有配置"
+        if grep -q '^AGENT_TOKEN=$' "${INSTALL_DIR}/.env" 2>/dev/null; then
+            token="$(gen_token)"
+            sed -i "s#^AGENT_TOKEN=.*#AGENT_TOKEN=${token}#" "${INSTALL_DIR}/.env"
+            warn "检测到 AGENT_TOKEN 为空，已补写随机令牌"
+        fi
         return
     fi
 
-    local token="${AGENT_TOKEN:-}"
+    token="${AGENT_TOKEN:-}"
     if [ -z "${token}" ]; then
-        token="$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+        token="$(gen_token)"
     fi
 
     log "生成配置文件 ${INSTALL_DIR}/.env ..."
-    # 先写临时文件再以 0600 安装，避免采集令牌被同机其它用户读到。
-    # 注意 heredoc 会展开 ${token}，令牌中若含 $ 或反引号会破坏文件内容，
-    # 因此默认生成方式限定为十六进制串；自定义令牌请只用字母数字。
     local env_tmp
     env_tmp="$(mktemp)"
     cat > "${env_tmp}" <<EOF
@@ -223,12 +607,25 @@ EOF
     rm -f "${env_tmp}"
 }
 
-# 安装并启动 systemd 服务
+# ---------- 启动前自检 ----------
+smoke_test() {
+    log "自检：导入后端应用（这一步能提前发现 Python 版本/依赖问题）..."
+    local out=""
+    out="$( cd "${INSTALL_DIR}/backend" && "${INSTALL_DIR}/venv/bin/python" -c 'import app.main' 2>&1 )" && {
+        log "后端导入正常"
+        return 0
+    }
+    warn "后端导入失败，最近输出："
+    printf '%s\n' "${out}" | tail -n 20 | sed 's/^/    /'
+    die "后端无法启动（最常见原因是 Python 版本低于 3.10）。修复后重跑本脚本即可，已生成的数据不受影响"
+}
+
+# ---------- systemd ----------
 install_service() {
     log "安装 systemd 服务 ..."
     sed -e "s#/opt/mini-siem#${INSTALL_DIR}#g" \
         "${SCRIPT_DIR}/mini-siem.service" > /etc/systemd/system/mini-siem.service
-    sed -i "s#--port 8000#--port ${SERVICE_PORT}#" /etc/systemd/system/mini-siem.service
+    sed -i "s#--port [0-9]\{1,\}#--port ${SERVICE_PORT}#" /etc/systemd/system/mini-siem.service
 
     chown -R "${SERVICE_USER}:${SERVICE_USER}" "${INSTALL_DIR}"
     systemctl daemon-reload
@@ -236,10 +633,10 @@ install_service() {
     systemctl restart mini-siem
 }
 
-# 轮询健康检查接口，确认服务真的起来了
 wait_healthy() {
-    log "等待服务就绪 ..."
-    for _ in $(seq 1 30); do
+    log "等待服务就绪（http://127.0.0.1:${SERVICE_PORT}/api/v1/health）..."
+    local i
+    for i in $(seq 1 45); do
         if curl -fsS "http://127.0.0.1:${SERVICE_PORT}/api/v1/health" >/dev/null 2>&1; then
             curl -s "http://127.0.0.1:${SERVICE_PORT}/api/v1/health"
             echo
@@ -247,23 +644,54 @@ wait_healthy() {
         fi
         sleep 1
     done
-    warn "健康检查超时，请执行 journalctl -u mini-siem -n 50 查看日志"
+    warn "健康检查超时，服务最近日志："
+    journalctl -u mini-siem -n 40 --no-pager 2>/dev/null | sed 's/^/    /' || true
     return 1
 }
 
+# ---------- 主流程 ----------
 main() {
-    require_root
-    [ -d "${SRC_DIR}/backend/app" ] || die "未找到 ${SRC_DIR}/backend/app，请在仓库根目录执行本脚本"
+    local arg=""
+    for arg in "$@"; do
+        case "${arg}" in
+            -y|--yes) ASSUME_YES=1 ;;
+            -h|--help) usage; exit 0 ;;
+            *) die "未知参数：${arg}（可用：-y / -h）" ;;
+        esac
+    done
 
-    install_packages
+    require_root
+    log "安装目录：${INSTALL_DIR}"
+    log "监听端口：${SERVICE_PORT}"
+    log "源码目录：${SRC_DIR}"
+
+    step "1/7 环境预检"
+    detect_pkg
+    ensure_base_packages
+    ensure_python
+    ensure_port
+
+    step "2/7 准备程序文件"
     ensure_user
     sync_backend
-    prepare_frontend
-    setup_venv
-    write_env
-    install_service
-    wait_healthy
 
+    step "3/7 准备前端（缺 dist 时现场构建）"
+    prepare_frontend
+
+    step "4/7 创建虚拟环境并安装依赖"
+    setup_venv
+
+    step "5/7 写入配置"
+    write_env
+
+    step "6/7 启动前自检"
+    smoke_test
+
+    step "7/7 安装并启动服务"
+    install_service
+    wait_healthy || die "服务未能正常启动，请按上面的日志排查后重新执行本脚本"
+
+    echo
     log "部署完成！"
     echo "  访问地址 ： http://<服务器IP>:${SERVICE_PORT}/"
     echo "  登录账号 ： admin（初始密码在服务启动日志中，仅打印一次）"
@@ -273,8 +701,12 @@ main() {
     echo "  查看日志 ： journalctl -u mini-siem -f"
     echo "  修改配置 ： 编辑 ${INSTALL_DIR}/.env 后执行 systemctl restart mini-siem"
     echo "  忘记密码 ： cd ${INSTALL_DIR}/backend && ../venv/bin/python reset_admin.py"
+    echo "  采集 Agent：需另外部署 agent/siem_agent.py（本脚本不安装），见 README「采集 Agent」一节"
     echo
     warn "如服务器有安全组/防火墙，请放行 TCP ${SERVICE_PORT} 端口"
 }
 
-main "$@"
+# 允许被 source 做单元测试（不自动执行 main）
+if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
+    main "$@"
+fi
