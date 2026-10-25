@@ -85,17 +85,21 @@ docker compose up -d --build  # 默认 SQLite，不启动 ES
 脚本不安装 Agent，需单独部署。先取令牌：`grep AGENT_TOKEN /opt/mini-siem/.env`。
 
 ```bash
-# 被监控主机
-scp -r agent/ user@host:/opt/siem-agent/
+# A. Agent 与 SIEM 在同一台机器：直接拷贝，不需要 scp
+sudo mkdir -p /opt/siem-agent/state && sudo cp -r agent/. /opt/siem-agent/
+
+# B. Agent 在另一台被监控主机：<账号>@<目标IP> 是占位符，换成真实值再用
+scp -r agent/ <账号>@<目标IP>:/opt/siem-agent/
+
 cd /opt/siem-agent && cp config.example.yml config.yml
 ```
 
 ```yaml
 server:
-  url: http://<SIEM服务器>:8000
-  token: <AGENT_TOKEN>
-  interval: 5          # 采集间隔（秒）
-  batch_size: 500      # 单次上报上限
+  url: http://127.0.0.1:8000    # 裸机默认 8000；改过端口写 :新端口
+  token: <AGENT_TOKEN>          # 取自 /opt/mini-siem/.env
+  interval: 5                   # 采集间隔（秒）
+  batch_size: 500               # 单次上报上限
 sources:
   - name: linux-ssh-auth
     enabled: true
@@ -108,7 +112,9 @@ sources:
 ```
 
 ```bash
-python3 siem_agent.py --config config.yml --once   # 试跑
+# 试跑一轮。与 SIEM 同机时用后端 venv 的 Python（已含 PyYAML）；
+# 独立主机先 pip install pyyaml
+/opt/mini-siem/venv/bin/python siem_agent.py --config config.yml --once
 ```
 
 注册为常驻服务（Linux）：
@@ -134,7 +140,17 @@ sudo systemctl daemon-reload && sudo systemctl enable --now siem-agent
 
 Windows：`pip install -r requirements-windows.txt`，把 `windows-security` / `windows-system` 的 `enabled` 改为 `true`，以管理员权限运行；开机自启用 `schtasks /create /tn MiniSIEMAgent /tr "python C:\siem-agent\siem_agent.py --config C:\siem-agent\config.yml" /sc onstart /ru SYSTEM /rl HIGHEST`。
 
-**权限**：读 `/var/log/secure`、Nginx 日志需 root 或对应文件读权限（`setfacl -m u:<用户>:r /var/log/nginx/*.log`）。读不到时 Agent 会打印 `Permission denied`，该来源不产生数据。
+> 同机部署时把 `ExecStart` 换成 `/opt/mini-siem/venv/bin/python`（免装 PyYAML）；读系统日志需要权限，最省事是加一行 `User=root`，否则按下面的 ACL 配置。
+
+**权限**：`/var/log/secure` 属 `root:logreaders`，`/var/log/nginx/*.log` 属 `nginx:root`（非 root 用户无法靠加入 nginx 组解决）。保持专用用户运行时用 ACL：
+
+```bash
+sudo setfacl -m u:minisiem:x /var/log/nginx
+sudo setfacl -m u:minisiem:r /var/log/nginx/*.log
+sudo setfacl -m d:u:minisiem:r /var/log/nginx     # 轮转后的新文件继承读权限
+```
+
+读不到时 Agent 打印 `Permission denied`，该来源不产生数据；轮转文件（`access.log-2026...`、`.gz`）不在采集范围内。
 
 **其他接入**：无需 Agent 时可直接推送或上传。
 
