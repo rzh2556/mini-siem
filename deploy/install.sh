@@ -24,10 +24,13 @@
 #   NPM_REGISTRY  npm 源，默认 npmmirror（构建前端时使用）
 #   NODE_VERSION  自动安装 Node.js 时使用的版本，默认 20.19.0
 #   PYTHON_BIN    指定 Python 解释器（>=3.10），默认自动探测
+#   REBUILD_FRONTEND=1 强制重建前端（升级时源码比 dist 新会自动重建，这里用于强制重来一次）
 #   MINI_SIEM_YES=1 等价于 -y
 #
 # 升级行为：检测到已有安装时，先把 data/ 与 .env 打包到 $INSTALL_DIR/backups/ 再覆盖程序文件；
 #           备份失败会中止，不会继续覆盖。健康检查失败时会打印 journalctl 最近 40 行与排查命令。
+#           dist/ 不在版本库里，git pull 只会更新源码，因此源码比 dist 新时会自动重建前端；
+#           服务器没有 Node.js 且已有旧产物时，会明确提示「本次沿用旧界面」而不是静默跳过。
 # 注意：本脚本依赖 systemd；容器/WSL 里没有 systemd 会直接报错，请改用 docker compose 部署。
 #
 # 执行流程：环境预检 → 备份 + 准备程序文件 → 准备前端 dist → 创建虚拟环境 →
@@ -584,23 +587,55 @@ build_frontend() {
     )
 }
 
+# 前端产物是否比源码旧。
+# dist/ 在 .gitignore 里，git pull 不会更新它，只看「dist 是否存在」会把旧界面
+# 当成最新产物复制过去，升级后用户看到的还是旧页面且没有任何提示。
+frontend_is_stale() {
+    local dist_index="${SRC_DIR}/frontend/dist/index.html"
+    local watched=("${SRC_DIR}/frontend/src" "${SRC_DIR}/frontend/index.html" \
+        "${SRC_DIR}/frontend/package.json" "${SRC_DIR}/frontend/vite.config.ts")
+    [ -f "${dist_index}" ] || return 0
+    [ -n "$(find "${watched[@]}" -newer "${dist_index}" -print -quit 2>/dev/null)" ]
+}
+
 prepare_frontend() {
     local dist_src="${SRC_DIR}/frontend/dist"
+    local have_dist=0
+    [ -f "${dist_src}/index.html" ] && have_dist=1
 
-    if [ -f "${dist_src}/index.html" ]; then
-        log "已找到前端构建产物：${dist_src}"
+    if [ "${have_dist}" -eq 1 ] && [ "${REBUILD_FRONTEND:-0}" != "1" ] && ! frontend_is_stale; then
+        log "已找到前端构建产物且不旧于源码：${dist_src}"
     else
-        warn "未找到 ${dist_src}/index.html"
-        warn "仓库不包含构建产物（dist/ 在 .gitignore 中），需要在服务器上现构建，或本机构建后上传。"
-        ask "是否现在在服务器上构建前端（约 1~3 分钟）？" \
-            || die "已取消。请在本机 frontend 目录执行 npm ci && npm run build，把 dist 上传到 ${INSTALL_DIR}/frontend/ 后重跑本脚本"
-        ensure_node || die "Node.js 不可用，无法构建前端。请手动安装 Node.js 18+ 后重试"
-        ensure_build_memory
-        if ! build_frontend; then
-            die "前端构建失败，请查看上面的日志；也可改在本机构建后上传 frontend/dist 再重跑"
+        if [ "${have_dist}" -eq 1 ]; then
+            if [ "${REBUILD_FRONTEND:-0}" = "1" ]; then
+                warn "已指定 REBUILD_FRONTEND=1，强制重建前端"
+            else
+                warn "前端产物比源码旧（dist/ 不在版本库，git pull 不会更新它），需要重新构建"
+            fi
+        else
+            warn "未找到 ${dist_src}/index.html"
+            warn "仓库不包含构建产物（dist/ 在 .gitignore 中），需要在服务器上现构建，或本机构建后上传。"
         fi
-        [ -f "${dist_src}/index.html" ] || die "构建结束但未生成 ${dist_src}/index.html，请检查构建日志"
-        log "前端构建完成：${dist_src}"
+        if ask "是否现在在服务器上构建前端（约 1~3 分钟）？"; then
+            if ensure_node; then
+                ensure_build_memory
+                if ! build_frontend; then
+                    die "前端构建失败，请查看上面的日志；也可改在本机构建后上传 frontend/dist 再重跑"
+                fi
+                [ -f "${dist_src}/index.html" ] || die "构建结束但未生成 ${dist_src}/index.html，请检查构建日志"
+                log "前端构建完成：${dist_src}"
+            elif [ "${have_dist}" -eq 1 ]; then
+                # 升级场景：后端能单独更新，不该因为装不上 Node 就整体失败
+                warn "Node.js 不可用，本次沿用旧前端产物（界面可能仍是旧版本）"
+                warn "可本机执行 npm ci && npm run build，把 dist 上传到 ${INSTALL_DIR}/frontend/ 后重跑"
+            else
+                die "Node.js 不可用，无法构建前端。请手动安装 Node.js 18+ 后重试"
+            fi
+        elif [ "${have_dist}" -eq 1 ]; then
+            warn "已跳过构建，本次沿用旧前端产物（界面可能仍是旧版本）"
+        else
+            die "已取消。请在本机 frontend 目录执行 npm ci && npm run build，把 dist 上传到 ${INSTALL_DIR}/frontend/ 后重跑本脚本"
+        fi
     fi
 
     if same_dir "${SRC_DIR}" "${INSTALL_DIR}"; then

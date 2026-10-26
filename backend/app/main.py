@@ -255,6 +255,10 @@ if _static_dir and _static_dir.is_dir():
     if _assets_dir.is_dir():
         app.mount("/assets", StaticFiles(directory=_assets_dir), name="assets")
 
+    # index.html 不能缓存：它引用的 chunk 文件名带哈希，一旦被浏览器缓存，
+    # 升级后仍会请求旧资源，用户看到的就是「升级了但界面没变」。
+    _index_headers = {"Cache-Control": "no-cache, must-revalidate"}
+
     @app.get("/{full_path:path}", include_in_schema=False)
     async def spa_fallback(full_path: str) -> FileResponse:
         """SPA 前端回退：命中静态目录内的真实文件则返回该文件，否则统一返回 index.html。
@@ -265,7 +269,8 @@ if _static_dir and _static_dir.is_dir():
         if full_path:
             target = (_static_root / full_path).resolve()
             if target.is_relative_to(_static_root) and target.is_file():
-                return FileResponse(target)
-        return FileResponse(_static_root / "index.html")
+                headers = _index_headers if target.name == "index.html" else None
+                return FileResponse(target, headers=headers)
+        return FileResponse(_static_root / "index.html", headers=_index_headers)
 
     logger.info("已启用前端静态资源托管：%s", _static_root)

@@ -277,7 +277,7 @@ suppression:
 | 日志 | `journalctl -u mini-siem -f` | `docker compose logs -f backend` |
 | 重启 | `systemctl restart mini-siem` | `docker compose restart backend` |
 | 健康检查 | `curl 127.0.0.1:8000/api/v1/health` | 同左 |
-| 升级 | `git pull` + 重建 dist + 重跑 install.sh（幂等，保留 `.env` 与 `data/`） | `git pull && docker compose up -d --build` |
+| 升级 | 见下一节「升级（已部署的实例）」 | 同左 |
 
 ```bash
 # 备份（SQLite，WAL 模式需连 -wal/-shm 一起复制）
@@ -285,6 +285,96 @@ sudo systemctl stop mini-siem
 sudo cp /opt/mini-siem/data/{siem,system}.db* /root/siem-backup-$(date +%F)/
 sudo systemctl start mini-siem
 ```
+
+## 升级（已部署的实例）
+
+已经跑起来的实例升级只有两步：**换代码 + 重跑部署脚本**。数据（`data/`）、配置（`.env`）和虚拟环境都在安装目录里，覆盖程序文件不会动它们。
+
+### 裸机（install.sh 部署）
+
+```bash
+cd /root/mini-siem              # 当初 git clone 的目录（脚本里的 SRC_DIR）
+sudo git pull                   # 或 git fetch && git checkout <tag/commit>
+sudo bash deploy/install.sh     # 幂等重跑：备份 → 覆盖程序 → 装依赖 → 重启 → 健康检查
+```
+
+脚本自己会把这几件事做完，不需要手工介入：
+
+| 阶段 | 行为 |
+| --- | --- |
+| 备份 | 先把 `${INSTALL_DIR}/data/`（SQLite 含 `-wal`/`-shm`）与 `.env` 打包到 `backups/backup-<时间戳>.tar.gz`；备份失败直接中止，不会覆盖任何文件 |
+| 程序文件 | 只覆盖 `backend/app`、`requirements.txt`、`reset_admin.py` 与内置 `rules/`；`data/`、`.env`、`venv/` 原样保留 |
+| 前端 | 源码比 `frontend/dist` 新时**自动重建**（`sudo REBUILD_FRONTEND=1 bash deploy/install.sh` 可强制重建）；服务器没有 Node.js 但已有旧产物时，会明确提示「本次沿用旧界面」，不会静默跳过 |
+| 依赖 | 复用已有 `venv/`，按新的 `requirements.txt` 增量安装（本版新增 `defusedxml`） |
+| 配置 | 保留 `.env` 现有内容，只把实际端口写回并同步到 systemd unit；`AGENT_TOKEN` 为空时会自动补随机值 |
+| 服务 | 重装 unit 并重启，最后做健康检查；失败时打印 `journalctl` 最近 40 行与排查命令 |
+
+升级后确认：
+
+```bash
+curl -s 127.0.0.1:8000/api/v1/health    # 看 version / commit 是否已更新
+journalctl -u mini-siem -n 50           # 看启动有没有异常堆栈
+```
+
+页面上「系统设置 → 系统信息」也会显示版本号与提交号，可用来核对前端与后端是不是同一版。
+
+### Docker Compose
+
+```bash
+cd /path/to/mini-siem
+sudo git pull
+docker compose up -d --build
+```
+
+- `data/` 与 Elasticsearch 数据在卷/绑定挂载里，重建镜像不会丢；
+- `.env` 里新增的可选键（例如 `SIEM_GEOIP_ALLOWED_HOSTS`）不填也能用，走默认值；
+- compose 会校验 `AGENT_TOKEN` / `JWT_SECRET` 必填，升级时不要删除已有值，否则容器起不来。
+
+### 手工部署（不用 install.sh）
+
+```bash
+cd /path/to/mini-siem
+git pull
+cd backend && ../venv/bin/pip install -r requirements.txt   # 或 venv/bin/pip
+cd ../frontend && npm ci && npm run build
+sudo systemctl restart mini-siem
+```
+
+后端启动时会自动补新的数据表列（见下方兼容性说明），不需要手写 SQL。
+
+### 只更新前端（后端代码没变）
+
+```bash
+cd /path/to/mini-siem/frontend && npm ci && npm run build
+sudo rm -rf /opt/mini-siem/frontend/dist
+sudo cp -a dist /opt/mini-siem/frontend/dist
+# 后端直接托管静态文件，无需重启；浏览器按 Ctrl+F5 强制刷新即可
+```
+
+构建产物的文件名带哈希，新旧 chunk 不会互相顶替；`index.html` 本身已设为不缓存（后端 `spa_fallback` 与 `frontend/nginx.conf` 都加了 `Cache-Control: no-cache`），所以正常情况下刷新一次就能拿到新版本，只有极旧的缓存才需要 Ctrl+F5。
+
+### 回滚
+
+```bash
+sudo systemctl stop mini-siem
+sudo ls -t /opt/mini-siem/backups/                     # 找到升级前的备份
+sudo tar -xzf /opt/mini-siem/backups/backup-<时间戳>.tar.gz -C /opt/mini-siem
+cd /root/mini-siem && sudo git checkout <上一个提交>
+sudo bash deploy/install.sh
+```
+
+`backups/` 里只有 `data/` 与 `.env`，程序文件用 `git checkout` 回到旧提交即可，两者一起才算完整回滚。
+
+### 兼容性说明（1.5.x → 1.6.0）
+
+| 变化 | 对升级的影响 |
+| --- | --- |
+| `users` 表新增 `token_version` 列 | 启动时自动 `ALTER TABLE`（幂等），无需手工迁移；已有登录态继续有效 |
+| 改密后旧令牌立即失效 | 改过密码的设备需要重新登录（此前旧令牌能用到过期） |
+| 初始密码未修改时读写接口返回 403 | 首次登录必须先改密；用脚本单独调用接口做自动化时要注意这一点 |
+| 新增 `defusedxml` 依赖 | 由 `install.sh` 或镜像构建自动安装；手工部署请重跑 `pip install -r requirements.txt` |
+| 告警列表新增可选 `sort` / `order` | 不传即保持原有「按最近发生时间倒序」行为，老调用方无需改动 |
+| 前端整体换肤 | 纯前端改动，首次登录会在浏览器 `localStorage` 里写入 `siem.theme.v2`，与服务端无关 |
 
 ## GeoIP
 
