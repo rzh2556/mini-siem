@@ -32,12 +32,16 @@ class ThresholdCounter:
 
     def add(self, rule_id: str, group_key: str, ts: datetime, window: int) -> int:
         """记录一次命中并返回窗口内累计次数（自动淘汰过期记录）。"""
+        # 先统一时区再算 cutoff：否则第一次存入 aware、第二次传入 naive 时
+        # `bucket[0] < cutoff` 会抛 TypeError（naive 与 aware 不可比较）。
+        if ts.tzinfo is None:
+            ts = ts.replace(tzinfo=timezone.utc)
         key = (rule_id, group_key)
         bucket = self._buckets[key]
         cutoff = ts - timedelta(seconds=window)
         while bucket and bucket[0] < cutoff:
             bucket.popleft()
-        bucket.append(ts if ts.tzinfo else ts.replace(tzinfo=timezone.utc))
+        bucket.append(ts)
         return len(bucket)
 
     def reset(self, rule_id: str, group_key: str) -> None:
@@ -46,6 +50,8 @@ class ThresholdCounter:
 
     def prune(self, older_than: datetime) -> None:
         """清理长期无活动的计数桶，防止内存增长。"""
+        if older_than.tzinfo is None:
+            older_than = older_than.replace(tzinfo=timezone.utc)
         for key in list(self._buckets.keys()):
             bucket = self._buckets[key]
             while bucket and bucket[0] < older_than:

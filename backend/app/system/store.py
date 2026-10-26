@@ -51,6 +51,7 @@ CREATE TABLE IF NOT EXISTS users (
     username      TEXT PRIMARY KEY,
     password_hash TEXT NOT NULL,
     must_change   INTEGER NOT NULL DEFAULT 1,
+    token_version INTEGER NOT NULL DEFAULT 0,
     created_at    TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS kv (
@@ -142,7 +143,24 @@ class SystemStore:
         self._conn.row_factory = sqlite3.Row
         with self._lock:
             self._conn.executescript(SCHEMA_SQL)
+            self._migrate()
             self._conn.commit()
+
+    def _migrate(self) -> None:
+        """把旧版本系统库补齐到当前表结构（只做新增列，幂等）。
+
+        之前只依赖 ``CREATE TABLE IF NOT EXISTS``，老用户升级后新增字段永远不存在，
+        直到某个功能读写它才报 ``no such column``。
+        """
+        columns = {
+            row["name"]
+            for row in self._conn.execute("PRAGMA table_info(users)").fetchall()
+        }
+        if "token_version" not in columns:
+            self._conn.execute(
+                "ALTER TABLE users ADD COLUMN token_version INTEGER NOT NULL DEFAULT 0"
+            )
+            logger.info("系统库迁移：users 表新增 token_version 列")
 
     def close(self) -> None:
         """关闭数据库连接。"""
@@ -254,14 +272,35 @@ class SystemStore:
         return self.set_password(username, new_password, must_change=False)
 
     def set_password(self, username: str, new_password: str, must_change: bool) -> bool:
-        """直接重置指定账号密码（供命令行重置工具使用，不校验旧密码）。"""
+        """直接重置指定账号密码（供命令行重置工具使用，不校验旧密码）。
+
+        同时递增 ``token_version``，让该账号此前签发的所有 JWT 立即失效——
+        改密码的常见动机就是令牌泄露，旧令牌能继续用 12 小时等于没改。
+        """
         with self._lock:
             cursor = self._conn.execute(
-                "UPDATE users SET password_hash = ?, must_change = ? WHERE username = ?",
+                "UPDATE users SET password_hash = ?, must_change = ?, "
+                "token_version = token_version + 1 WHERE username = ?",
                 (hash_password(new_password), 1 if must_change else 0, username),
             )
             self._conn.commit()
             return cursor.rowcount > 0
+
+    def token_version(self, username: str) -> int | None:
+        """读取账号当前的令牌版本号；账号不存在返回 None。"""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT token_version FROM users WHERE username = ?", (username,)
+            ).fetchone()
+        return None if row is None else int(row["token_version"])
+
+    def must_change_password(self, username: str) -> bool:
+        """是否仍处于"首次登录必须改密"状态；账号不存在按 False 处理。"""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT must_change FROM users WHERE username = ?", (username,)
+            ).fetchone()
+        return bool(row["must_change"]) if row else False
 
     # ---------------- JWT 密钥 ----------------
 
@@ -277,21 +316,46 @@ class SystemStore:
     # ---------------- 登录令牌 ----------------
 
     def issue_token(self, username: str) -> tuple[str, datetime]:
-        """为登录成功的管理员签发 JWT，返回 (令牌, 过期时间)。"""
+        """为登录成功的管理员签发 JWT，返回 (令牌, 过期时间)。
+
+        令牌里带 ``ver``（账号的令牌版本）与 ``mc``（是否仍需强制改密）：
+        - ``ver`` 用于改密后使旧令牌立即失效；
+        - ``mc`` 让服务端也能强制"首次登录必须改密"，而不只是前端弹窗（前端跳过即可绕过）。
+        """
         secret = settings.jwt_secret or self.get_jwt_secret()
         expires_at = datetime.now(timezone.utc) + timedelta(hours=settings.token_expire_hours)
-        payload = {"sub": username, "exp": expires_at, "iat": datetime.now(timezone.utc)}
+        payload = {
+            "sub": username,
+            "exp": expires_at,
+            "iat": datetime.now(timezone.utc),
+            "ver": self.token_version(username) or 0,
+            "mc": self.must_change_password(username),
+        }
         return jwt.encode(payload, secret, algorithm="HS256"), expires_at
 
-    def verify_token(self, token: str) -> str | None:
-        """校验 JWT 并返回用户名；任何异常（过期/伪造/解析失败）都返回 None。"""
+    def decode_token(self, token: str) -> dict[str, Any] | None:
+        """校验签名与有效期，返回完整 claim；失败返回 None。"""
         try:
             secret = settings.jwt_secret or self.get_jwt_secret()
-            payload = jwt.decode(token, secret, algorithms=["HS256"])
+            return jwt.decode(token, secret, algorithms=["HS256"])
         except jwt.PyJWTError:
             return None
+
+    def verify_token(self, token: str) -> str | None:
+        """校验 JWT 并返回用户名；过期/伪造/密码已变更的令牌都返回 None。"""
+        payload = self.decode_token(token)
+        if not payload:
+            return None
         username = payload.get("sub")
-        return username if isinstance(username, str) else None
+        if not isinstance(username, str):
+            return None
+        # 令牌版本必须与账号当前版本一致：改过密码的旧令牌直接失效
+        current = self.token_version(username)
+        if current is None:
+            return None
+        if int(payload.get("ver", 0)) != current:
+            return None
+        return username
 
     # ---------------- 键值配置 ----------------
 

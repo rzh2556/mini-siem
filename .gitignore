@@ -1,19 +1,55 @@
+# ---------- Python ----------
 __pycache__/
 *.py[cod]
 .venv/
 venv/
-.env
+# 测试/类型检查/格式化工具的本地缓存
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+# pip 本地安装（pip install -e .）产生的元数据
+*.egg-info/
+
+# ---------- Node / 前端 ----------
 node_modules/
 dist/
 build/
+*.tsbuildinfo
+
+# ---------- 环境变量与密钥 ----------
+# 只提交 .env.example 模板，其余 .env / .env.local / .env.prod 一律不入库
+.env
+.env.*
+!.env.example
+
+# ---------- 运行时数据 ----------
 *.log
 data/
+# 备份包（install.sh 升级前会把 data/ 与 .env 打包到这里）
+backups/
+# SQLite 及 WAL/SHM 附属文件：即使不在 data/ 下也可能被生成
+*.db
+*.db-wal
+*.db-shm
 # 后台新增的自定义规则属于运行时数据，不随代码提交
 backend/rules/custom_managed.yml
 geoip/*.mmdb
 agent/state/
+# 沙箱/审计工具留下的恢复目录与临时工作目录
+.acl-recovery/
+.audit-harness/
+.tmp/
+# pytest/临时数据库的工作目录兜底位置（见 backend/tests/conftest.py）
+
+# ---------- 规则仓库镜像 ----------
+# sigma-master/ 是上游 Sigma 规则仓库的下载/解压目录，体积大且可随时重新下载，
+# 因此不入库；sigma-import/ 存放导入前的待处理规则，默认同样忽略。
+# 若确实需要把整理好的规则一起入库，在下面加一行取消忽略：
+# !sigma-import/
+sigma-master/
+sigma-import/
+
+# ---------- 编辑器 / 系统 ----------
 .idea/
 .vscode/
 .DS_Store
-# 本地审计/验证用的临时工作目录，不随代码提交
-.audit-harness/

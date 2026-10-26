@@ -588,7 +588,9 @@ def detect_providers() -> list[dict[str, Any]]:
     for cls in sorted(PROVIDER_CLASSES, key=lambda item: item.priority):
         try:
             available = cls.available()
-        except (OSError, subprocess.SubprocessError):
+        except (OSError, subprocess.SubprocessError, FirewallError):
+            # FirewallError 也要吞：命令超时/无权限同样是“不可用”，
+            # 探测阶段抛出去会让整个防火墙页直接 500。
             available = False
         note = cls().describe()
         if not available and cls.BINARY and shutil.which(cls.BINARY):
@@ -600,7 +602,7 @@ def detect_providers() -> list[dict[str, Any]]:
         if available:
             try:
                 ok, reason = cls.probe()
-            except (OSError, subprocess.SubprocessError) as exc:  # pragma: no cover - 环境异常
+            except (OSError, subprocess.SubprocessError, FirewallError) as exc:  # pragma: no cover - 环境异常
                 ok, reason = False, str(exc)
             if not ok:
                 available = False
@@ -705,6 +707,15 @@ class FirewallManager:
             self._provider_key = chosen
         return self._provider
 
+    async def _provider_async(self) -> FirewallProvider | None:
+        """在线程里解析可用防火墙。
+
+        ``active_provider()`` 首次调用会执行 ``detect_providers()``，内部是对每个
+        provider 跑外部命令（firewall-cmd/ufw/nft/iptables -L），单个命令超时 10 秒。
+        直接在协程里调用会把事件循环卡住，接口读超时、健康检查失败。
+        """
+        return await asyncio.to_thread(self.active_provider)
+
     # ---------------- 封禁 / 解封 ----------------
 
     def _allow(self, ip: str) -> str:
@@ -746,7 +757,7 @@ class FirewallManager:
         if refused:
             # 手动封禁与自动封禁都走同一条校验：内网/回环/忽略列表里的地址永不下发
             raise FirewallError(f"{ip} 不允许封禁：{refused}")
-        provider = self.active_provider()
+        provider = await self._provider_async()
         if provider is None:
             raise FirewallError("未探测到可用的防火墙，请先安装 firewalld/ufw/nftables/iptables 之一")
 
@@ -800,7 +811,7 @@ class FirewallManager:
         """解封一个 IP；防火墙里不存在时也算成功。"""
         if not is_valid_ip(ip):
             raise FirewallError("不是合法 IP 地址")
-        provider = self.active_provider()
+        provider = await self._provider_async()
         if provider is None:
             raise FirewallError("未探测到可用的防火墙，无法解封")
         async with self._lock:
@@ -824,7 +835,7 @@ class FirewallManager:
         原因：firewalld 的 FlushAllOnReload 默认开启，reload/restart 会清掉整个
         nft 规则集（包括我们自己的 table），此时数据库仍显示“生效中”但实际没拦住。
         """
-        provider = self.active_provider()
+        provider = await self._provider_async()
         if provider is None:
             return
         active = [row for row in self.system.active_firewall_bans() if not row.get("dry_run")]
@@ -924,14 +935,16 @@ class FirewallManager:
 
     async def status(self) -> dict[str, Any]:
         """汇总配置、探测结果与当前封禁，供系统设置页展示。"""
-        providers = self.providers()
+        # 探测（跑外部命令）与计数读取（nft list set）都放到线程里，
+        # 否则打开系统设置页期间整个服务会失去响应。
+        providers = await asyncio.to_thread(self.providers)
         available = [item for item in providers if item["available"]]
-        provider = self.active_provider()
+        provider = await self._provider_async()
         active = self.system.active_firewall_bans()
         stats: tuple[int, int] | None = None
         if provider is not None:
             try:
-                stats = provider.drop_stats()
+                stats = await asyncio.to_thread(provider.drop_stats)
             except FirewallError as exc:
                 logger.debug("读取封禁计数失败：%s", exc)
         return {
@@ -955,7 +968,9 @@ class FirewallManager:
 
     async def realtime_ready(self) -> bool:
         """实时采集是否具备封禁能力（供界面提示）。"""
-        return bool(self.config.get("enabled") and self.active_provider() is not None)
+        if not self.config.get("enabled"):
+            return False
+        return await self._provider_async() is not None
 
 
 def _parse_expiry(value: str | None) -> str:

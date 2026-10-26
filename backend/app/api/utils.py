@@ -79,8 +79,12 @@ async def require_agent_token(x_agent_token: str = Header(default="")) -> None:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Agent 令牌无效")
 
 
-async def require_admin(authorization: str = Header(default="")) -> str:
-    """要求管理员登录：校验 JWT，返回登录用户名。"""
+# 处于"必须先改密"状态时仍然放行的路径说明：改密接口与 /auth/me 改用 require_login，
+# 因此这里不需要按路径放行。
+
+
+async def require_login(authorization: str = Header(default="")) -> str:
+    """只校验登录态，不检查是否仍需改密（供改密接口与 /auth/me 使用）。"""
     token = _bearer_token(authorization)
     if not token or state.system is None:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="请先登录")
@@ -92,12 +96,43 @@ async def require_admin(authorization: str = Header(default="")) -> str:
     return username
 
 
+async def require_admin(authorization: str = Header(default="")) -> str:
+    """要求管理员登录且已完成首次改密，返回登录用户名。
+
+    初始密码是启动日志里打印的随机串。前端会弹窗强制修改，但直接调接口就能绕过，
+    所以服务端也拦一道：令牌里 ``mc`` 为真时，除改密与 /auth/me 外一律 403。
+    """
+    token = _bearer_token(authorization)
+    if not token or state.system is None:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="请先登录")
+    claims = state.system.decode_token(token) or {}
+    username = state.system.verify_token(token)
+    if not username:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED, detail="登录已过期，请重新登录"
+        )
+    if claims.get("mc"):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="当前账号仍在使用初始密码，请先修改密码后再使用其它功能",
+        )
+    return username
+
+
 async def require_api_token(authorization: str = Header(default="")) -> str:
     """前端/API 访问鉴权：接受管理员登录 JWT，或配置的静态 API_TOKEN。"""
     token = _bearer_token(authorization)
     if token and state.system is not None:
         username = state.system.verify_token(token)
         if username:
+            # 与 require_admin 保持一致：初始密码未改前，读接口同样不放行，
+            # 否则只读接口仍可用初始密码访问，强制改密就成了摆设。
+            claims = state.system.decode_token(token) or {}
+            if claims.get("mc"):
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="当前账号仍在使用初始密码，请先修改密码后再使用其它功能",
+                )
             return username
     if settings.api_token and token and hmac.compare_digest(token, settings.api_token):
         return "__api_token__"

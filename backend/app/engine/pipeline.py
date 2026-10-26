@@ -34,6 +34,12 @@ MAX_FUTURE_SKEW = timedelta(minutes=5)
 class IngestPipeline:
     """采集管道核心类，串起解析、检测与存储。"""
 
+    # 单批 GeoIP 富化的并发上限：在线解析要走 HTTP，串行 await 时一批不同源 IP 的
+    # 日志会排成一条长队。
+    GEO_CONCURRENCY = 8
+    # 入库分片大小：避免整批文档同时驻留内存后再序列化。
+    INDEX_CHUNK = 1000
+
     def __init__(
         self,
         storage: StorageBackend,
@@ -79,11 +85,11 @@ class IngestPipeline:
         网页/API 上传的历史日志一律为 False——离线数据不代表正在发生的攻击。
         """
         geo_cache: dict[str, Any] = {}
-        docs: list[tuple[str, dict[str, Any]]] = []
         alert_count = 0
         accepted = 0
         now = datetime.now(timezone.utc)
         clamped = 0
+        parsed: list[LogEvent] = []
 
         for item in events:
             try:
@@ -102,28 +108,25 @@ class IngestPipeline:
                 clamped += 1
             event.batch_id = batch_id
             accepted += 1
+            parsed.append(event)
 
-            if event.src_ip and event.src_ip not in geo_cache:
-                geo_cache[event.src_ip] = await self.geoip.resolve(event.src_ip)
-            if event.src_ip and geo_cache.get(event.src_ip):
-                event.geo = geo_cache[event.src_ip]
-
-            try:
-                hits = self.engine.evaluate(event)
-            except Exception as exc:  # 单条事件匹配异常不应丢掉整批日志
-                logger.error("规则匹配异常，已跳过该事件: %s", exc, exc_info=True)
-                hits = []
-            for hit in hits:
-                created = await self._handle_hit(hit, geo_cache, now, realtime)
-                if created:
-                    alert_count += 1
-                event.matched_rules.append(hit.rule.id)
-                event.tags = sorted(set(event.tags) | set(hit.rule.tags))
-
-            docs.append((self.storage.log_index_for(event.timestamp), event.es_doc()))
-
-        if docs:
-            await self.storage.bulk_index_logs(docs)
+        if parsed:
+            geo_cache = await self._enrich_geo(parsed)
+            # 规则匹配是纯 CPU 计算（正则 + 字段遍历），整批丢到线程里跑。
+            # 同步跑在事件循环上时，一批 2000 条日志会让健康检查、页面请求全部排队。
+            hits_batch = await asyncio.to_thread(self._match_batch, parsed)
+            docs: list[tuple[str, dict[str, Any]]] = []
+            for event, hits in zip(parsed, hits_batch):
+                for hit in hits:
+                    created = await self._handle_hit(hit, geo_cache, now, realtime)
+                    if created:
+                        alert_count += 1
+                    event.matched_rules.append(hit.rule.id)
+                    event.tags = sorted(set(event.tags) | set(hit.rule.tags))
+                docs.append((self.storage.log_index_for(event.timestamp), event.es_doc()))
+            # 分片写库：整批文档一次性序列化会在大批量上传时抬高内存峰值
+            for start in range(0, len(docs), self.INDEX_CHUNK):
+                await self.storage.bulk_index_logs(docs[start : start + self.INDEX_CHUNK])
         if clamped:
             logger.warning(
                 "本批 %s 条事件的时间戳超前当前时间 5 分钟以上，已钳制为当前时间"
@@ -131,6 +134,42 @@ class IngestPipeline:
                 clamped,
             )
         return IngestResponse(accepted=accepted, alerts=alert_count)
+
+    async def _enrich_geo(self, events: list[LogEvent]) -> dict[str, Any]:
+        """为本批事件补齐 GeoIP，返回 ``src_ip -> GeoInfo`` 映射。
+
+        去重后有限并发：原实现对每条事件串行 ``await geoip.resolve()``，一批 2000 条
+        不同源 IP 的日志会产生 2000 次串行查询（走网络时这里就是吞吐瓶颈）。
+        """
+        cache: dict[str, Any] = {}
+        ips = list(dict.fromkeys(event.src_ip for event in events if event.src_ip))
+        if ips:
+            limit = asyncio.Semaphore(self.GEO_CONCURRENCY)
+
+            async def resolve(ip: str) -> None:
+                async with limit:
+                    try:
+                        cache[ip] = await self.geoip.resolve(ip)
+                    except Exception as exc:  # 富化失败不应影响日志入库
+                        logger.debug("GeoIP 解析失败 %s: %s", ip, exc)
+                        cache[ip] = None
+
+            await asyncio.gather(*(resolve(ip) for ip in ips))
+        for event in events:
+            if event.src_ip and cache.get(event.src_ip):
+                event.geo = cache[event.src_ip]
+        return cache
+
+    def _match_batch(self, events: list[LogEvent]) -> list[list[RuleHit]]:
+        """整批执行规则匹配（CPU 密集，由线程池调用，见 ``process``）。"""
+        results: list[list[RuleHit]] = []
+        for event in events:
+            try:
+                results.append(self.engine.evaluate(event))
+            except Exception as exc:  # 单条事件匹配异常不应丢掉整批日志
+                logger.error("规则匹配异常，已跳过该事件: %s", exc, exc_info=True)
+                results.append([])
+        return results
 
     async def _handle_hit(
         self,
@@ -146,8 +185,13 @@ class IngestPipeline:
         """
         rule = hit.rule
         event = hit.event
+        # 部分规则（如 syslog 里的 "Accepted ... from IP"）只在正则里抓到源 IP，
+        # 解析器不一定填了 event.src_ip；这里回退到正则/分组值，否则白名单与内网
+        # 抑制失效、告警丢源 IP，攻击面 / Top 攻击者 / 自动封禁全部跟着失效。
+        extracted = hit.extracted or {}
+        src_ip = event.src_ip or extracted.get("src_ip") or hit.groups.get("src_ip")
 
-        if self.aggregator.should_suppress(rule, event.src_ip):
+        if self.aggregator.should_suppress(rule, src_ip):
             return False
 
         group_key = hit.group_key
@@ -175,19 +219,22 @@ class IngestPipeline:
                 f"{observed or rule.threshold.count} 次，分组 {group_key}）"
             )
 
+        # 解析器没填的字段再回退到正则/分组，保证告警上的源 IP、账号不缺
+        dst_ip = event.dst_ip or extracted.get("dst_ip")
+        user = event.user or extracted.get("user") or hit.groups.get("user")
         sample = AlertSample(
             timestamp=event.timestamp,
             host=event.host,
-            src_ip=event.src_ip,
+            src_ip=src_ip,
             raw=(event.raw or event.message)[:1000],
         )
         fields = {
-            "src_ip": event.src_ip,
-            "dst_ip": event.dst_ip,
+            "src_ip": src_ip,
+            "dst_ip": dst_ip,
             "host": event.host,
-            "user": event.user or hit.extracted.get("user"),
+            "user": user,
         }
-        geo = geo_cache.get(event.src_ip) if event.src_ip else None
+        geo = geo_cache.get(src_ip) if src_ip else None
         alert_id, is_new = await self.aggregator.open_or_update(
             storage=self.storage,
             rule=rule,
@@ -204,7 +251,7 @@ class IngestPipeline:
             self._schedule_ban(
                 {
                     "id": alert_id,
-                    "src_ip": event.src_ip,
+                    "src_ip": src_ip,
                     "severity": rule.severity,
                 },
                 rule.id,

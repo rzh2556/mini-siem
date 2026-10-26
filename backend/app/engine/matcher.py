@@ -43,6 +43,26 @@ class RuleHit:
     group_key: str = "default"  # 聚合分组键（只由规则声明的 group_by 字段决定）
 
 
+# 正则安全阀。Python 的 re 没有超时机制，灾难性回溯（ReDoS）会把工作线程钉死，
+# 而规则来源包含用户手写 YAML 与公开 Sigma 仓库，不能默认完全可信。
+# 这里只做保守的静态拦截：超长表达式 + “量词套量词”这一最典型的爆炸形状
+# （(a+)+、(.*)*、(\w+){10,} …）。宁可让极少数可疑规则失效并报错，也不允许
+# 一条规则拖垮整条接收链路。
+MAX_REGEX_CHARS = 512
+_NESTED_QUANTIFIER_RE = re.compile(
+    r"\((?:[^()\\]|\\.)*[*+}](?:[^()\\]|\\.)*\)\s*(?:[*+]|\{\d*,?\d*\})"
+)
+
+
+def regex_risk(pattern: str) -> str | None:
+    """返回正则的安全风险说明；安全时返回 None。"""
+    if len(pattern) > MAX_REGEX_CHARS:
+        return f"表达式长度 {len(pattern)} 超过 {MAX_REGEX_CHARS} 字符上限"
+    if _NESTED_QUANTIFIER_RE.search(pattern):
+        return "存在量词嵌套（如 (a+)+），可能触发灾难性回溯"
+    return None
+
+
 class RuleEngine:
     """规则集合管理器，负责编译正则并执行匹配。"""
 
@@ -52,18 +72,30 @@ class RuleEngine:
         self._regex_cache: dict[int, re.Pattern[str]] = {}
 
     def set_rules(self, rules: list[Rule]) -> None:
-        """更新规则集合并预编译正则表达式。"""
-        self._rules = [r for r in rules if r.enabled]
-        self._regex_cache.clear()
-        for idx, rule in enumerate(self._rules):
+        """更新规则集合并预编译正则表达式。
+
+        先构造新规则表与新缓存，最后一次赋值切换：规则热加载期间正在匹配的工作线程
+        要么看到旧规则表，要么看到新规则表，不会读到“规则已换、缓存已清空”的半成品状态。
+        """
+        new_rules = [r for r in rules if r.enabled]
+        new_cache: dict[tuple[int, int], re.Pattern[str]] = {}
+        for idx, rule in enumerate(new_rules):
             for cond_idx, cond in enumerate(list(rule.all_of) + list(rule.any_of)):
                 if cond.regex:
-                    self._regex_cache[(idx, cond_idx)] = self._compile(cond.regex, rule.id)
+                    compiled = self._compile(cond.regex, rule.id)
+                    if compiled is not None:
+                        new_cache[(idx, cond_idx)] = compiled
+        self._rules = new_rules
+        self._regex_cache = new_cache
         logger.info("规则引擎就绪，启用规则 %s 条", len(self._rules))
 
     @staticmethod
     def _compile(pattern: str, rule_id: str) -> re.Pattern[str] | None:
-        """编译正则表达式，编译失败返回 None。"""
+        """编译正则表达式；非法或存在 ReDoS 风险时返回 None。"""
+        risk = regex_risk(pattern)
+        if risk:
+            logger.error("规则 %s 的正则已被拒绝（%s）: %.120s", rule_id, risk, pattern)
+            return None
         try:
             return re.compile(pattern, re.IGNORECASE)
         except re.error as exc:
@@ -216,22 +248,62 @@ def _compare(value: Any, threshold: float, op: str) -> bool:
     return num > threshold if op == "gt" else num < threshold
 
 
+_DESCRIPTION_FIELDS = (
+    "src_ip",
+    "dst_ip",
+    "src_port",
+    "dst_port",
+    "user",
+    "host",
+    "url",
+    "path",
+    "method",
+    "status_code",
+    "user_agent",
+    "event_id",
+    "channel",
+    "process",
+    "command",
+    "message",
+    "level",
+    "source_type",
+)
+
+
+class _PlaceholderValues(dict):
+    """模板渲染用的字典：未知占位符回退成 "-"，避免整段描述退化成原始模板。"""
+
+    def __missing__(self, key: str) -> str:
+        return "-"
+
+
 def format_description(rule: Rule, hit: RuleHit) -> str:
-    """用命中事件的字段渲染规则描述模板。"""
-    values = {**hit.extracted, **hit.groups}
+    """用命中事件的字段渲染规则描述模板。
+
+    取值优先级：正则命名分组 / 分组键 > 事件字段。早先固定字段（src_ip、user 等）
+    会覆盖正则抽出来的值，导致 `{user}` 之类占位符被渲染成 "-"；模板里出现
+    事件对象上不存在的占位符（如 {user_agent}）时也直接抛 KeyError 并把原始
+    模板吐给用户，这里一并修掉。
+    """
+    values: _PlaceholderValues = _PlaceholderValues()
+    for field in _DESCRIPTION_FIELDS:
+        value = getattr(hit.event, field, None)
+        if value not in (None, ""):
+            values[field] = value
+    geo = hit.event.geo
+    if geo is not None:
+        for field in ("country", "city"):
+            value = getattr(geo, field, None)
+            if value:
+                values[field] = value
+    values.update({key: value for key, value in hit.groups.items() if value not in (None, "")})
     values.update(
-        {
-            "src_ip": hit.event.src_ip or "-",
-            "user": hit.event.user or "-",
-            "host": hit.event.host or "-",
-            "url": hit.event.url or "-",
-            "event_id": hit.event.event_id or "-",
-            "count": rule.threshold.count if rule.threshold else 1,
-        }
+        {key: value for key, value in hit.extracted.items() if value not in (None, "")}
     )
+    values["count"] = rule.threshold.count if rule.threshold else 1
     template = rule.description or rule.name
     try:
-        return template.format(**values)
+        return template.format_map(values)
     except (KeyError, IndexError, ValueError):
         return template
 

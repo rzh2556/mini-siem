@@ -11,13 +11,27 @@ import logging
 import os
 import re
 import tempfile
-import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 from typing import Any
+
+# 优先用 defusedxml 解析事件 XML：EVTX 内容来自用户上传，标准库 ElementTree 对
+# 实体膨胀（billion laughs）/ 外部实体没有防护。defusedxml 不是硬依赖（requirements
+# 里没有），缺失时回退标准库并在导入时提示一次，避免直接 ImportError 让上传功能不可用。
+try:
+    from defusedxml import ElementTree as ET
+
+    _HAS_DEFUSED_XML = True
+except ImportError:  # pragma: no cover - 取决于部署环境是否装了 defusedxml
+    import xml.etree.ElementTree as ET
+
+    _HAS_DEFUSED_XML = False
 
 from app.normalize.parsers import parse_ts
 
 logger = logging.getLogger(__name__)
+
+if not _HAS_DEFUSED_XML:
+    logger.debug("defusedxml 未安装，EVTX XML 解析回退到标准库（缺少实体膨胀防护）")
 
 # Windows 事件 XML 的命名空间
 EVT_NS = {"e": "http://schemas.microsoft.com/win/2004/08/events/event"}
@@ -113,13 +127,16 @@ def parse_evtx(raw: bytes, max_records: int) -> tuple[list[dict[str, Any]], int]
 
     返回 (事件列表, 跳过条数)。每条事件为 {raw, fields, timestamp}，
     可直接组装成 IngestEvent。损坏的单条记录计入跳过数，不影响其他记录。
+
+    记录数达到 `max_records` 后立即停止读取（不继续解析剩余记录），
+    截断情况会写一条 warning 日志；返回值类型保持不变。
     """
     # 延迟导入：未使用 EVTX 上传时无需加载该依赖
     from Evtx.Evtx import Evtx
 
     events: list[dict[str, Any]] = []
     skipped = 0
-    truncated = 0
+    truncated = False
     # python-evtx 的 Evtx 只接受磁盘路径（内部 open + mmap），
     # 因此先把上传的二进制内容写入临时文件，解析结束后删除
     fd, tmp_path = tempfile.mkstemp(suffix=".evtx", prefix="siem_evtx_")
@@ -128,9 +145,10 @@ def parse_evtx(raw: bytes, max_records: int) -> tuple[list[dict[str, Any]], int]
             tmp_file.write(raw)
         with Evtx(tmp_path) as log:
             for index, record in enumerate(log.records()):
-                if index >= max_records:
-                    truncated += 1
-                    continue
+                # 达到上限立刻 break：继续遍历会白白解析整个文件（大文件可达数百 MB）
+                if max_records >= 0 and index >= max_records:
+                    truncated = True
+                    break
                 try:
                     xml_str = record.xml()
                     parsed = _parse_record_xml(xml_str)
@@ -143,4 +161,10 @@ def parse_evtx(raw: bytes, max_records: int) -> tuple[list[dict[str, Any]], int]
                     events.append(parsed)
     finally:
         os.unlink(tmp_path)
-    return events, skipped + truncated
+    if truncated:
+        logger.warning(
+            "EVTX 事件数超过单文件上限，已截断：max_records=%s，本次仅解析 %s 条，其余记录未读取",
+            max_records,
+            len(events),
+        )
+    return events, skipped

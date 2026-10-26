@@ -30,6 +30,12 @@ def _resolve_local_tz():
 # 之前直接按 UTC 打标、又按上海时区判断时段，会把非工作时间登录规则整体反转。
 LOCAL_TZ = _resolve_local_tz()
 
+# 单条日志参与正则解析的最大字符数。正常日志远小于此值；超过说明是异常/恶意超长行，
+# 截断后再解析可以避免个别正则（如 PAM 失败行）在超长输入上退化成 O(n²) 拖垮摄入。
+MAX_PARSE_CHARS = 8192
+# raw 字段入库上限：既保留足够上下文，又避免单条日志撑爆数据库/索引。
+MAX_RAW_CHARS = 16384
+
 # ---------------- 正则定义 ----------------
 
 # Nginx/Apache 通用访问日志: combined 格式
@@ -46,12 +52,16 @@ ACCESS_SIMPLE_RE = re.compile(
     r'"(?P<method>[A-Za-z]+) (?P<request>[^"]*?)" (?P<status>\d{3}) (?P<size>\S+)'
 )
 
-# Nginx error log
+# Nginx error log 主体。client/server/request 单独提取：
+# 原先用一条带 3 个可选分组的正则，惰性 ``.*?`` 配合末尾 ``.*$`` 会让可选组永远不匹配，
+# 导致 client/server/request 全部丢失（message 退化成整行）。拆开后既正确又是线性复杂度。
 NGINX_ERROR_RE = re.compile(
     r"^(?P<ts>\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2}) \[(?P<level>\w+)\] (?P<pid>\d+)#\d+: "
-    r"(?:\*\d+ )?(?P<message>.*?)(?:, client: (?P<src_ip>[^,]+))?(?:, server: (?P<server>[^,]+))?"
-    r"(?:, request: \"(?P<request>[^\"]*)\")?.*$"
+    r"(?:\*\d+ )?(?P<message>.*)$"
 )
+NGINX_CLIENT_RE = re.compile(r", client: (?P<src_ip>[^,\s]+)")
+NGINX_SERVER_RE = re.compile(r", server: (?P<server>[^,\s]+)")
+NGINX_REQUEST_RE = re.compile(r', request: "(?P<request>[^"]*)"')
 
 # Apache error log
 APACHE_ERROR_RE = re.compile(
@@ -67,9 +77,14 @@ SSH_ACCEPTED_RE = re.compile(
     r"Accepted (?P<method>password|publickey|keyboard-interactive/\S+) for (?P<user>\S+) from (?P<src_ip>\S+) port (?P<port>\d+)"
 )
 SSH_INVALID_USER_RE = re.compile(r"Invalid user (?P<user>\S+) from (?P<src_ip>\S+) port (?P<port>\d+)?")
-SSH_PAM_FAIL_RE = re.compile(
-    r"authentication failure;.*?(?:rhost=(?P<src_ip>\S+))?.*?user=(?P<user>\S+)"
-)
+# pam_unix 失败行形如：
+#   authentication failure; logname= uid=0 euid=0 tty=ssh ruser= rhost=1.2.3.4  user=root
+# 曾经用 ``.*?(?:rhost=(\S+))?.*?user=(\S+)`` 一条正则同时做判定与取值，两个惰性 ``.*?``
+# 加上可选分组会在不匹配的行上退化成 O(n²)（实测 16k 字符行需 0.74s，8000 行即 1.6 小时）。
+# 这里拆成「线性判定 + 两个独立字段提取」，总代价是三次线性扫描。
+SSH_PAM_FAIL_RE = re.compile(r"authentication failure;")
+SSH_PAM_RHOST_RE = re.compile(r"(?:^|\s)rhost=(\S+)")
+SSH_PAM_USER_RE = re.compile(r"(?:^|\s)user=(\S+)")
 SSH_DISCONNECT_RE = re.compile(
     r"(?:Disconnected from|Connection closed by|Received disconnect from) (?:authenticating user (?P<user>\S+) )?(?P<src_ip>\S+) port (?P<port>\d+)"
 )
@@ -105,6 +120,10 @@ NGINX_LEVEL_MAP = {
 def parse_ts(value: str) -> datetime:
     """解析多种日志时间格式，失败时回退为当前 UTC 时间。"""
     value = (value or "").strip()
+    # ISO8601 的 Z 后缀表示 UTC；原先直接吃 "%Y-%m-%dT%H:%M:%SZ" 得到 naive 时间，
+    # 再按 LOCAL_TZ 打标会把 UTC 日志整体偏移 +8h，这里统一改写成 +0000 再交给 %z 处理。
+    if len(value) > 10 and value.endswith("Z") and "T" in value:
+        value = value[:-1] + "+0000"
     formats = (
         "%d/%b/%Y:%H:%M:%S %z",
         "%Y/%m/%d %H:%M:%S",
@@ -113,7 +132,6 @@ def parse_ts(value: str) -> datetime:
         "%a %b %d %H:%M:%S.%f %Y",
         "%Y-%m-%dT%H:%M:%S.%f%z",
         "%Y-%m-%dT%H:%M:%S%z",
-        "%Y-%m-%dT%H:%M:%SZ",
         "%Y-%m-%d %H:%M:%S",
     )
     for fmt in formats:
@@ -159,9 +177,14 @@ def split_request(request: str) -> dict[str, str | None]:
     """拆分请求串为 path(带查询串) 与 path_only 两部分。"""
     if not request:
         return {"url": None, "path": None}
-    parts = urlsplit(request if request.startswith("/") or "://" in request else "/" + request)
-    full = parts.path + ("?" + parts.query if parts.query else "")
-    return {"url": full, "path": parts.path or None}
+    try:
+        parts = urlsplit(request if request.startswith("/") or "://" in request else "/" + request)
+        full = parts.path + ("?" + parts.query if parts.query else "")
+        return {"url": full, "path": parts.path or None}
+    except ValueError:
+        # 畸形请求串（例如未闭合的 IPv6 字面量 ``http://[::1``）会让 urlsplit 抛错，
+        # 这里降级为原样保留，避免整条日志因解析异常被丢弃。
+        return {"url": request, "path": None}
 
 
 def parse_access_log(line: str) -> dict[str, Any]:
@@ -195,23 +218,44 @@ def parse_access_log(line: str) -> dict[str, Any]:
     return fields
 
 
+_HTTP_METHOD_RE = re.compile(r"^[A-Z]{3,8}$")
+
+
+def _split_request_line(text: str) -> tuple[str | None, dict[str, str | None]]:
+    """把 ``GET /a?b=1 HTTP/1.1`` 这类完整请求行拆成 (method, split_request(path))。
+
+    nginx error.log 的 ``request:`` 是完整请求行，直接交给 split_request 会把
+    "GET /a HTTP/1.1" 整体当成路径。access 日志里的 request 已由正则去掉方法，
+    所以只在这类带方法的场景使用。
+    """
+    parts = text.split(" ")
+    if len(parts) >= 2 and _HTTP_METHOD_RE.match(parts[0]):
+        return parts[0], split_request(parts[1])
+    return None, split_request(text)
+
+
 def parse_nginx_error(line: str) -> dict[str, Any]:
     """解析 Nginx error.log。"""
     match = NGINX_ERROR_RE.match(line)
     if not match:
         return {}
     data = match.groupdict()
-    req = split_request(data.get("request") or "")
+    message = data.get("message") or ""
+    client = NGINX_CLIENT_RE.search(message)
+    request = NGINX_REQUEST_RE.search(message)
+    method, req = _split_request_line(request.group("request") if request else "")
+    # 去掉 message 尾部的 ", client: …"、", server: …"、", request: …" 装饰，只留人读主体
+    cleaned = NGINX_REQUEST_RE.sub("", NGINX_SERVER_RE.sub("", NGINX_CLIENT_RE.sub("", message))).strip()
     return {
         "timestamp": parse_ts(data.get("ts", "")),
-        "src_ip": data.get("src_ip") if is_valid_ip(data.get("src_ip")) else None,
+        "src_ip": client.group("src_ip") if client and is_valid_ip(client.group("src_ip")) else None,
         "level": NGINX_LEVEL_MAP.get((data.get("level") or "").lower(), "warning"),
-        "method": (req["url"] or "").split(" ")[0].strip() if req["url"] else None,
+        "method": method,
         "url": req["url"],
         "path": req["path"],
         "query": unquote(req["url"] or "") or None,
         "process": "nginx",
-        "message": data.get("message", line.strip()),
+        "message": cleaned or line.strip(),
     }
 
 
@@ -279,10 +323,14 @@ def parse_ssh(line: str) -> dict[str, Any]:
             tags=["sudo"],
             level="warning" if "authentication failure" in body.lower() else "info",
         )
-    elif match := SSH_PAM_FAIL_RE.search(body):
-        if match.groupdict().get("src_ip"):
-            result["src_ip"] = match.group("src_ip")
-        result["user"] = match.group("user")
+    elif SSH_PAM_FAIL_RE.search(body):
+        rhost = SSH_PAM_RHOST_RE.search(body)
+        pam_user = SSH_PAM_USER_RE.search(body)
+        # rhost= 后面可能为空（本地登录），此时不写入 src_ip，交给后续 IP 校验兜底
+        if rhost:
+            result["src_ip"] = rhost.group(1)
+        if pam_user:
+            result["user"] = pam_user.group(1)
         result["level"] = "warning"
         result["tags"] = ["auth.failed"]
     elif match := SSH_DISCONNECT_RE.search(body):
@@ -323,8 +371,58 @@ def parse_syslog(line: str) -> dict[str, Any]:
     }
 
 
+# ---------------- Windows 事件 XML 提取 ----------------
+# 上传的 .xml/.txt 文本日志没有采集端结构化字段，只有原始 XML。这里用正则做轻量提取：
+# 不引入额外 XML 解析依赖，畸形片段也不会抛异常，取不到的字段留空由上层兜底。
+WINDOWS_XML_SIMPLE: dict[str, re.Pattern[str]] = {
+    "event_id": re.compile(r"<EventID[^>]*>\s*(\d+)\s*</EventID>", re.IGNORECASE),
+    "channel": re.compile(r"<Channel>\s*([^<]+?)\s*</Channel>", re.IGNORECASE),
+    "host": re.compile(r"<Computer>\s*([^<]+?)\s*</Computer>", re.IGNORECASE),
+    "level": re.compile(r"<Level>\s*(\d+)\s*</Level>", re.IGNORECASE),
+}
+WINDOWS_XML_DATA: dict[str, re.Pattern[str]] = {
+    "user": re.compile(
+        r'<Data Name="(?:TargetUserName|SubjectUserName|AccountName|MemberName)">\s*([^<]+?)\s*</Data>',
+        re.IGNORECASE,
+    ),
+    "src_ip": re.compile(
+        r'<Data Name="(?:IpAddress|SourceNetworkAddress|ClientAddress|SourceAddress)">\s*([^<]+?)\s*</Data>',
+        re.IGNORECASE,
+    ),
+    "process": re.compile(
+        r'<Data Name="(?:NewProcessName|Image|ProcessName)">\s*([^<]+?)\s*</Data>', re.IGNORECASE
+    ),
+    "command": re.compile(
+        r'<Data Name="(?:CommandLine|ProcessCommandLine)">\s*([^<]+?)\s*</Data>', re.IGNORECASE
+    ),
+}
+
+
+def parse_windows_xml(raw: str) -> dict[str, Any]:
+    """从 Windows 事件 XML 文本中提取关键字段；不是 XML 时返回空表。"""
+    if not raw or "<" not in raw:
+        return {}
+    found: dict[str, Any] = {}
+    for key, pattern in WINDOWS_XML_SIMPLE.items():
+        match = pattern.search(raw)
+        if match:
+            found[key] = match.group(1)
+    for key, pattern in WINDOWS_XML_DATA.items():
+        match = pattern.search(raw)
+        if match:
+            value = match.group(1).strip()
+            if value and value != "-":
+                found[key] = value
+    return found
+
+
 def parse_windows(fields: dict[str, Any], raw: str) -> dict[str, Any]:
-    """解析 Windows 事件日志（由 Agent 通过 pywin32 读取后以结构化字段上报）。"""
+    """解析 Windows 事件日志（采集端结构化字段优先，上传原始 XML 时用轻量提取补齐）。"""
+    # 页面上传的 Windows XML 没有结构化字段，不补这一步就只能得到 raw + message，
+    # event_id/user/src_ip 全空，基于事件 ID 的内置规则一条都不会命中。
+    xml_fields = parse_windows_xml(raw)
+    if xml_fields:
+        fields = {**xml_fields, **{k: v for k, v in fields.items() if v not in (None, "")}}
     level = fields.get("level")
     if isinstance(level, str) and level.isdigit():
         level = int(level)
@@ -361,26 +459,29 @@ def parse_windows(fields: dict[str, Any], raw: str) -> dict[str, Any]:
 def build_event(host: str, source_type: str, raw: str, fields: dict[str, Any] | None = None) -> LogEvent:
     """把解析结果组装成统一的 LogEvent 对象。"""
     parsed: dict[str, Any] = dict(fields or {})
+    # 超长行先截断再解析：正则只在有限长度上跑，raw 保留更长前缀供人工排查。
+    raw = raw or ""
+    line = raw[:MAX_PARSE_CHARS]
 
     if source_type == "windows":
-        parsed = {**parse_windows(parsed, raw), **{k: v for k, v in parsed.items() if v not in (None, "")}}
+        parsed = {**parse_windows(parsed, line), **{k: v for k, v in parsed.items() if v not in (None, "")}}
     elif source_type in ("nginx", "apache"):
-        text_parsed = parse_access_log(raw) or (
-            parse_nginx_error(raw) if source_type == "nginx" else parse_apache_error(raw)
-        ) or parse_syslog(raw)
+        text_parsed = parse_access_log(line) or (
+            parse_nginx_error(line) if source_type == "nginx" else parse_apache_error(line)
+        ) or parse_syslog(line)
         parsed = {**text_parsed, **{k: v for k, v in parsed.items() if v not in (None, "")}}
     elif source_type == "ssh":
-        parsed = {**parse_ssh(raw), **{k: v for k, v in parsed.items() if v not in (None, "")}}
+        parsed = {**parse_ssh(line), **{k: v for k, v in parsed.items() if v not in (None, "")}}
     elif source_type == "linux":
-        parsed = {**parse_ssh(raw), **{k: v for k, v in parsed.items() if v not in (None, "")}}
+        parsed = {**parse_ssh(line), **{k: v for k, v in parsed.items() if v not in (None, "")}}
     else:  # syslog / unknown 走通用解析
-        text_parsed = parse_access_log(raw) or parse_syslog(raw)
+        text_parsed = parse_access_log(line) or parse_syslog(line)
         parsed = {**text_parsed, **{k: v for k, v in parsed.items() if v not in (None, "")}}
 
     parsed.setdefault("timestamp", datetime.now(timezone.utc))
     parsed["host"] = parsed.get("host") or host
     parsed["source_type"] = source_type
-    parsed["raw"] = raw
+    parsed["raw"] = raw[:MAX_RAW_CHARS]
 
     # 过滤掉不属于 LogEvent 的额外字段，避免校验报错
     allowed = set(LogEvent.model_fields.keys())
@@ -412,8 +513,14 @@ def guess_source_type(filename: str, text: str) -> str:
         return "nginx"
     if "apache" in name or "httpd" in name:
         return "apache"
-    if name.endswith(".evtx") or "windows" in name or "security" in name:
+    if name.endswith(".evtx") or "windows" in name:
         return "windows"
+    # 注意：Linux 也有 security.log（PAM/audit），仅凭文件名含 security 就判成 Windows
+    # 会把整份 Linux 认证日志按 Windows 格式解析。这里要求同时出现 Windows 结构特征。
+    if "security" in name:
+        head = (text or "")[:4096]
+        if "<Event" in head or "EventID=" in head or "Microsoft-Windows" in head:
+            return "windows"
 
     sample = (text or "")[:20000]
     for pattern, source_type in SOURCE_SIGNATURES:

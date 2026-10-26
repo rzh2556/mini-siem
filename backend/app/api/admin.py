@@ -244,8 +244,11 @@ async def test_ai_config(payload: AITestRequest) -> dict[str, Any]:
         raise HTTPException(status_code=400, detail="请先填写模型名称")
     started = time.monotonic()
     prompt = "这是一次连通性测试。请只回复四个字：连通性正常。"
+    # 走全局并发闸门：连通性测试同样会打真实模型额度，自己另起一个闸门会绕过限流
+    gate = state.ai_gate or ai.AnalysisGate()
+    state.ai_gate = gate
     try:
-        async with ai.AnalysisGate(1):
+        async with gate:
             text = await ai.complete(merged, prompt, timeout=min(merged.timeout_seconds, 30))
     except ai.AIError as exc:
         raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc

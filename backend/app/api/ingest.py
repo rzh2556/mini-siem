@@ -224,6 +224,9 @@ async def upload_log_file(
         ]
         accepted, alerts = await _process_events(host, "windows", events, batch_id)
         total_lines = len(events) + skipped
+        # parse_evtx 到达上限就 break，剩余记录没有被读取。用户需要知道"库里只有这么多条"
+        # 是文件本身的全部内容，还是被上限截断了，否则会误判为解析失败。
+        truncated = len(parsed_events) >= settings.max_upload_lines > 0
         await _record_batch(
             batch_id, filename, host, "windows", total_lines, accepted, alerts, size_bytes
         )
@@ -236,6 +239,8 @@ async def upload_log_file(
             accepted=accepted,
             skipped=skipped,
             alerts=alerts,
+            truncated=truncated,
+            dropped_lines=0,
             preview=_build_preview(host, "windows", events),
         )
 

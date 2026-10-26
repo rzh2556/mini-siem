@@ -63,13 +63,17 @@ async def search_logs(
 
     query = {"bool": {"filter": filters, "must": must}}
     sort_field = "@timestamp" if sort == "timestamp" else sort
-    resp = await state.storage.search(
-        index=state.storage.log_index_pattern,
-        query=query,
-        sort=[{sort_field: {"order": order}}],
-        page=page,
-        size=parse_page(size),
-    )
+    try:
+        resp = await state.storage.search(
+            index=state.storage.log_index_pattern,
+            query=query,
+            sort=[{sort_field: {"order": order}}],
+            page=page,
+            size=parse_page(size),
+        )
+    except ValueError as exc:
+        # 深分页（ES 的 from+size 上限）属于请求参数问题，应回 400 而不是 500
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     items: list[dict[str, Any]] = []
     for hit in resp["hits"]["hits"]:

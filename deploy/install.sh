@@ -16,8 +16,9 @@
 #   sudo INSTALL_DIR=/srv/mini-siem PYTHON_BIN=/usr/local/bin/python3.11 bash deploy/install.sh
 #
 # 可覆盖的环境变量：
-#   INSTALL_DIR   安装目录，默认 /opt/mini-siem
-#   SERVICE_PORT  监听端口，默认 8000
+#   INSTALL_DIR   安装目录，默认 /opt/mini-siem（会做 realpath 校验，拒绝 /、$HOME 等危险值）
+#   SERVICE_PORT  监听端口，默认 8000；不传时沿用已有 .env 里的 SERVICE_PORT（保证重跑幂等），
+#                 每次运行都会把实际端口写回 .env 并同步到 systemd unit
 #   AGENT_TOKEN   采集令牌，默认随机生成
 #   PYPI_MIRROR   pip 源，默认清华镜像（国内服务器下载快很多）
 #   NPM_REGISTRY  npm 源，默认 npmmirror（构建前端时使用）
@@ -25,13 +26,19 @@
 #   PYTHON_BIN    指定 Python 解释器（>=3.10），默认自动探测
 #   MINI_SIEM_YES=1 等价于 -y
 #
-# 执行流程：环境预检 →（缺什么问什么，默认 y 自动安装）→
-#           准备前端 dist → 创建虚拟环境 → 写 .env → 导入自检 →
-#           安装 systemd 服务 → 健康检查
+# 升级行为：检测到已有安装时，先把 data/ 与 .env 打包到 $INSTALL_DIR/backups/ 再覆盖程序文件；
+#           备份失败会中止，不会继续覆盖。健康检查失败时会打印 journalctl 最近 40 行与排查命令。
+# 注意：本脚本依赖 systemd；容器/WSL 里没有 systemd 会直接报错，请改用 docker compose 部署。
+#
+# 执行流程：环境预检 → 备份 + 准备程序文件 → 准备前端 dist → 创建虚拟环境 →
+#           写 .env → 导入自检 → 安装 systemd 服务 → 健康检查
 # ============================================================
 set -euo pipefail
 
 INSTALL_DIR="${INSTALL_DIR:-/opt/mini-siem}"
+# 记录端口是否由用户在环境变量里显式指定：未指定时优先沿用已有 .env 中的
+# SERVICE_PORT，避免「上次 SERVICE_PORT=8889 装好、这次不传端口重跑」被改回 8000。
+SERVICE_PORT_FROM_ENV="${SERVICE_PORT:-}"
 SERVICE_PORT="${SERVICE_PORT:-8000}"
 PYPI_MIRROR="${PYPI_MIRROR:-https://pypi.tuna.tsinghua.edu.cn/simple}"
 NPM_REGISTRY="${NPM_REGISTRY:-https://registry.npmmirror.com}"
@@ -41,6 +48,8 @@ MIN_PYTHON_MAJOR=3
 MIN_PYTHON_MINOR=10
 SERVICE_USER="minisiem"
 ASSUME_YES="${MINI_SIEM_YES:-}"
+# guard_install_dir 会把它覆盖成 realpath 解析后的绝对路径（rm -rf 用这个值）
+RESOLVED_INSTALL_DIR="${INSTALL_DIR}"
 
 # 脚本所在目录的上一级就是仓库根目录
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -54,6 +63,120 @@ log()  { echo -e "\033[32m[mini-siem]\033[0m $*"; }
 warn() { echo -e "\033[33m[mini-siem]\033[0m $*"; }
 step() { echo -e "\n\033[36m[mini-siem]\033[0m ===== $* ====="; }
 die()  { echo -e "\033[31m[mini-siem] 错误：$*\033[0m" >&2; exit 1; }
+
+# ---------- 安装目录安全守卫 ----------
+# INSTALL_DIR 来自环境变量，后续要 rm -rf / chown -R；一旦误配成 /、$HOME 或空
+# 字符串，会把系统或家目录整个删掉。所有破坏性操作前都必须先过这一关。
+resolve_real_path() {
+    local target="$1"
+    if command -v realpath >/dev/null 2>&1; then
+        realpath -m -- "${target}" 2>/dev/null && return 0
+    fi
+    if command -v readlink >/dev/null 2>&1; then
+        readlink -f -- "${target}" 2>/dev/null && return 0
+    fi
+    return 1
+}
+
+guard_install_dir() {
+    local raw="${INSTALL_DIR}" real="" home="${HOME:-}"
+    [ -n "${raw}" ] || die "INSTALL_DIR 为空，拒绝继续（后续会删除/覆盖该目录）"
+    [ "${#raw}" -ge 5 ] || die "INSTALL_DIR=${raw} 长度小于 5，疑似误配，已中止"
+    [ "${raw}" != "/" ] || die "INSTALL_DIR 不能是根目录 /，已中止"
+    if ! real="$(resolve_real_path "${raw}")" || [ -z "${real}" ]; then
+        die "无法解析 INSTALL_DIR=${raw} 的真实路径，已中止"
+    fi
+    [ "${real}" != "/" ] || die "INSTALL_DIR 解析后是根目录 /，已中止"
+    if [ -n "${home}" ]; then
+        local home_real=""
+        home_real="$(resolve_real_path "${home}" || echo "${home}")"
+        [ "${real}" != "${home_real}" ] || die "INSTALL_DIR 不能是当前用户 HOME（${home}），已中止"
+    fi
+    case "${real}" in
+        /bin|/boot|/dev|/etc|/home|/lib|/lib64|/opt|/proc|/root|/run|/sbin|/srv|/sys|/usr|/var)
+            die "INSTALL_DIR=${real} 是系统目录，拒绝执行安装/删除操作" ;;
+    esac
+    RESOLVED_INSTALL_DIR="${real}"
+    if [ "${real}" != "${raw}" ]; then
+        log "INSTALL_DIR 真实路径：${real}"
+    fi
+}
+
+# ---------- 升级前备份 ----------
+# 升级会覆盖 backend/ 与 rules/，但 data/（SQLite 库）和 .env（令牌/密钥）必须保留。
+# 先打包再继续；打包失败就中止，宁可没升级也不能把用户数据弄丢。
+backup_before_upgrade() {
+    local stamp="" backup_file="" items=()
+    [ -d "${INSTALL_DIR}" ] || return 0
+    if [ ! -e "${INSTALL_DIR}/.env" ] && [ ! -d "${INSTALL_DIR}/data" ]; then
+        log "未检测到已有安装（无 .env / data），跳过升级备份"
+        return 0
+    fi
+    if ! mkdir -p "${INSTALL_DIR}/backups"; then
+        die "无法创建备份目录 ${INSTALL_DIR}/backups，已中止升级（不会覆盖现有数据）"
+    fi
+    stamp="$(date +%Y%m%d-%H%M%S)"
+    backup_file="${INSTALL_DIR}/backups/backup-${stamp}.tar.gz"
+    if [ -d "${INSTALL_DIR}/data" ]; then
+        items+=("data")
+    fi
+    if [ -f "${INSTALL_DIR}/.env" ]; then
+        items+=(".env")
+    fi
+    # set -u 下空数组展开在旧 bash（<4.4）会报 unbound，这里显式兜底
+    [ "${#items[@]}" -gt 0 ] || return 0
+    log "升级前备份：${backup_file}（含 ${items[*]}）..."
+    if ! tar -czf "${backup_file}" -C "${INSTALL_DIR}" "${items[@]}"; then
+        rm -f "${backup_file}"
+        die "升级前备份失败，已中止（不会覆盖现有 data/ 与 .env）。请检查磁盘空间与权限后重试"
+    fi
+    chmod 600 "${backup_file}" 2>/dev/null || true
+    log "备份完成（回滚：tar -xzf ${backup_file} -C ${INSTALL_DIR}）"
+}
+
+# 端口是否被「当前的 mini-siem 服务」占用：服务 active 不等于它占着这个端口
+# （可能刚启动失败，或端口其实被别的进程抢走），必须核对占用进程的 PID。
+port_owned_by_mini_siem() {
+    local port="$1" pid="" main_pid=""
+    command -v ss >/dev/null 2>&1 || return 1
+    pid="$(ss -ltnpH "sport = :${port}" 2>/dev/null | sed -n 's/.*pid=\([0-9]\{1,\}\).*/\1/p' | head -n 1)"
+    [ -n "${pid}" ] || return 1
+    if command -v systemctl >/dev/null 2>&1; then
+        main_pid="$(systemctl show -p MainPID --value mini-siem 2>/dev/null || true)"
+        if [ -n "${main_pid}" ] && [ "${main_pid}" != "0" ] && [ "${pid}" = "${main_pid}" ]; then
+            return 0
+        fi
+    fi
+    ps -p "${pid}" -o args= 2>/dev/null | grep -q 'uvicorn.*app\.main' && return 0
+    return 1
+}
+
+# systemd 可用性：容器 / WSL 里没有 systemd，提前给清晰错误，
+# 而不是把文件复制到一半、写 unit 时才莫名其妙失败。
+ensure_systemd() {
+    if ! command -v systemctl >/dev/null 2>&1; then
+        die "未找到 systemctl：当前环境没有 systemd，无法安装 mini-siem.service。容器内请改用 docker compose 部署（见 README）"
+    fi
+    if [ ! -d /run/systemd/system ]; then
+        die "/run/systemd/system 不存在：systemd 没有作为 init 运行（常见于容器/WSL），无法安装系统服务。请改用 docker compose 部署"
+    fi
+}
+
+# 失败时给出可复制的排查命令，而不是一句 die 了事
+health_failure_report() {
+    warn "服务已安装（systemd unit 已写入并 enable），但启动失败或健康检查未通过。"
+    warn "最近 40 行日志："
+    journalctl -u mini-siem -n 40 --no-pager 2>/dev/null | sed 's/^/    /' || true
+    echo
+    warn "手动排查命令："
+    echo "    systemctl status mini-siem --no-pager -l"
+    echo "    journalctl -u mini-siem -n 200 --no-pager"
+    echo "    systemctl restart mini-siem && journalctl -u mini-siem -f"
+    echo "    cat ${INSTALL_DIR}/.env"
+    echo "    cd ${INSTALL_DIR}/backend && ${INSTALL_DIR}/venv/bin/python -c 'import app.main'"
+    echo
+    warn "修复后直接重跑本脚本即可（脚本幂等，不会覆盖已有数据）"
+}
 
 # ---------- 交互：默认 y，非交互（无 TTY / -y）时自动确认 ----------
 ask() {
@@ -272,7 +395,9 @@ port_busy() {
 ensure_port() {
     local new_port=""
     while port_busy "${SERVICE_PORT}"; do
-        if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet mini-siem 2>/dev/null; then
+        # 不能只看「服务已 active」就跳过检测：服务 active 不一定占着这个端口，
+        # 可能刚启动失败，或端口已被别的进程抢走。必须确认占用者就是本服务。
+        if port_owned_by_mini_siem "${SERVICE_PORT}"; then
             log "端口 ${SERVICE_PORT} 由当前 mini-siem 服务占用（本次部署会重启它），继续"
             return 0
         fi
@@ -294,6 +419,22 @@ ensure_port() {
         SERVICE_PORT="${new_port}"
     done
     log "端口 ${SERVICE_PORT} 可用"
+}
+
+# 重跑脚本且未显式传 SERVICE_PORT 时，沿用 .env 里记录的上次端口，
+# 否则每次重跑都会把 systemd unit 的 --port 改回 8000，破坏幂等性。
+load_env_port() {
+    local existing=""
+    if [ -n "${SERVICE_PORT_FROM_ENV}" ]; then
+        return 0
+    fi
+    [ -f "${INSTALL_DIR}/.env" ] || return 0
+    existing="$(sed -n 's/^SERVICE_PORT=\([0-9]\{1,\}\).*/\1/p' "${INSTALL_DIR}/.env" 2>/dev/null | tail -n 1)"
+    [ -n "${existing}" ] || return 0
+    if [ "${existing}" -ge 1 ] 2>/dev/null && [ "${existing}" -le 65535 ] 2>/dev/null; then
+        SERVICE_PORT="${existing}"
+        log "沿用 ${INSTALL_DIR}/.env 中的端口 SERVICE_PORT=${SERVICE_PORT}（显式传入 SERVICE_PORT=... 可覆盖）"
+    fi
 }
 
 # ---------- 用户 / 目录 ----------
@@ -467,10 +608,13 @@ prepare_frontend() {
         return 0
     fi
 
-    log "复制前端构建产物到 ${INSTALL_DIR}/frontend/dist ..."
-    mkdir -p "${INSTALL_DIR}/frontend"
-    rm -rf "${INSTALL_DIR}/frontend/dist"
-    cp -a "${dist_src}" "${INSTALL_DIR}/frontend/dist"
+    # rm -rf 前再校验一次安装目录（realpath），并全程使用解析后的路径：
+    # INSTALL_DIR 来自环境变量，误配成 / 或 $HOME 时会删掉系统/家目录。
+    guard_install_dir
+    log "复制前端构建产物到 ${RESOLVED_INSTALL_DIR}/frontend/dist ..."
+    mkdir -p "${RESOLVED_INSTALL_DIR}/frontend"
+    rm -rf "${RESOLVED_INSTALL_DIR}/frontend/dist"
+    cp -a "${dist_src}" "${RESOLVED_INSTALL_DIR}/frontend/dist"
 }
 
 # ---------- 虚拟环境 ----------
@@ -537,6 +681,15 @@ write_env() {
             sed -i "s#^AGENT_TOKEN=.*#AGENT_TOKEN=${token}#" "${INSTALL_DIR}/.env"
             warn "检测到 AGENT_TOKEN 为空，已补写随机令牌"
         fi
+        # 端口以 .env 为准：把本次实际使用的端口写回去（没有该行就追加），
+        # systemd unit 里的 --port 也从这里同步，多次重跑才不会被改回 8000。
+        if grep -q '^SERVICE_PORT=' "${INSTALL_DIR}/.env" 2>/dev/null; then
+            sed -i "s#^SERVICE_PORT=.*#SERVICE_PORT=${SERVICE_PORT}#" "${INSTALL_DIR}/.env"
+        else
+            printf '\n# ---- 服务监听端口（install.sh 维护；重跑时未传 SERVICE_PORT 会沿用此值）----\nSERVICE_PORT=%s\n' \
+                "${SERVICE_PORT}" >> "${INSTALL_DIR}/.env"
+        fi
+        log "已同步端口到 .env：SERVICE_PORT=${SERVICE_PORT}"
         return
     fi
 
@@ -550,6 +703,9 @@ write_env() {
     env_tmp="$(mktemp)"
     cat > "${env_tmp}" <<EOF
 # ===== Mini SIEM 低负载（SQLite 单进程）配置 =====
+
+# ---- 服务监听端口（由 install.sh 写入；重跑脚本不传 SERVICE_PORT 时沿用此值）----
+SERVICE_PORT=${SERVICE_PORT}
 
 # ---- 存储后端：sqlite 零依赖；elasticsearch 需另装 ES ----
 STORAGE_BACKEND=sqlite
@@ -600,8 +756,10 @@ IGNORE_INTERNAL_SRC=false
 
 # ---- 其他 ----
 LOG_LEVEL=INFO
-# 生产环境建议改为控制台实际访问地址，例如 http://192.168.1.10
-CORS_ORIGINS=*
+# 后端自己托管前端（FRONTEND_DIST）时浏览器请求与 API 同源，CORS 实际用不到；
+# 这里写具体来源而不是 *，避免任意网站跨域读取日志/告警。
+# 若确实需要从其它地址跨域访问 API，改成实际地址，例如 http://192.168.1.10:${SERVICE_PORT}
+CORS_ORIGINS=http://localhost:${SERVICE_PORT}
 EOF
     install -m 600 "${env_tmp}" "${INSTALL_DIR}/.env"
     rm -f "${env_tmp}"
@@ -622,9 +780,12 @@ smoke_test() {
 
 # ---------- systemd ----------
 install_service() {
+    # 容器/WSL 里没有 systemd，先给出明确错误，避免复制到一半才失败
+    ensure_systemd
     log "安装 systemd 服务 ..."
     sed -e "s#/opt/mini-siem#${INSTALL_DIR}#g" \
         "${SCRIPT_DIR}/mini-siem.service" > /etc/systemd/system/mini-siem.service
+    # uvicorn 的端口只能通过命令行参数给，这里从 .env 的 SERVICE_PORT 同步过来
     sed -i "s#--port [0-9]\{1,\}#--port ${SERVICE_PORT}#" /etc/systemd/system/mini-siem.service
 
     chown -R "${SERVICE_USER}:${SERVICE_USER}" "${INSTALL_DIR}"
@@ -634,18 +795,25 @@ install_service() {
 }
 
 wait_healthy() {
-    log "等待服务就绪（http://127.0.0.1:${SERVICE_PORT}/api/v1/health）..."
-    local i
-    for i in $(seq 1 45); do
-        if curl -fsS "http://127.0.0.1:${SERVICE_PORT}/api/v1/health" >/dev/null 2>&1; then
-            curl -s "http://127.0.0.1:${SERVICE_PORT}/api/v1/health"
-            echo
-            return 0
+    log "等待服务就绪（http://127.0.0.1:${SERVICE_PORT}/api/v1/health，最多 60 秒）..."
+    local i body=""
+    local health_url="http://127.0.0.1:${SERVICE_PORT}/api/v1/health"
+    for i in $(seq 1 60); do
+        if command -v curl >/dev/null 2>&1; then
+            if body="$(curl -fsS --max-time 3 "${health_url}" 2>/dev/null)"; then
+                log "健康检查通过：${body}"
+                return 0
+            fi
+        else
+            # ensure_base_packages 正常会装上 curl；万一没有，用 venv 里的 python 兜底
+            if "${INSTALL_DIR}/venv/bin/python" -c 'import sys,urllib.request; sys.exit(0 if urllib.request.urlopen(sys.argv[1], timeout=3).getcode() == 200 else 1)' "${health_url}" >/dev/null 2>&1; then
+                log "健康检查通过（/api/v1/health 返回 200）"
+                return 0
+            fi
         fi
         sleep 1
     done
-    warn "健康检查超时，服务最近日志："
-    journalctl -u mini-siem -n 40 --no-pager 2>/dev/null | sed 's/^/    /' || true
+    warn "健康检查超时（60 秒内 /api/v1/health 未返回 200；服务可能仍在启动，或已启动失败）"
     return 1
 }
 
@@ -661,7 +829,17 @@ main() {
     done
 
     require_root
-    log "安装目录：${INSTALL_DIR}"
+    # 先做目录守卫：整条流程后面有 rm -rf / chown -R，必须在任何写操作前拦住误配
+    guard_install_dir
+    # 未显式指定端口时沿用已有 .env，保证重跑幂等
+    load_env_port
+    case "${SERVICE_PORT}" in
+        *[!0-9]*) die "SERVICE_PORT=${SERVICE_PORT} 不是合法数字" ;;
+    esac
+    if [ "${SERVICE_PORT}" -lt 1024 ] || [ "${SERVICE_PORT}" -gt 65535 ]; then
+        die "SERVICE_PORT=${SERVICE_PORT} 超出 1024-65535 范围"
+    fi
+    log "安装目录：${RESOLVED_INSTALL_DIR}"
     log "监听端口：${SERVICE_PORT}"
     log "源码目录：${SRC_DIR}"
 
@@ -669,9 +847,11 @@ main() {
     detect_pkg
     ensure_base_packages
     ensure_python
+    ensure_systemd
     ensure_port
 
-    step "2/7 准备程序文件"
+    step "2/7 备份并准备程序文件"
+    backup_before_upgrade
     ensure_user
     sync_backend
 
@@ -689,7 +869,11 @@ main() {
 
     step "7/7 安装并启动服务"
     install_service
-    wait_healthy || die "服务未能正常启动，请按上面的日志排查后重新执行本脚本"
+    if ! wait_healthy; then
+        # 服务已经装好、只是没起来：给出日志与可复制的排查命令，再以非 0 退出
+        health_failure_report
+        exit 1
+    fi
 
     echo
     log "部署完成！"
@@ -697,6 +881,7 @@ main() {
     echo "  登录账号 ： admin（初始密码在服务启动日志中，仅打印一次）"
     echo "            查看命令：journalctl -u mini-siem -n 30 | grep 初始密码"
     echo "  采集令牌 ： 见 ${INSTALL_DIR}/.env 中的 AGENT_TOKEN"
+    echo "  升级备份 ： ${INSTALL_DIR}/backups/（每次重跑自动备份 data 与 .env）"
     echo "  查看状态 ： systemctl status mini-siem"
     echo "  查看日志 ： journalctl -u mini-siem -f"
     echo "  修改配置 ： 编辑 ${INSTALL_DIR}/.env 后执行 systemctl restart mini-siem"

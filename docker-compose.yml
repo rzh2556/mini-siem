@@ -1,11 +1,17 @@
 # Mini SIEM 一键部署编排
 #
 # 默认（低负载，推荐 2G 内存以下）：SQLite + 后端 + nginx 前端，不启动 Elasticsearch
+#   cp .env.example .env && 改成强随机 AGENT_TOKEN / JWT_SECRET
 #   docker compose up -d --build
 #
 # 需要 Elasticsearch 的完整检索能力时（至少 4G 内存）：先设置 STORAGE_BACKEND=elasticsearch
 #   docker compose --profile es up -d --build
 #   首次启动 Elasticsearch 需要 1-2 分钟，可用 docker compose logs -f backend 观察就绪日志
+#
+# 安全相关默认值（均为「失败即停」而不是悄悄用弱默认值）：
+#   AGENT_TOKEN / JWT_SECRET 必须显式设置，否则 compose 直接报错退出；
+#   CORS_ORIGINS 默认收敛到本机前端地址，不再默认 *；
+#   后端 8000 端口只绑定 127.0.0.1，远程 Agent 请走 nginx 的 80 端口 /api 反代。
 name: mini-siem
 
 services:
@@ -37,14 +43,28 @@ services:
       retries: 30
       start_period: 60s
     restart: unless-stopped
+    # 说明：ES 是可选第三方镜像，其 entrypoint 需要 chown/mlock 等操作，
+    # 这里不做 cap_drop / no-new-privileges，避免启用 es profile 时起不来；
+    # 堆上限默认 1g，容器整机上限给到 2g 以容纳堆外内存与 Lucene 段缓存。
+    mem_limit: 2048m
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     networks: [siem]
 
   backend:
     build:
       context: ./backend
+      args:
+        # 默认走官方 PyPI；国内服务器可在 .env 里设置
+        # PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple 覆盖（不再硬编码镜像源）
+        PIP_INDEX_URL: ${PIP_INDEX_URL:-https://pypi.org/simple}
     container_name: siem-backend
-    # 说明：以下配置会自动读取同目录 .env 文件中的同名变量，未提供时使用默认值，
-    # 因此即使没有创建 .env 也能正常启动（生产环境请务必修改 AGENT_TOKEN）。
+    # 说明：以下配置会自动读取同目录 .env 文件中的同名变量。
+    # AGENT_TOKEN / JWT_SECRET 使用 ${VAR:?...} 语法：未设置时 compose 直接报错退出，
+    # 防止误用弱默认值把采集接口/会话签名暴露出去。
     environment:
       # 存储后端：sqlite（默认，零依赖）/ elasticsearch（需配合 --profile es 使用）
       - STORAGE_BACKEND=${STORAGE_BACKEND:-sqlite}
@@ -53,12 +73,12 @@ services:
       - ES_INDEX_PREFIX=${ES_INDEX_PREFIX:-siem}
       - ES_RETENTION_DAYS=${ES_RETENTION_DAYS:-30}
       - AGENT_INGEST_ENABLED=${AGENT_INGEST_ENABLED:-true}
-      - AGENT_TOKEN=${AGENT_TOKEN:-change-me-agent-token}
+      - AGENT_TOKEN=${AGENT_TOKEN:?AGENT_TOKEN must be set}
       - API_TOKEN=${API_TOKEN:-}
       # 管理后台：账号密码等系统数据保存在挂载的 data 卷内（system.db）
       - ADMIN_USERNAME=${ADMIN_USERNAME:-admin}
       - ADMIN_PASSWORD=${ADMIN_PASSWORD:-}
-      - JWT_SECRET=${JWT_SECRET:-}
+      - JWT_SECRET=${JWT_SECRET:?JWT_SECRET must be set}
       - TOKEN_EXPIRE_HOURS=${TOKEN_EXPIRE_HOURS:-12}
       - SYSTEM_DB_PATH=/app/data/system.db
       - RULES_DIR=/app/rules
@@ -74,7 +94,8 @@ services:
       - IP_WHITELIST=${IP_WHITELIST:-127.0.0.1,::1}
       - IGNORE_INTERNAL_SRC=${IGNORE_INTERNAL_SRC:-false}
       - LOG_LEVEL=${LOG_LEVEL:-INFO}
-      - CORS_ORIGINS=${CORS_ORIGINS:-*}
+      # 默认只放行本机前端来源；原先的 * 会让任意网站跨域读取日志/告警
+      - CORS_ORIGINS=${CORS_ORIGINS:-http://localhost:8080}
       - TZ=Asia/Shanghai
     volumes:
       # 挂载规则目录：修改 YAML 后 60 秒内自动热加载，无需重启
@@ -84,11 +105,28 @@ services:
       # GeoIP 离线库目录（可选）
       - ./geoip:/app/geoip
     ports:
-      # 需要被远程 Agent 直连时开放；前端已通过 nginx 反向代理 /api，可不暴露
-      - "${BACKEND_PORT:-8000}:8000"
-    # 防火墙联动需要操作本机防火墙（容器内只能改容器自己的 netns，用于演示/测试）
+      # 只绑定回环地址：远程 Agent 请走 frontend(nginx) 的 /api 反代，避免 8000 直接暴露到公网。
+      # 若确实需要宿主机以外直连后端，改成 "0.0.0.0:${BACKEND_PORT:-8000}:8000" 并自行做防火墙限制。
+      - "127.0.0.1:${BACKEND_PORT:-8000}:8000"
+    # 防火墙联动需要操作本机防火墙（容器内只能改容器自己的 netns，用于演示/测试）。
+    # 先 drop 掉全部 capability，再只补回 NET_ADMIN，遵循最小权限原则。
+    cap_drop:
+      - ALL
     cap_add:
       - NET_ADMIN
+    security_opt:
+      - no-new-privileges:true
+    # 与 deploy/mini-siem.service 的 MemoryMax=512M 对齐
+    mem_limit: 512m
+    # 说明（保留 root 的取舍）：后端需要写 ./data（SQLite）与 ./backend/rules（规则热加载），
+    # bind mount 的属主由宿主机决定，改成非 root 用户极易出现「宿主机 uid 对不上、数据库只读」的故障。
+    # 这里保留 root，配合 cap_drop: ALL + no-new-privileges 收敛权限；如需非 root，
+    # 请同时在宿主机执行 chown -R 1000:1000 data backend/rules backend/geoip 并在此加 user: "1000:1000"。
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     depends_on:
       # Elasticsearch 为可选组件，未启用 es profile 时后端仍以 SQLite 正常启动
       elasticsearch:
@@ -104,7 +142,20 @@ services:
     ports:
       - "${FRONTEND_PORT:-80}:80"
     depends_on:
-      - backend
+      # 等后端通过 Dockerfile 里的 HEALTHCHECK（/api/v1/health）后再启动，
+      # 避免容器起来瞬间 /api 反代到未就绪的后端、页面首屏 502
+      backend:
+        condition: service_healthy
+    # nginx 需要 bind :80 并以 root 主进程 setuid 到 nginx 用户，
+    # 因此不 cap_drop（否则会因缺少 NET_BIND_SERVICE/SETUID 起不来），只用 no-new-privileges 限制提权。
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 128m
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     restart: unless-stopped
     networks: [siem]
 

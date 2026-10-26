@@ -26,6 +26,14 @@ router = APIRouter(prefix="/alerts", tags=["告警"], dependencies=[Depends(requ
 # 重复点击「AI 分析」时，多久以内的结果直接复用（秒）
 ANALYSIS_CACHE_SECONDS = 600
 
+# 允许的排序字段：白名单之外的写法一律回落到默认值，避免把用户输入拼进 order by
+SORT_FIELDS = {
+    "last_seen": "最近发生时间",
+    "first_seen": "首次发生时间",
+    "count": "关联次数",
+}
+DEFAULT_SORT_FIELD = "last_seen"
+
 
 
 @router.get("", response_model=SearchResult, summary="查询告警列表")
@@ -41,8 +49,15 @@ async def list_alerts(
     time_to: str | None = Query(default=None, alias="to"),
     page: int = Query(default=1, ge=1),
     size: int = Query(default=20, ge=1, le=200),
+    sort: str = Query(default=DEFAULT_SORT_FIELD, description="排序字段：last_seen/first_seen/count"),
+    order: str = Query(default="desc", pattern="^(asc|desc)$", description="排序方向：asc/desc"),
 ) -> dict[str, Any]:
     """按条件分页查询告警，默认按最近发生时间倒序。"""
+    sort_field = sort if sort in SORT_FIELDS else DEFAULT_SORT_FIELD
+    order_by: list[dict[str, Any]] = [{sort_field: {"order": order}}]
+    if sort_field != DEFAULT_SORT_FIELD:
+        # 次数/首次时间可能大量并列，补一个稳定次序，避免翻页时同一条重复出现
+        order_by.append({DEFAULT_SORT_FIELD: {"order": "desc"}})
     filters: list[dict[str, Any]] = []
     for field, value in (
         ("status", status_),
@@ -69,13 +84,17 @@ async def list_alerts(
             }
         )
 
-    resp = await state.storage.search(
-        index=state.storage.alert_index,
-        query={"bool": {"filter": filters, "must": must}},
-        sort=[{"last_seen": {"order": "desc"}}],
-        page=page,
-        size=parse_page(size),
-    )
+    try:
+        resp = await state.storage.search(
+            index=state.storage.alert_index,
+            query={"bool": {"filter": filters, "must": must}},
+            sort=order_by,
+            page=page,
+            size=parse_page(size),
+        )
+    except ValueError as exc:
+        # 深分页超限（ES from+size 上限）是请求参数问题，回 400 更有意义
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     items = [{"id": hit["_id"], **hit["_source"]} for hit in resp["hits"]["hits"]]
     return {"total": resp["hits"]["total"]["value"], "items": items}
 

@@ -120,6 +120,14 @@ _KNOWN_MODIFIERS = {
 # 明确不支持、需要报错的修饰符
 _UNSUPPORTED_MODIFIERS = {"cidr", "null", "expand", "gt_field", "lt_field"}
 
+# 单条 condition 展开成 DNF 后允许生成的最大内部规则数（每个析取分支一条规则）。
+# 展开过程本身也受该上限约束，见 _dnf()。
+MAX_DNF_TERMS = 16
+
+
+class SigmaComplexityError(ValueError):
+    """condition 过于复杂：展开后的分支数超过上限。"""
+
 
 @dataclass
 class SigmaItemResult:
@@ -504,16 +512,33 @@ def _nnf(node: dict[str, Any], negated: bool = False) -> dict[str, Any]:
     return {"op": op, "children": [_nnf(child) for child in node["children"]]}
 
 
-def _dnf(node: dict[str, Any]) -> list[list[dict[str, Any]]]:
-    """把 NNF 展开为析取范式：返回若干合取项，每项为叶子列表。"""
+def _too_complex_message(count: int) -> str:
+    return (
+        f"条件组合展开后达 {count} 条规则，过于复杂（上限 {MAX_DNF_TERMS}），"
+        "请拆分为多个 Sigma 规则"
+    )
+
+
+def _dnf(node: dict[str, Any], limit: int = MAX_DNF_TERMS) -> list[list[dict[str, Any]]]:
+    """把 NNF 展开为析取范式：返回若干合取项，每项为叶子列表。
+
+    展开过程受 ``limit`` 约束：一旦中间结果的合取项数量可能超过上限就立即抛
+    ``SigmaComplexityError``。如果只在上层检查最终数量，``(a or b) and (c or d) and ...``
+    这类规则会先真的生成 2^N 个合取项——几十个块的规则足以在报错前耗尽进程内存。
+    """
     if node["op"] == "leaf":
         return [[node]]
-    children_terms = [_dnf(child) for child in node["children"]]
+    children_terms = [_dnf(child, limit) for child in node["children"]]
     if node["op"] == "or":
-        return [term for group in children_terms for term in group]
-    # AND：笛卡尔积
+        merged = [term for group in children_terms for term in group]
+        if len(merged) > limit:
+            raise SigmaComplexityError(_too_complex_message(len(merged)))
+        return merged
+    # AND：笛卡尔积（先用尺寸预估拦截，避免分配完才发现超限）
     result: list[list[dict[str, Any]]] = [[]]
     for group in children_terms:
+        if len(result) * len(group) > limit:
+            raise SigmaComplexityError(_too_complex_message(len(result) * len(group)))
         result = [base + term for base in result for term in group]
     return result
 
@@ -612,14 +637,18 @@ def _convert_document(doc: dict[str, Any]) -> SigmaConvertResult:
         tokens = _tokenize_condition(condition_text)
         ast = _ConditionParser(tokens, block_names, flat_blocks).parse()
         terms = _dnf(_nnf(ast))
+    except SigmaComplexityError as exc:
+        item.status = "error"
+        item.error = str(exc)
+        return result
     except ValueError as exc:
         item.status = "error"
         item.error = f"condition 解析失败：{exc}"
         return result
 
-    if len(terms) > 16:
+    if len(terms) > MAX_DNF_TERMS:
         item.status = "error"
-        item.error = f"条件组合展开后达 {len(terms)} 条规则，过于复杂（上限 16），请拆分为多个 Sigma 规则"
+        item.error = _too_complex_message(len(terms))
         return result
 
     log_types = _map_log_types(doc.get("logsource"), item.warnings)

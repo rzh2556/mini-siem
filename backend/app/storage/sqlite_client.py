@@ -25,6 +25,8 @@ logger = logging.getLogger(__name__)
 INTERVAL_RE = re.compile(r"^(\d+)([smhd])$")
 UNIT_SECONDS = {"s": 1, "m": 60, "h": 3600, "d": 86400}
 RANGE_OPS = {"gte": ">=", "gt": ">", "lte": "<=", "lt": "<"}
+# 一条告警最多保留的原始样本条数（保留最近的）
+ALERT_SAMPLE_LIMIT = 10
 
 # 时间字段 -> (展示列, 用于比较与聚合的 epoch 列)
 TIME_FIELDS: dict[str, tuple[str, str]] = {
@@ -143,10 +145,15 @@ CREATE INDEX IF NOT EXISTS idx_alerts_src_ip ON alerts(src_ip);
 
 
 def _to_epoch(value: Any) -> float:
-    """把 ISO8601 时间字符串或数字转换成 Unix 秒。"""
+    """把 ISO8601 时间字符串或数字转换成 Unix 秒；格式非法时抛 ValueError（由接口转 400）。"""
     if isinstance(value, (int, float)):
         return float(value)
-    return datetime.fromisoformat(str(value).replace("Z", "+00:00")).timestamp()
+    try:
+        return datetime.fromisoformat(str(value).replace("Z", "+00:00")).timestamp()
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            f"时间格式无效：{value!r}（需要 ISO8601，例如 2025-10-12T10:00:00+08:00）"
+        ) from exc
 
 
 # SQLite 默认的参数个数上限（SQLITE_MAX_VARIABLE_NUMBER）在旧版本上是 999，
@@ -204,14 +211,32 @@ def _translate_query(query: dict[str, Any] | None) -> tuple[str, list[Any]]:
         return "1=1", []
 
     if "bool" in query:
+        bool_query = query["bool"] or {}
+
+        def _as_list(value: Any) -> list[Any]:
+            """ES 允许 bool 子句写成单个对象，这里统一成列表再遍历。"""
+            if isinstance(value, dict):
+                return [value]
+            if isinstance(value, list):
+                return [item for item in value if item]
+            return []
+
         clauses: list[str] = []
         params: list[Any] = []
         for section in ("filter", "must"):
-            for sub in query["bool"].get(section) or []:
+            for sub in _as_list(bool_query.get(section)):
                 sql, sub_params = _translate_query(sub)
                 clauses.append(f"({sql})")
                 params.extend(sub_params)
-        should = query["bool"].get("should") or []
+        # must_not 是排除语义：早先没有这个分支，`{"bool":{"must_not":[...]}}`
+        # 会被静默翻译成 1=1，导致过滤条件失效。
+        for sub in _as_list(bool_query.get("must_not")):
+            sql, sub_params = _translate_query(sub)
+            if sql == "1=1" and not sub_params:
+                continue  # 无法翻译的条件不参与取反，否则会排除掉全部数据
+            clauses.append(f"NOT ({sql})")
+            params.extend(sub_params)
+        should = _as_list(bool_query.get("should"))
         if should:
             options, option_params = [], []
             for sub in should:
@@ -245,6 +270,9 @@ def _translate_query(query: dict[str, Any] | None) -> tuple[str, list[Any]]:
 
     if "range" in query:
         field, bounds = next(iter(query["range"].items()))
+        if not isinstance(bounds, dict):
+            # 写法非法（例如 {"range": {"timestamp": "2025-10-12"}}）时不要 500
+            return "1=1", []
         if field in TIME_FIELDS:
             column = TIME_FIELDS[field][1]
             is_time = True
@@ -663,10 +691,11 @@ class SQLiteStorage:
         doc["last_seen"] = stamp
         doc["updated_at"] = stamp
         if sample:
-            samples = doc.get("samples") or []
-            if len(samples) < 10:
-                samples.append(sample)
-            doc["samples"] = samples
+            samples = list(doc.get("samples") or [])
+            samples.append(sample)
+            # 保留最近的 10 条：追加到尾部后截尾，早先的写法满了就不再追加，
+            # 留下的是最早的一批样本，排查时看不到攻击后期的手法。
+            doc["samples"] = samples[-ALERT_SAMPLE_LIMIT:]
         values = _alert_row_values(doc)
         assignments = ",".join(f"{column} = ?" for column in ALERT_COLUMNS)
         params = [values[c] for c in ALERT_COLUMNS]

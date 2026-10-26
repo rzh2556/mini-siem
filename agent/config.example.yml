@@ -3,18 +3,36 @@
 #   SSH 认证日志: /var/log/auth.log (Debian/Ubuntu) 或 /var/log/secure (CentOS/RHEL)
 #   Nginx 日志:   /var/log/nginx/access.log, /var/log/nginx/error.log
 #   Apache 日志:  /var/log/apache2/access.log, /var/log/httpd/access_log
+#
+# 单实例说明：Agent 启动时会在状态目录（默认 agent/state/）创建 agent.lock 并加锁，
+# 同一台机器上只允许一个实例运行。第二个实例会直接报错退出（退出码 3），
+# 因此不会出现两个 Agent 重复上报、互相覆盖 agent_state.json 游标的问题。
+# 若进程异常退出但锁仍被判定占用，先确认没有残留进程，再删除 agent.lock 重试。
 
 server:
   # 服务端地址（Docker 部署默认前端端口 80，也可直连后端 8000）
+  # 注意：除 localhost/127.0.0.1 外，用 http:// 会以明文传输 AGENT_TOKEN，
+  # 启动时会打印醒目警告；跨主机请改用 https:// 或走内网/SSH 隧道。
   url: http://127.0.0.1:8000
-  # 与服务端 .env 中 AGENT_TOKEN 保持一致
-  token: change-me-agent-token
+  # 与服务端 .env 中 AGENT_TOKEN 保持一致（必须是强随机值，不要用 change-me 之类的占位符）：
+  #   openssl rand -hex 32
+  token: ""
   # 采集主机名，留空则使用系统主机名
   host: ""
-  # 采集间隔（秒）
+  # 采集间隔（秒）；这是基础间隔，单个源连续失败时按源独立指数退避（上限 300 秒）
   interval: 5
   # 单次上报最大条数
   batch_size: 500
+  # 单个日志文件单轮最多读取的字节数（默认 8 MB）。
+  # 防止停机数日后一次把整个文件读进内存（行、偏移、上报负载三份数据同时驻留）。
+  # 读满即停，剩余内容留到下一轮；单行本身超过该值会被丢弃并告警（极端兜底）。
+  max_bytes_per_round: 8388608
+  # 单个 Windows 事件频道单轮最多拉取的事件数（默认 2000）。
+  # 积压超过一页时会分页回溯，不会重复上报；首次运行只取「当前最新记录」作为
+  # 起点、不回补历史，避免把整份 Security 日志一次性灌进服务端。
+  max_events_per_round: 2000
+  # 上报 HTTP 超时（秒，默认 30，允许 5~120）。内网延迟高可调大，公网不稳可调小。
+  timeout_seconds: 30
 
 sources:
   # ---------------- Linux 示例 ----------------

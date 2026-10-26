@@ -1,6 +1,8 @@
 """Elasticsearch 存储层：负责索引模板初始化、日志/告警的写入与检索。"""
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
 from datetime import datetime, timezone
 from typing import Any
@@ -8,6 +10,14 @@ from typing import Any
 from elasticsearch import AsyncElasticsearch, NotFoundError
 
 logger = logging.getLogger(__name__)
+
+# bulk 分块：单次请求最多 BULK_CHUNK_DOCS 条文档或约 BULK_CHUNK_BYTES 字节，
+# 避免一次性提交超过 ES 的 http.max_content_length（默认 100MB）导致整批失败
+BULK_CHUNK_DOCS = 500
+BULK_CHUNK_BYTES = 5 * 1024 * 1024
+
+# from + size 的上限：ES 默认 index.max_result_window = 10000，超过会直接报错
+MAX_FROM = 10000
 
 # 日志索引 mapping：字符串统一使用 keyword 便于聚合，正文类字段使用 text
 LOG_MAPPING: dict[str, Any] = {
@@ -81,6 +91,39 @@ ALERT_MAPPING: dict[str, Any] = {
 }
 
 
+def _stable_doc_id(index_name: str, doc: dict[str, Any]) -> str:
+    """为日志文档生成确定性 `_id`，让超时重试覆盖同一文档而不是重复写一条。
+
+    优先使用文档自带的 `id` / `_id`；没有时用「索引名 + event_id + 时间 + 主机 + message」
+    做 sha1（取前 32 位）。同一篇文档重试会得到同一个 `_id`，ES 按覆盖写入；
+    只有完全相同的事件才会被合并，不同事件仍各自独立。
+    """
+    existing = doc.get("id") or doc.get("_id")
+    if existing not in (None, ""):
+        return str(existing)
+    seed: list[str] = [index_name]
+    for key in ("event_id", "@timestamp", "timestamp", "host", "message"):
+        value = doc.get(key)
+        if value not in (None, ""):
+            seed.append(f"{key}={value}")
+    if len(seed) == 1:  # 没有任何可识别字段时退回整篇文档内容
+        seed.append(json.dumps(doc, ensure_ascii=False, sort_keys=True, default=str))
+    return hashlib.sha1("|".join(seed).encode("utf-8")).hexdigest()[:32]
+
+
+def _doc_size(doc: dict[str, Any]) -> int:
+    """粗略估算单条文档序列化后的大小（用于按字节数分块）。"""
+    try:
+        return len(json.dumps(doc, ensure_ascii=False, default=str).encode("utf-8")) + 64
+    except (TypeError, ValueError):
+        return len(str(doc)) + 64
+
+
+def _bulk_action(index_name: str, doc: dict[str, Any]) -> dict[str, Any]:
+    """构造 bulk 的 action 行：带上确定性 `_id`，文档正文保持 es_doc() 原样。"""
+    return {"index": {"_index": index_name, "_id": _stable_doc_id(index_name, doc)}}
+
+
 class ESStorage:
     """Elasticsearch 异步客户端封装。"""
 
@@ -150,18 +193,90 @@ class ESStorage:
     # ---------------- 写入 ----------------
 
     async def bulk_index_logs(self, docs: list[tuple[str, dict[str, Any]]]) -> int:
-        """批量写入日志文档，参数为 (索引名, 文档) 列表，返回成功条数。"""
+        """批量写入日志文档，参数为 (索引名, 文档) 列表，返回**真正成功**的条数。
+
+        - 每个文档都带确定性 `_id`（见 `_stable_doc_id`）：`retry_on_timeout=True` 时
+          超时重试会覆盖同一文档，不会写出重复日志；
+        - 按 `BULK_CHUNK_DOCS` / `BULK_CHUNK_BYTES` 分块提交，避免单次请求超过 ES 的
+          `http.max_content_length`（默认 100MB）导致整批失败；
+        - 失败条目不再计入返回值，只按错误类型汇总打一条 warning，避免逐条刷屏。
+        """
         if not docs:
             return 0
-        operations: list[dict[str, Any]] = []
-        for index_name, doc in docs:
-            operations.append({"index": {"_index": index_name}})
-            operations.append(doc)
+        total = len(docs)
+        succeeded = 0
+        failed = 0
+        error_counts: dict[str, int] = {}
+        pos = 0
+        while pos < total:
+            operations: list[dict[str, Any]] = []
+            chunk_docs = 0
+            chunk_bytes = 0
+            while pos < total:
+                index_name, doc = docs[pos]
+                size = _doc_size(doc)
+                # 先判断再放入：单个超大文档仍然独占一块提交，不会被静默丢弃
+                if chunk_docs and (
+                    chunk_docs >= BULK_CHUNK_DOCS or chunk_bytes + size > BULK_CHUNK_BYTES
+                ):
+                    break
+                operations.append(_bulk_action(index_name, doc))
+                operations.append(doc)
+                chunk_docs += 1
+                chunk_bytes += size
+                pos += 1
+            ok, errors = await self._bulk_chunk(operations)
+            succeeded += ok
+            for kind, count in errors.items():
+                error_counts[kind] = error_counts.get(kind, 0) + count
+                failed += count
+        if failed:
+            summary = ", ".join(
+                f"{kind}×{count}"
+                for kind, count in sorted(error_counts.items(), key=lambda kv: -kv[1])
+            )
+            logger.warning(
+                "批量写入部分失败：成功 %s 条 / 失败 %s 条（共 %s 条），错误类型汇总: %s",
+                succeeded,
+                failed,
+                total,
+                summary,
+            )
+        return succeeded
+
+    async def _bulk_chunk(
+        self, operations: list[dict[str, Any]]
+    ) -> tuple[int, dict[str, int]]:
+        """提交一块 bulk 操作，返回 (成功条数, {错误类型: 条数})。"""
+        if not operations:
+            return 0, {}
         resp = await self.client.bulk(operations=operations)
-        if resp.get("errors"):
-            failed = sum(1 for item in resp["items"] if item.get("index", {}).get("error"))
-            logger.warning("批量写入存在 %s 条失败记录", failed)
-        return len(docs)
+        items = resp.get("items") or []
+        succeeded = 0
+        errors: dict[str, int] = {}
+        for item in items:
+            result: dict[str, Any] = {}
+            if isinstance(item, dict):
+                # item 形如 {"index": {...}}（写失败时也可能是 create/update）
+                for value in item.values():
+                    if isinstance(value, dict):
+                        result = value
+                        break
+            error = result.get("error")
+            if error:
+                kind = error.get("type") if isinstance(error, dict) else error
+                kind = str(kind or "unknown")[:80]
+                errors[kind] = errors.get(kind, 0) + 1
+            else:
+                succeeded += 1
+        if not items:
+            # 响应里没有 items（理论上不该发生）：有 errors 标记就按全失败上报，否则按全成功
+            count = len(operations) // 2
+            if resp.get("errors"):
+                errors["unknown"] = count
+            else:
+                succeeded = count
+        return succeeded, errors
 
     # ---------------- 上传批次与删除 ----------------
 
@@ -320,10 +435,20 @@ class ESStorage:
         aggs: dict[str, Any] | None = None,
         source: list[str] | None = None,
     ) -> dict[str, Any]:
-        """通用检索，返回原始 ES 响应。"""
+        """通用检索，返回原始 ES 响应。
+
+        `from + size` 超过 `MAX_FROM` 时直接抛 ValueError：ES 的
+        `index.max_result_window` 默认就是 10000，超了只会得到一个 400 错误，
+        不如提前给出「请缩小时间范围」的可读提示。
+        """
+        offset = max(0, (page - 1) * size)
+        if offset + size > MAX_FROM:
+            raise ValueError(
+                f"分页过深（from + size = {offset + size} > {MAX_FROM}），请缩小时间范围或改用导出"
+            )
         body: dict[str, Any] = {
             "query": query or {"match_all": {}},
-            "from": max(0, (page - 1) * size),
+            "from": offset,
             "size": size,
             "track_total_hits": True,
         }

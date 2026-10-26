@@ -8,7 +8,7 @@ from collections import deque
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 
-from app.api.utils import require_admin
+from app.api.utils import require_login
 from app.models.schemas import ChangePasswordRequest, LoginRequest, LoginResponse
 from app.state import state
 
@@ -111,21 +111,36 @@ async def login(payload: LoginRequest, request: Request) -> LoginResponse:
 
 
 @router.get("/me", summary="当前登录用户")
-async def me(username: str = Depends(require_admin)) -> dict[str, object]:
+async def me(username: str = Depends(require_login)) -> dict[str, object]:
     """返回当前登录用户名（前端用于校验令牌是否仍然有效）。"""
-    return {"username": username}
+    assert state.system is not None
+    return {
+        "username": username,
+        "must_change_password": state.system.must_change_password(username),
+    }
 
 
 @router.post("/change-password", summary="修改当前账号密码")
 async def change_password(
-    payload: ChangePasswordRequest, username: str = Depends(require_admin)
-) -> dict[str, str]:
-    """凭旧密码设置新密码，成功后旧令牌仍有效，可用新密码重新登录。"""
+    payload: ChangePasswordRequest, username: str = Depends(require_login)
+) -> dict[str, object]:
+    """凭旧密码设置新密码，返回新的登录令牌。
+
+    改密会递增账号的令牌版本，此前签发的 JWT 全部立即失效（改密的常见动机正是令牌泄露）。
+    为了不让当前这把会话被自己踢下线，这里直接把新令牌返回给前端。
+    """
     _validate_new_password(payload.new_password)
     if payload.old_password == payload.new_password:
         raise HTTPException(status_code=400, detail="新密码不能与旧密码相同")
     assert state.system is not None
     if not state.system.change_password(username, payload.old_password, payload.new_password):
         raise HTTPException(status_code=400, detail="原密码不正确")
-    logger.info("管理员 %s 已修改登录密码", username)
-    return {"message": "密码修改成功"}
+    token, expires_at = state.system.issue_token(username)
+    logger.info("管理员 %s 已修改登录密码，旧令牌已失效", username)
+    return {
+        "message": "密码修改成功",
+        "access_token": token,
+        "expires_at": expires_at,
+        "username": username,
+        "must_change_password": False,
+    }

@@ -12,7 +12,7 @@ Agent / 上传 → 归一化解析 → 规则引擎 → 告警聚合降噪 → S
 | --- | --- |
 | 采集 | Agent 增量读日志文件（支持轮转、断点续采）、Windows 事件日志（pywin32）、`curl` 推送、页面上传文本日志与 `.evtx` |
 | 解析 | Nginx / Apache 访问与错误日志、SSH 认证、Syslog（RFC3164/5424）、Windows 事件 XML / EVTX → 统一字段 |
-| 检测 | YAML 规则：正则 / 等值 / 包含 / 数值、`all_of` + `any_of`、时间窗；`match`、`threshold`、`first_seen` 三类；内置 26 条，支持后台可视化增删改与 Sigma 导入 |
+| 检测 | YAML 规则：正则 / 等值 / 包含 / 数值、`all_of` + `any_of`、时间窗；`match`、`threshold`、`first_seen` 三类；内置 27 条，支持后台可视化增删改与 Sigma 导入 |
 | 降噪 | 阈值滑动窗口、冷却合并、IP 白名单、内网源抑制、最低等级过滤、样本留存 |
 | 告警治理 | 状态流转、批量处置、按批次删除日志、一键封禁源 IP |
 | 自动封禁 | 自动探测 firewalld / ufw / nftables / iptables / Windows 防火墙，按等级与时长封禁并到期解封；默认关闭 + 演练模式 |
@@ -67,7 +67,11 @@ cd /opt/mini-siem/backend && ../venv/bin/python reset_admin.py
 ## Docker 部署
 
 ```bash
-cp .env.example .env          # 修改 AGENT_TOKEN，可选设 ADMIN_PASSWORD
+cp .env.example .env
+# 必填：AGENT_TOKEN 与 JWT_SECRET（compose 里带 :? 校验，留空直接拒绝启动）
+#   AGENT_TOKEN=$(openssl rand -hex 32)
+#   JWT_SECRET=$(openssl rand -hex 32)
+# 可选：ADMIN_PASSWORD、BACKEND_PORT（后端只绑 127.0.0.1，默认 8000）
 docker compose up -d --build  # 默认 SQLite，不启动 ES
 ```
 
@@ -75,10 +79,13 @@ docker compose up -d --build  # 默认 SQLite，不启动 ES
 
 | 地址 | 说明 |
 | --- | --- |
-| `http://<IP>/` | 控制台（Docker，nginx 80） |
-| `http://<IP>:8000/` | 控制台（裸机） |
-| `http://<IP>:8000/docs` | Swagger API 文档 |
+| `http://<IP>/` | 控制台（Docker，nginx 80，上传上限 200MB；可用 `FRONTEND_PORT` 改端口） |
+| `http://<IP>:8000/` | 控制台 / API（裸机部署） |
+| `http://127.0.0.1:8000/` | 后端 API（Docker 只绑回环；远程 Agent 走 nginx 的 `/api` 反代） |
+| `http://127.0.0.1:8000/docs` | Swagger API 文档 |
 | `http://127.0.0.1:9200` | Elasticsearch（仅本机，es profile） |
+
+容器内已限制：`cap_drop: ALL` + 仅保留 `NET_ADMIN`（自动封禁需要）、`no-new-privileges`、后端 512MB / 前端 128MB / ES 2GB 内存上限、json-file 日志轮转（10MB × 3）。
 
 ## 采集 Agent
 
@@ -97,9 +104,12 @@ cd /opt/siem-agent && cp config.example.yml config.yml
 ```yaml
 server:
   url: http://127.0.0.1:8000    # 裸机默认 8000；改过端口写 :新端口
-  token: <AGENT_TOKEN>          # 取自 /opt/mini-siem/.env
-  interval: 5                   # 采集间隔（秒）
+  token: <AGENT_TOKEN>          # 取自 /opt/mini-siem/.env，留空会直接拒绝启动
+  interval: 5                   # 采集间隔（秒），失败时按来源指数退避（上限 300s）
   batch_size: 500               # 单次上报上限
+  timeout_seconds: 30           # 单次上报超时（5~120）
+  max_bytes_per_round: 8388608  # 单轮最多读取字节数，防止日志暴涨时一次性吃满内存
+  max_events_per_round: 2000    # Windows 事件单轮上限
 sources:
   - name: linux-ssh-auth
     enabled: true
@@ -110,6 +120,8 @@ sources:
     source_type: nginx
     path: /var/log/nginx/access.log
 ```
+
+> Agent 同一台主机只允许一个实例：启动时会在 `state/agent.lock` 上抢单实例锁，抢不到直接退出（退出码 3）。读到换行不完整的半行会留到下一轮，不会上报截断数据；单行超过读取预算时整行丢弃并在状态里记 `skip`。
 
 ```bash
 # 试跑一轮。与 SIEM 同机时用后端 venv 的 Python（已含 PyYAML）；
@@ -221,21 +233,41 @@ suppression:
 | `SQLITE_PATH` / `SYSTEM_DB_PATH` | `data/siem.db` / `data/system.db` | 日志库 / 账号与后台配置库 |
 | `FRONTEND_DIST` | 空 | 非空且存在时由后端托管前端 |
 | `ES_URL` / `ES_RETENTION_DAYS` | `http://elasticsearch:9200` / `30` | ES 地址 / 日志保留天数（两种后端都生效） |
-| `AGENT_TOKEN` | `change-me-agent-token` | 采集令牌，必须修改，可在后台轮换 |
+| `AGENT_TOKEN` | 空（示例文件）/ `change-me-agent-token`（代码默认） | 采集令牌；**留空或仍是占位值时 ingest 接口一律 503**，Docker 部署为空直接拒绝启动 |
 | `AGENT_INGEST_ENABLED` | `true` | 关闭后 ingest 接口返回 403，仅保留手动上传 |
 | `API_TOKEN` | 空 | 第三方调用用的静态 Bearer 令牌 |
 | `ADMIN_USERNAME` / `ADMIN_PASSWORD` | `admin` / 空 | 留空则随机生成并打印一次 |
-| `JWT_SECRET` / `TOKEN_EXPIRE_HOURS` | 空 / `12` | 留空则首次启动生成并持久化 |
+| `JWT_SECRET` / `TOKEN_EXPIRE_HOURS` | 空 / `12` | 留空则首次启动生成并持久化（Docker 部署必须显式设置）；改密会使已签发令牌立即失效 |
 | `GEOIP_DB_PATH` / `GEOIP_ONLINE_FALLBACK` | 空 / `true` | 离线库路径 / 无库时是否在线解析 |
 | `ALERT_COOLDOWN` / `MIN_ALERT_SEVERITY` | `300` / `low` | 合并窗口 / 最低告警等级 |
 | `IP_WHITELIST` / `IGNORE_INTERNAL_SRC` | `127.0.0.1,::1` / `false` | 精确 IP 白名单 / 忽略内网源 |
 | `MAX_UPLOAD_MB` / `MAX_UPLOAD_LINES` | `200` / `200000` | 上传大小 / 条数上限 |
-| `CORS_ORIGINS` / `LOCAL_TIMEZONE` / `LOG_LEVEL` | `*` / `Asia/Shanghai` / `INFO` | 首次部署建议改为控制台实际地址 |
+| `CORS_ORIGINS` / `LOCAL_TIMEZONE` / `LOG_LEVEL` | `http://localhost:8080` / `Asia/Shanghai` / `INFO` | 首次部署请改成控制台实际地址；不要用 `*` |
+| `SIEM_GEOIP_ALLOWED_HOSTS` | 空 | 允许在线解析访问的内网主机（逗号分隔），见下文「在线 GeoIP 的内网白名单」 |
 
 降噪、GeoIP、日志级别、上传限制等多数参数也可在「系统设置」页修改，保存即热生效；`CORS_ORIGINS`、`GEOIP_DB_PATH` 等启动项需重启。配置文件位置：裸机 `/opt/mini-siem/.env`，Docker 项目根目录 `.env`。
 
 **改端口**：裸机重跑 `sudo SERVICE_PORT=9000 bash deploy/install.sh`；Docker 改 `.env` 的 `BACKEND_PORT` / `FRONTEND_PORT` 后 `docker compose up -d`。
 **换存储**：切换 `STORAGE_BACKEND` 后重启即可，历史数据不迁移。
+
+## 界面
+
+控制台是「Aurora Glass」风格的单页应用：左侧玻璃岛导航、顶栏状态胶囊、卡片浮起与图表渐变。外观不是写死的——顶栏右侧的 **外观与配色** 按钮（调色板图标）打开右侧抽屉，可以实时预览并切换：
+
+| 设置 | 说明 |
+| --- | --- |
+| 预设 | `星云`（暮紫，默认）、`极光`（青碧）、`熔岩`（赤铜）、`曜石`（石墨流金）、`日光`（浅色瓷白）；切换立即生效，无需刷新 |
+| 主色 | 10 个推荐色 + 取色器自定义任意颜色；只改主色时强调色按色环自动配比，不会撞色 |
+| 背景纹理 | 极光 / 网格 / 纯净三档，控制背景光斑与网格线 |
+| 恢复默认 | 抽屉右上角的刷新图标，回到「星云 + 极光」 |
+
+选择保存在浏览器 `localStorage`（键 `siem.theme.v2`），只影响当前浏览器；服务端与其它用户不受影响。所有颜色都会先过一遍 WCAG 对比度校验（正文 ≥4.5:1、主色按钮文字按主色明暗自动选深墨或白），换任何配色都不会出现看不清的灰字。
+
+告警中心：
+
+- 表头 **关联次数 / 首次发现 / 最近发现** 三列可点击排序，升序 ↔ 降序 ↔ 恢复默认三态循环；排序走服务端（`GET /api/v1/alerts?sort=count|first_seen|last_seen&order=asc|desc`），**跨页也保持顺序**，不是只排当前页。
+- 行内操作是三个图标按钮（查看详情 / 标记已处理 / 关闭），悬停提示在按钮正上方，不会遮挡；也可以直接点整行进详情。
+- 表格上方会显示当前排序，便于确认列表口径。
 
 ## 日常运维
 
@@ -292,6 +324,41 @@ scripts/           # generate_demo_logs.py
 docker-compose.yml
 ```
 
+## 加固与性能（v1.6）
+
+| 领域 | 变更 | 影响 |
+| --- | --- | --- |
+| 正则安全 | 单条正则上限 512 字符，拒绝 `(a+)+` 这类嵌套量词；编译失败只停用该规则 | 防止恶意 / 复杂正则把事件循环卡死（ReDoS） |
+| Sigma 导入 | 条件展开后的合取项上限 16，超出直接报错「过于复杂」 | 复杂规则不再可能展开成 2^N 项吃光内存 |
+| 在线 GeoIP | 拒绝内网 / 环回 / 保留地址，密钥打码，限流加锁，缓存改 LRU | 堵住「改配置读云元数据」的 SSRF 通道 |
+| 会话 | 改密后此前的 JWT 立即失效；首登未改密时除改密接口外一律 403 | 令牌泄露后改密才真正有效，而不是再撑 12 小时 |
+| 入库吞吐 | GeoIP 去重后并发 8；规则匹配移出事件循环；按 1000 条分片写库 | 大批量上传不再阻塞其它请求（500 个源 IP 的 2000 条日志：2.5s → 0.69s） |
+| ES 写入 | bulk 按 500 条 / 5MB 分块，逐条检查错误并按类型汇总告警；文档 `_id` 确定性生成 | 部分失败不再被当成全部成功；重复投递 / 重试变为幂等覆盖 |
+| 解析 | 支持文本上传的 Windows 事件 XML；SSH PAM 长行由二次方降为线性；`...Z` 时间按 UTC 解析 | 4625 类规则对文本 XML 也能命中；16KB 畸形行 742ms → 0.37ms；UTC 日志不再偏 8 小时 |
+| EVTX | 达到 `MAX_UPLOAD_LINES` 立即停止读取，响应回传 `truncated` | 大文件不再空转解析整份，用户能看出「被截断」而非「解析失败」 |
+| 前端 | 路由懒加载、搜索防抖、详情请求序号守卫、改密后自动换新令牌 | 登录页不再下载 echarts/leaflet；快速切换告警不会被旧响应覆盖 |
+
+### 在线 GeoIP 的内网白名单
+
+在线解析默认**拒绝**解析到内网 / 环回 / 保留地址的主机（包括 `169.254.169.254` 这类云元数据端点），后台的「测试解析」同样受此限制，以免它变成读取云元数据的通道。若确实要连内网自建的 GeoIP 服务，只能在服务端 `.env` 里显式放行：
+
+```bash
+SIEM_GEOIP_ALLOWED_HOSTS=geoip.corp.local,10.0.0.9
+```
+
+该变量只能通过部署端环境变量设置，后台界面写不进去，普通管理员无法借此绕过校验。
+
+### 令牌与改密
+
+登录令牌里带账号的「令牌版本号」。修改密码会让版本号 +1，此前签发的所有 JWT 立刻失效，所以改密接口会直接返回新令牌，避免把当前会话自己踢下线。同一账号在其它浏览器 / 脚本里的旧令牌需要重新登录。首次登录（使用启动日志里打印的随机密码）时，除 `/auth/me` 与改密接口外，所有接口都返回 403，必须先在页面上改密——这一条由服务端强制，绕不过去。
+
+### 已知限制
+
+- `starlette 0.38.6`（`fastapi 0.115.0` 的依赖）受 CVE-2024-47874（multipart 表单内存消耗）与 CVE-2025-54121 影响。修复需要 `fastapi>=0.115.3`，离线环境请在联网机器上 `pip download` 后同步升级。
+- AI 密钥以明文存放在 `data/system.db`，接口只回掩码；建议 `data/` 目录权限收紧到 700。
+- 前端令牌存在 `localStorage`（改 httpOnly Cookie 需要后端增加 CSRF 防护，暂未改）。
+- 新主题用到 CSS `color-mix()` 与 `:focus-visible`，需要 Chrome/Edge 111+、Safari 16.2+、Firefox 113+；更旧的浏览器会退化成半透明底色，不影响功能。
+
 ## 常见问题
 
 **日志进不来 / 检索为空**：先用 `curl 127.0.0.1:8000/api/v1/health` 确认 `storage:true`；再看 Agent 是否报 `Permission denied`（日志文件不可读）或 `Connection refused`（端口 / 地址错）。历史日志不会自动补采，需用 `/ingest/raw` 或页面导入，且只能查到保留期内的数据。
@@ -306,16 +373,26 @@ docker-compose.yml
 
 **ES 起不来**：确认 `vm.max_map_count=262144`、内存 ≥ 4G，或调小 `ES_HEAP`，也可改回 SQLite。
 
-**时间不对**：服务时区 `TZ=Asia/Shanghai`，前端按浏览器时区展示；被采集主机时区需与 `LOCAL_TIMEZONE` 一致，否则时段规则会误判。
+**时间不对**：服务时区 `TZ=Asia/Shanghai`，前端按浏览器时区展示；被采集主机时区需与 `LOCAL_TIMEZONE` 一致，否则时段规则会误判。带 `Z` 结尾的 ISO 时间按 UTC 解析，会被正确换算成本地时间。
 
-**版本号**：`1.1.0+a1b2c3d`，发版号 + git 短哈希（有未提交改动带 `.dirty`），可用 `APP_VERSION` 覆盖。
+**导入 Sigma 报「条件组合展开后达 N 条规则，过于复杂」**：该规则的条件展开成析取范式后超过 16 项，继续展开会占满内存（2^20 项约 400MB）。请把它的 `condition` 拆成多条规则，或简化 `and`/`or` 组合。
+
+**在线解析提示「地址不安全」**：目标主机只解析到内网 / 回环 / 保留地址，属于有意拦截（防 SSRF）。确认要用内网自建服务时，在服务端 `.env` 设置 `SIEM_GEOIP_ALLOWED_HOSTS` 后重启。
+
+**改完密码其它设备掉线**：这是预期行为。改密会作废此前签发的所有 JWT，其它浏览器或脚本需用新密码重新登录。
+
+**上传 EVTX 只入库了一部分**：文件事件数超过 `MAX_UPLOAD_LINES` 时会在上限处停止读取，响应里的 `truncated` 为 `true`。调大该上限或按时间切片导出后分次上传。
+
+**版本号**：`1.6.0+a1b2c3d`，发版号 + git 短哈希（有未提交改动带 `.dirty`），可用 `APP_VERSION` 覆盖。
 
 ## 安全与卸载
 
-1. 首次登录立即改密；修改 `AGENT_TOKEN`；仅在需要时设 `API_TOKEN`。
-2. 生产环境前置 HTTPS 或仅内网 / VPN 暴露；ES 端口保持 `127.0.0.1`。
+1. 首次登录立即改密（服务端会强制）；修改 `AGENT_TOKEN`；仅在需要时设 `API_TOKEN`。
+2. 生产环境前置 HTTPS 或仅内网 / VPN 暴露；ES 端口保持 `127.0.0.1`；把 `CORS_ORIGINS` 改成控制台的实际地址。
 3. Agent 上报走内网或专用通道；关注磁盘水位（`siem.db-wal`）。
 4. 开启自动封禁前先演练，确认不会误封合作方 / CDN 出口 IP。
+5. 收紧 `data/` 权限（`chmod 700`）：AI 密钥、JWT 密钥都在这里，AI 密钥为明文存储。
+6. 升级 `fastapi` 以修掉 starlette 已知 CVE（见「加固与性能 → 已知限制」）。
 
 ```bash
 # 裸机
