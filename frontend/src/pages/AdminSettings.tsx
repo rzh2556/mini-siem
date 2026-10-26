@@ -25,6 +25,7 @@ import {
   message,
 } from 'antd';
 import { ReloadOutlined, SaveOutlined } from '@ant-design/icons';
+import { SEVERITY_OPTIONS } from '../api/constants';
 import AISettingsCard from '../components/AISettingsCard';
 import FirewallSettingsCard from '../components/FirewallSettingsCard';
 import GeoSettingsCard from '../components/GeoSettingsCard';
@@ -37,14 +38,6 @@ import {
   saveSettings,
 } from '../api/endpoints';
 import type { EditableSettings, ReadOnlySettings, SystemInfo } from '../api/types';
-
-/** 最小告警等级选项 */
-const SEVERITY_OPTIONS = [
-  { label: '严重 critical', value: 'critical' },
-  { label: '高危 high', value: 'high' },
-  { label: '中危 medium', value: 'medium' },
-  { label: '低危 low', value: 'low' },
-];
 
 /** 日志级别选项 */
 const LOG_LEVEL_OPTIONS = ['DEBUG', 'INFO', 'WARNING', 'ERROR', 'CRITICAL'].map((value) => ({
@@ -152,7 +145,13 @@ export default function AdminSettings() {
 
   /** 保存运行参数：只提交真正改动过的字段 */
   const handleSave = async () => {
-    await form.validateFields();
+    // 校验失败会 reject（不是异常业务错误），必须自己接住，否则变成 unhandled rejection
+    try {
+      await form.validateFields();
+    } catch {
+      message.warning('请检查表单中标记为红字的必填项');
+      return;
+    }
     const values = form.getFieldsValue(true) as EditableSettings;
     const baseline = baselineRef.current;
     const payload: Partial<EditableSettings> = {};

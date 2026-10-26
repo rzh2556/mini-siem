@@ -22,6 +22,7 @@ import {
   QuestionCircleOutlined,
 } from '@ant-design/icons';
 import type { ColumnsType } from 'antd/es/table';
+import { SEVERITY_MENU_ITEMS } from '../api/constants';
 import {
   fetchRules,
   reloadRules,
@@ -41,14 +42,6 @@ const TYPE_LABELS: Record<RuleType, string> = {
   threshold: '阈值统计',
   first_seen: '首次出现',
 };
-
-/** 严重等级下拉菜单项（key 与后端 severity 取值一致） */
-const SEVERITY_OPTIONS = [
-  { key: 'critical', label: '严重' },
-  { key: 'high', label: '高危' },
-  { key: 'medium', label: '中危' },
-  { key: 'low', label: '低危' },
-];
 
 /** 把规则阈值配置转成中文描述 */
 function thresholdText(rule: Rule): string {
@@ -205,7 +198,7 @@ export default function Rules() {
         <Dropdown
           trigger={['click']}
           menu={{
-            items: SEVERITY_OPTIONS,
+            items: SEVERITY_MENU_ITEMS,
             selectable: true,
             selectedKeys: [severity],
             onClick: ({ key }) => handleChangeSeverity(record, key as Severity),

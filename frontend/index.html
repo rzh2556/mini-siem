@@ -3,22 +3,53 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <meta name="theme-color" content="#070b11" />
-    <meta name="color-scheme" content="dark" />
+    <meta name="theme-color" content="#0b0810" />
+    <meta name="color-scheme" content="dark light" />
     <meta name="description" content="Mini SIEM：日志采集、规则检测、告警降噪与攻击地图一体的轻量安全运营控制台" />
     <link
       rel="icon"
-      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0' stop-color='%233f8cff'/%3E%3Cstop offset='1' stop-color='%2322d3ee'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='32' height='32' rx='9' fill='url(%23g)'/%3E%3Cpath d='M16 7l7 3v6.2c0 4.3-2.9 7.4-7 8.8-4.1-1.4-7-4.5-7-8.8V10l7-3z' fill='%23071018'/%3E%3Cpath d='M12.6 15.8l2.4 2.4 4.4-4.6' fill='none' stroke='%2322d3ee' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E"
+      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0' stop-color='%23a78bfa'/%3E%3Cstop offset='1' stop-color='%23f472b6'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='32' height='32' rx='9' fill='url(%23g)'/%3E%3Cpath d='M16 7l7 3v6.2c0 4.3-2.9 7.4-7 8.8-4.1-1.4-7-4.5-7-8.8V10l7-3z' fill='%23150f1d'/%3E%3Cpath d='M12.6 15.8l2.4 2.4 4.4-4.6' fill='none' stroke='%23fbbf24' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E"
     />
     <title>Mini SIEM 威胁检测平台</title>
     <style>
-      /* 首屏避免白屏闪烁 */
+      /* 首屏避免白屏闪烁；具体颜色由下面的脚本按用户配色覆盖 */
       html,
       body {
         margin: 0;
-        background-color: #070b11;
+        background-color: #0b0810;
       }
     </style>
+    <script>
+      /* 在 CSS 与打包产物加载前，先按 localStorage 里的配色铺底色，
+         避免「深色主题用户看到一帧白屏」或「浅色主题用户看到一帧深色」。 */
+      (function () {
+        var SURFACES = {
+          nebula: ['#0b0810', 'dark'],
+          aurora: ['#08100e', 'dark'],
+          ember: ['#100b08', 'dark'],
+          obsidian: ['#0d0c0b', 'dark'],
+          daylight: ['#f9f7f4', 'light'],
+        };
+        var base = SURFACES.nebula;
+        try {
+          var raw = window.localStorage.getItem('siem.theme.v2');
+          var saved = raw ? JSON.parse(raw) : null;
+          if (saved && SURFACES[saved.presetId]) {
+            base = SURFACES[saved.presetId];
+          }
+        } catch (error) {
+          /* 隐私模式或数据损坏：用默认底色 */
+        }
+        var root = document.documentElement;
+        root.dataset.mode = base[1];
+        root.style.colorScheme = base[1];
+        root.style.backgroundColor = base[0];
+        var meta = document.querySelector('meta[name="theme-color"]');
+        if (meta) {
+          meta.setAttribute('content', base[0]);
+        }
+      })();
+    </script>
   </head>
   <body>
     <div id="root"></div>

@@ -41,6 +41,8 @@ client.interceptors.request.use((config) => {
 
 // 401 提示做去抖，避免自动刷新时反复弹窗
 let unauthorizedNotifiedAt = 0;
+// 「仍用初始密码」的 403 同样去抖：首屏会并发多个请求，全部弹一遍只会刷屏
+let mustChangeNotifiedAt = 0;
 
 /** 从错误对象中提取后端返回的 detail 文本 */
 function extractDetail(error: AxiosError<{ detail?: unknown }>): string {
@@ -76,7 +78,17 @@ client.interceptors.response.use(
           window.location.assign(`/login?redirect=${redirect}`);
         }
       }
-    } else if (status !== 404 || error.response?.data) {
+    } else if (status === 403 && extractDetail(error).includes('初始密码')) {
+      // 后端对「仍用初始密码」的账号统一返回 403，登录页会强制改密，
+      // 这里是绕过登录页时的兜底：不弹生硬的权限错误，而是直接告诉用户怎么解除限制
+      const now = Date.now();
+      if (now - mustChangeNotifiedAt > 5000) {
+        mustChangeNotifiedAt = now;
+        message.warning('当前账号仍在使用初始密码，请点击右上角用户名 →「修改密码」完成修改');
+      }
+    } else if (status !== 404) {
+      // 404 多为「资源已被删除/路径不存在」，相关页面自己会展示空态或跳转，
+      // 再弹一次全局提示只会重复打扰；其它状态码仍需把后端 detail 透出来
       message.error(extractDetail(error));
     }
     return Promise.reject(error);

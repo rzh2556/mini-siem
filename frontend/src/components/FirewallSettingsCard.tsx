@@ -31,6 +31,7 @@ import {
   SafetyCertificateOutlined,
   ThunderboltOutlined,
 } from '@ant-design/icons';
+import { SEVERITY_OPTIONS } from '../api/constants';
 import {
   banIp,
   detectFirewall,
@@ -47,13 +48,6 @@ import type {
   Rule,
   Severity,
 } from '../api/types';
-
-const SEVERITY_OPTIONS: { value: Severity; label: string }[] = [
-  { value: 'critical', label: '严重（critical）' },
-  { value: 'high', label: '高危（high）' },
-  { value: 'medium', label: '中危（medium）' },
-  { value: 'low', label: '低危（low）' },
-];
 
 const PROVIDER_OPTIONS = [
   { value: 'auto', label: '自动选择（推荐）' },
@@ -150,7 +144,14 @@ export default function FirewallSettingsCard() {
 
   /** 保存封禁策略 */
   const handleSave = async () => {
-    const values = await form.validateFields();
+    // 校验失败是 reject 而非业务错误，单独接住并给提示，避免 unhandled rejection
+    let values: FirewallFormValues;
+    try {
+      values = await form.validateFields();
+    } catch {
+      message.warning('请检查表单中标记为红字的必填项');
+      return;
+    }
     setSaving(true);
     try {
       const result = await saveFirewall({

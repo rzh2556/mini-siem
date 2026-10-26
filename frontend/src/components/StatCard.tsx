@@ -2,7 +2,6 @@
 import type { ReactNode } from 'react';
 import { Card } from 'antd';
 import { formatNumber } from '../utils/format';
-import { PALETTE } from '../theme';
 
 /** 指标卡属性 */
 interface StatCardProps {
@@ -36,9 +35,7 @@ export default function StatCard({ title, value, icon, color, hint }: StatCardPr
         </div>
         <div className="stat-card__content">
           <div className="stat-card__title">{title}</div>
-          <div className="stat-card__value" style={{ color: PALETTE.text }}>
-            {formatNumber(value)}
-          </div>
+          <div className="stat-card__value">{formatNumber(value)}</div>
           {hint ? <div className="stat-card__hint">{hint}</div> : null}
         </div>
       </div>

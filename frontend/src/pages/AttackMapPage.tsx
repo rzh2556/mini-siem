@@ -1,18 +1,12 @@
 /** 攻击地图页面：世界地图打点展示攻击来源，右侧面板可点击定位到地图。 */
 import { useCallback, useEffect, useState } from 'react';
 import { Card, Col, List, Row, Segmented, Spin, Tag, Typography } from 'antd';
+import { ATTACK_MAP_RANGE_OPTIONS } from '../api/constants';
 import { fetchGeo } from '../api/endpoints';
 import type { GeoAttacker } from '../api/types';
 import AttackMap from '../components/AttackMap';
 import SeverityTag from '../components/SeverityTag';
 import { formatNumber, formatTime } from '../utils/format';
-
-/** 可选时间范围 */
-const RANGE_OPTIONS = [
-  { label: '最近 24 小时', value: 24 },
-  { label: '最近 72 小时', value: 72 },
-  { label: '最近 7 天', value: 168 },
-];
 
 /** 渲染攻击地图页面。 */
 export default function AttackMapPage() {
@@ -62,7 +56,11 @@ export default function AttackMapPage() {
           </div>
         </div>
         <div className="page-toolbar">
-          <Segmented value={hours} options={RANGE_OPTIONS} onChange={(value) => setHours(Number(value))} />
+          <Segmented
+            value={hours}
+            options={ATTACK_MAP_RANGE_OPTIONS}
+            onChange={(value) => setHours(Number(value))}
+          />
         </div>
       </div>
 

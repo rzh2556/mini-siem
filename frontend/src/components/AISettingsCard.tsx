@@ -88,7 +88,14 @@ export default function AISettingsCard() {
 
   /** 保存 AI 配置：只提交发生变化且非空的字段，避免把掩码当成密钥写回 */
   const handleSave = async () => {
-    const values = await form.validateFields();
+    let values: AIFormValues;
+    try {
+      values = await form.validateFields();
+    } catch {
+      // 校验失败是 reject 而非业务错误，单独接住并给提示，避免 unhandled rejection
+      message.warning('请检查表单中标记为红字的必填项');
+      return;
+    }
     const payload: Record<string, unknown> = {
       enabled: values.enabled,
       provider: values.provider,

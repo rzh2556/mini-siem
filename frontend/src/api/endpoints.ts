@@ -12,13 +12,13 @@ import type {
   AlertFirewallState,
   AlertQuery,
   AlertStatus,
-  AttackersResponse,
+  ChangePasswordRequest,
+  ChangePasswordResponse,
   CurrentUser,
   DeleteResult,
   EditableSettings,
   FirewallBanRequest,
   FirewallBanResponse,
-  FirewallBansResponse,
   FirewallConfig,
   FirewallDetectResponse,
   FirewallResponse,
@@ -86,14 +86,6 @@ export async function fetchTimeline(hours: number, interval: string): Promise<Ti
 export async function fetchGeo(hours: number, limit?: number): Promise<GeoResponse> {
   const { data } = await client.get<GeoResponse>('/stats/geo', {
     params: cleanParams({ hours, limit }),
-  });
-  return data;
-}
-
-/** 攻击源排行榜：返回攻击次数排名与命中规则、被攻击主机。 */
-export async function fetchAttackers(hours: number, limit = 20): Promise<AttackersResponse> {
-  const { data } = await client.get<AttackersResponse>('/stats/attackers', {
-    params: { hours, limit },
   });
   return data;
 }
@@ -244,12 +236,14 @@ export async function fetchMe(): Promise<CurrentUser> {
   return data;
 }
 
-/** 修改当前账号密码。 */
-export async function changePassword(payload: {
-  old_password: string;
-  new_password: string;
-}): Promise<{ message: string }> {
-  const { data } = await client.post<{ message: string }>('/auth/change-password', payload);
+/**
+ * 修改当前账号密码。
+ * 后端会在改密后作废旧令牌，因此响应里必须带回新 token 供调用方落盘。
+ */
+export async function changePassword(
+  payload: ChangePasswordRequest,
+): Promise<ChangePasswordResponse> {
+  const { data } = await client.post<ChangePasswordResponse>('/auth/change-password', payload);
   return data;
 }
 
@@ -380,12 +374,6 @@ export async function fetchAlertAnalysis(alertId: string): Promise<AIAnalysisHis
   return data;
 }
 
-/** 删除某条告警的全部 AI 研判记录。 */
-export async function deleteAlertAnalysis(alertId: string): Promise<DeleteResult> {
-  const { data } = await client.delete<DeleteResult>(`/alerts/${alertId}/analysis`);
-  return data;
-}
-
 // ---------------------------------------------------------------- 防火墙封禁
 
 /** 获取防火墙封禁策略、本机探测结果与当前封禁记录。 */
@@ -408,14 +396,6 @@ export async function saveFirewall(
 /** 强制重新探测本机可用的防火墙实现。 */
 export async function detectFirewall(): Promise<FirewallDetectResponse> {
   const { data } = await client.post<FirewallDetectResponse>('/admin/firewall/detect');
-  return data;
-}
-
-/** 查询生效中的封禁与历史记录。 */
-export async function fetchFirewallBans(limit = 100): Promise<FirewallBansResponse> {
-  const { data } = await client.get<FirewallBansResponse>('/admin/firewall/bans', {
-    params: { limit },
-  });
   return data;
 }
 

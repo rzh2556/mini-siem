@@ -1,5 +1,5 @@
 /** 告警中心页面：按条件筛选告警，支持详情查看、状态流转与批量关闭。 */
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import {
   Button,
@@ -13,34 +13,20 @@ import {
   Space,
   Table,
   Tag,
+  Tooltip,
   Typography,
   message,
 } from 'antd';
+import type { TableProps } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
 import type { Key } from 'react';
+import { CheckCircleOutlined, CloseSquareOutlined, EyeOutlined } from '@ant-design/icons';
+import { SEVERITY_OPTIONS, TIME_RANGE_OPTIONS } from '../api/constants';
 import { bulkUpdateAlerts, fetchAlertDetail, fetchAlerts, updateAlert } from '../api/endpoints';
-import type { Alert, AlertQuery } from '../api/types';
+import type { Alert, AlertQuery, AlertSortField } from '../api/types';
 import AlertDetailDrawer, { STATUS_COLORS, STATUS_LABELS } from '../components/AlertDetailDrawer';
 import SeverityTag from '../components/SeverityTag';
 import { formatTime } from '../utils/format';
-
-/** 可选时间范围（相对时间由后端解析） */
-const TIME_RANGES = [
-  { label: '不限时间', value: '' },
-  { label: '最近 1 小时', value: '1h' },
-  { label: '最近 6 小时', value: '6h' },
-  { label: '最近 24 小时', value: '24h' },
-  { label: '最近 7 天', value: '7d' },
-  { label: '最近 30 天', value: '30d' },
-];
-
-/** 严重等级下拉选项 */
-const SEVERITY_OPTIONS = [
-  { label: '严重', value: 'critical' },
-  { label: '高危', value: 'high' },
-  { label: '中危', value: 'medium' },
-  { label: '低危', value: 'low' },
-];
 
 /** 状态下拉选项 */
 const STATUS_OPTIONS = [
@@ -49,11 +35,23 @@ const STATUS_OPTIONS = [
   { label: '已关闭', value: 'closed' },
 ];
 
+/** 排序字段的展示名（用于表格上方的排序提示） */
+const SORT_LABELS: Record<AlertSortField, string> = {
+  last_seen: '最近发现',
+  first_seen: '首次发现',
+  count: '关联次数',
+};
+
 /** 渲染告警中心页面。 */
 export default function Alerts() {
   const navigate = useNavigate();
   const [form] = Form.useForm<AlertQuery>();
-  const [query, setQuery] = useState<AlertQuery>({ page: 1, size: 20 });
+  const [query, setQuery] = useState<AlertQuery>({
+    page: 1,
+    size: 20,
+    sort: 'last_seen',
+    order: 'desc',
+  });
   const [items, setItems] = useState<Alert[]>([]);
   const [total, setTotal] = useState(0);
   const [loading, setLoading] = useState(false);
@@ -61,6 +59,8 @@ export default function Alerts() {
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [detail, setDetail] = useState<Alert | null>(null);
   const [detailLoading, setDetailLoading] = useState(false);
+  // 详情请求序号：先点 A 再点 B 时，A 的迟到响应不允许覆盖 B 的内容
+  const detailRequestSeq = useRef(0);
 
   /** 按当前条件加载告警列表 */
   const load = useCallback(async () => {
@@ -80,29 +80,86 @@ export default function Alerts() {
     load();
   }, [load]);
 
-  /** 提交筛选条件，重置到第一页 */
+  /** 提交筛选条件，重置到第一页（保留当前排序方式） */
   const handleSearch = (values: AlertQuery) => {
-    setQuery({ ...values, page: 1, size: query.size ?? 20 });
+    setQuery((prev) => ({
+      ...values,
+      page: 1,
+      size: prev.size ?? 20,
+      sort: prev.sort ?? 'last_seen',
+      order: prev.order ?? 'desc',
+    }));
   };
 
-  /** 重置筛选条件 */
+  /** 重置筛选条件（排序也回到默认的「最近发现」倒序） */
   const handleReset = () => {
     form.resetFields();
-    setQuery({ page: 1, size: query.size ?? 20 });
+    setQuery({ page: 1, size: 20, sort: 'last_seen', order: 'desc' });
+  };
+
+  /**
+   * 表头排序：交给后端执行，保证跨页有序。
+   * 前端排序只能排当前这一页，翻页后顺序就乱了。
+   */
+  const handleTableChange: TableProps<Alert>['onChange'] = (_pagination, _filters, sorter, extra) => {
+    if (extra.action !== 'sort' || Array.isArray(sorter)) {
+      return;
+    }
+    const field = sorter.columnKey as AlertSortField | undefined;
+    if (!sorter.order || !field) {
+      // 第三次点击取消排序，回到默认
+      setQuery((prev) => ({ ...prev, page: 1, sort: 'last_seen', order: 'desc' }));
+      return;
+    }
+    setQuery((prev) => ({
+      ...prev,
+      page: 1,
+      sort: field,
+      order: sorter.order === 'ascend' ? 'asc' : 'desc',
+    }));
+  };
+
+  /** 某一列当前的排序态（受控，保证图标与后端顺序一致） */
+  const sortOrderOf = (field: AlertSortField) => {
+    if (query.sort !== field) {
+      return null;
+    }
+    return query.order === 'asc' ? ('ascend' as const) : ('descend' as const);
   };
 
   /** 打开告警详情抽屉，并拉取最新详情数据 */
   const openDetail = (record: Alert) => {
     setDetail(record);
     setDrawerOpen(true);
+    // 先自增序号作废在途请求：即使这次不发新请求，旧响应也不能再写 state
+    const seq = detailRequestSeq.current + 1;
+    detailRequestSeq.current = seq;
+    // 列表数据里可能已带 detail，但详情接口会补齐分析字段，所以仍要请求
     if (!record.id) {
+      setDetailLoading(false);
       return;
     }
     setDetailLoading(true);
     fetchAlertDetail(record.id)
-      .then((data) => setDetail(data))
+      .then((data) => {
+        // 只有最新一次请求的响应才允许写 state，否则会串数据
+        if (detailRequestSeq.current === seq) {
+          setDetail(data);
+        }
+      })
       .catch(() => undefined)
-      .finally(() => setDetailLoading(false));
+      .finally(() => {
+        if (detailRequestSeq.current === seq) {
+          setDetailLoading(false);
+        }
+      });
+  };
+
+  /** 关闭详情抽屉；同时作废在途请求，避免已关闭的抽屉再被异步结果写回 */
+  const closeDetail = () => {
+    detailRequestSeq.current += 1;
+    setDrawerOpen(false);
+    setDetailLoading(false);
   };
 
   /** 单条告警状态变更 */
@@ -173,11 +230,19 @@ export default function Alerts() {
       title: '源 IP',
       dataIndex: 'src_ip',
       key: 'src_ip',
-      width: 160,
+      width: 170,
       render: (_value, record) =>
         record.src_ip ? (
           <Space size={4}>
-            <Button type="link" size="small" style={{ padding: 0 }} onClick={() => gotoLogs(record.src_ip as string)}>
+            <Button
+              type="link"
+              size="small"
+              style={{ padding: 0 }}
+              onClick={(event) => {
+                event.stopPropagation();
+                gotoLogs(record.src_ip as string);
+              }}
+            >
               {record.src_ip}
             </Button>
             {record.geo?.country_code ? <Tag color="blue">{record.geo.country_code}</Tag> : null}
@@ -197,21 +262,28 @@ export default function Alerts() {
       title: '关联次数',
       dataIndex: 'count',
       key: 'count',
-      width: 96,
-      sorter: (a, b) => a.count - b.count,
+      width: 110,
+      align: 'right',
+      // 服务端排序：跨页也保持有序
+      sorter: true,
+      sortOrder: sortOrderOf('count'),
     },
     {
       title: '首次发现',
       dataIndex: 'first_seen',
       key: 'first_seen',
-      width: 170,
+      width: 175,
+      sorter: true,
+      sortOrder: sortOrderOf('first_seen'),
       render: (value: string) => formatTime(value),
     },
     {
       title: '最近发现',
       dataIndex: 'last_seen',
       key: 'last_seen',
-      width: 170,
+      width: 175,
+      sorter: true,
+      sortOrder: sortOrderOf('last_seen'),
       render: (value: string) => formatTime(value),
     },
     {
@@ -226,32 +298,54 @@ export default function Alerts() {
     {
       title: '操作',
       key: 'action',
-      width: 210,
+      width: 128,
       fixed: 'right',
+      // 操作区不再用文字按钮：三个字挤在固定列里，一旦有浮层就会挡住点击
       render: (_value, record) => (
-        <Space size={4}>
-          <Button type="link" size="small" onClick={() => openDetail(record)}>
-            详情
-          </Button>
-          <Button
-            type="link"
-            size="small"
-            disabled={record.status !== 'open'}
-            onClick={() => changeStatus(record, 'acknowledged')}
-          >
-            已处理
-          </Button>
+        <div className="row-actions">
+          <Tooltip title="查看详情" placement="top">
+            <Button
+              type="text"
+              size="small"
+              aria-label="查看详情"
+              icon={<EyeOutlined />}
+              onClick={(event) => {
+                event.stopPropagation();
+                openDetail(record);
+              }}
+            />
+          </Tooltip>
+          <Tooltip title="标记为已处理" placement="top">
+            <Button
+              type="text"
+              size="small"
+              aria-label="标记为已处理"
+              icon={<CheckCircleOutlined />}
+              disabled={record.status !== 'open'}
+              onClick={(event) => {
+                event.stopPropagation();
+                changeStatus(record, 'acknowledged');
+              }}
+            />
+          </Tooltip>
           <Popconfirm
             title="确认关闭该告警？"
             okText="关闭"
             cancelText="取消"
             onConfirm={() => changeStatus(record, 'closed')}
           >
-            <Button type="link" size="small" disabled={record.status === 'closed'}>
-              关闭
-            </Button>
+            <Tooltip title="关闭告警" placement="top">
+              <Button
+                type="text"
+                size="small"
+                aria-label="关闭告警"
+                icon={<CloseSquareOutlined />}
+                disabled={record.status === 'closed'}
+                onClick={(event) => event.stopPropagation()}
+              />
+            </Tooltip>
           </Popconfirm>
-        </Space>
+        </div>
       ),
     },
   ];
@@ -301,7 +395,7 @@ export default function Alerts() {
             </Col>
             <Col xs={12} md={4}>
               <Form.Item name="from" label="时间范围">
-                <Select options={TIME_RANGES} placeholder="不限时间" />
+                <Select options={TIME_RANGE_OPTIONS} placeholder="不限时间" />
               </Form.Item>
             </Col>
             <Col xs={24} md={8}>
@@ -324,14 +418,37 @@ export default function Alerts() {
       </Card>
 
       <Card>
+        <div className="table-toolbar">
+          <span className="sort-bar">
+            <span className="sort-bar__label">排序</span>
+            <Typography.Text type="secondary">
+              {SORT_LABELS[(query.sort as AlertSortField) ?? 'last_seen']}
+              {query.order === 'asc' ? ' 正序' : ' 倒序'}
+            </Typography.Text>
+          </span>
+          <span className="table-toolbar__hint">点击表头可切换排序，再次点击恢复默认</span>
+        </div>
+
         <Table<Alert>
           rowKey={(record) => record.id ?? `${record.rule_id}-${record.group_key}-${record.last_seen}`}
           size="small"
           loading={loading}
           columns={columns}
           dataSource={items}
-          scroll={{ x: 1600 }}
+          scroll={{ x: 1520 }}
           locale={{ emptyText: '暂无符合条件的告警' }}
+          onChange={handleTableChange}
+          // 整行可点开详情；勾选框、链接、操作按钮上的点击已在各自的 handler 里拦掉
+          onRow={(record) => ({
+            className: 'alert-row',
+            onClick: (event) => {
+              const target = event.target as HTMLElement;
+              if (target.closest('button, a, input, label, .ant-checkbox-wrapper, .ant-popover')) {
+                return;
+              }
+              openDetail(record);
+            },
+          })}
           rowSelection={{
             selectedRowKeys: selectedKeys,
             onChange: (keys) => setSelectedKeys(keys),
@@ -351,7 +468,7 @@ export default function Alerts() {
         open={drawerOpen}
         alert={detail}
         loading={detailLoading}
-        onClose={() => setDrawerOpen(false)}
+        onClose={closeDetail}
         onUpdated={load}
       />
     </div>

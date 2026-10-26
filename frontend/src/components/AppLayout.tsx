@@ -7,6 +7,7 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import type { ReactNode } from 'react';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
 import {
+  Alert,
   Avatar,
   Badge,
   Button,
@@ -20,6 +21,7 @@ import {
 } from 'antd';
 import {
   AlertOutlined,
+  BgColorsOutlined,
   DashboardOutlined,
   FileSearchOutlined,
   GlobalOutlined,
@@ -33,9 +35,11 @@ import {
   SlidersOutlined,
   UserOutlined,
 } from '@ant-design/icons';
-import { fetchHealth, fetchMe } from '../api/endpoints';
+import { fetchHealth } from '../api/endpoints';
 import { clearToken } from '../api/client';
 import ChangePasswordModal from './ChangePasswordModal';
+import ThemeStudio from './ThemeStudio';
+import { useAuthUser } from './RequireAuth';
 import type { HealthResponse } from '../api/types';
 
 /** 导航项定义：key 即路由路径 */
@@ -98,10 +102,17 @@ export default function AppLayout({ children }: AppLayoutProps) {
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [health, setHealth] = useState<HealthResponse | null>(null);
   const [healthFailed, setHealthFailed] = useState(false);
-  const [username, setUsername] = useState('');
-  const [passwordOpen, setPasswordOpen] = useState(false);
+  // 用户名与是否需要改密均由 RequireAuth 统一拉取一次，这里只读取，不再单独请求 /auth/me
+  const authUser = useAuthUser();
+  const username = authUser?.username ?? '';
+  const [mustChangePassword, setMustChangePassword] = useState(
+    authUser?.mustChangePassword ?? false,
+  );
+  const [passwordOpen, setPasswordOpen] = useState(authUser?.mustChangePassword ?? false);
+  // 外观面板：配色、主色与背景纹理都在里面调
+  const [themeOpen, setThemeOpen] = useState(false);
 
-  /** 拉取后端健康状态与当前登录用户 */
+  /** 拉取后端健康状态 */
   const loadHealth = useCallback(() => {
     fetchHealth()
       .then((data) => {
@@ -112,12 +123,9 @@ export default function AppLayout({ children }: AppLayoutProps) {
         setHealth(null);
         setHealthFailed(true);
       });
-    fetchMe()
-      .then((user) => setUsername(user.username))
-      .catch(() => undefined);
   }, []);
 
-  // 每 30 秒轮询一次健康状态，组件卸载时清除定时器
+  // 每 30 秒刷新后端健康状态（顶栏指示灯需要保持新鲜）；登录态失效交给 401 拦截器处理
   useEffect(() => {
     loadHealth();
     const timer = window.setInterval(loadHealth, 30000);
@@ -284,6 +292,17 @@ export default function AppLayout({ children }: AppLayoutProps) {
               </span>
             </Tooltip>
 
+            <Tooltip title="外观与配色">
+              <button
+                type="button"
+                className="app-topbar__icon-btn"
+                aria-label="外观与配色"
+                onClick={() => setThemeOpen(true)}
+              >
+                <BgColorsOutlined />
+              </button>
+            </Tooltip>
+
             <Dropdown menu={userMenu} placement="bottomRight" trigger={['click']}>
               <button type="button" className="app-user" aria-label="账号菜单">
                 <Avatar size={28} className="app-user__avatar" icon={<UserOutlined />} />
@@ -294,6 +313,21 @@ export default function AppLayout({ children }: AppLayoutProps) {
         </Layout.Header>
 
         <Layout.Content className="app-content">
+          {mustChangePassword ? (
+            // 只在「绕过登录页强制改密」的情况下出现（例如令牌是改密前签发的），属于兜底提示
+            <Alert
+              type="warning"
+              showIcon
+              style={{ marginBottom: 12 }}
+              message="当前账号仍在使用初始密码"
+              description="除修改密码外的接口都会被后端拒绝，请先完成改密。"
+              action={
+                <Button size="small" type="primary" onClick={() => setPasswordOpen(true)}>
+                  立即修改
+                </Button>
+              }
+            />
+          ) : null}
           <div className="app-content__inner">{children}</div>
         </Layout.Content>
       </Layout>
@@ -312,7 +346,13 @@ export default function AppLayout({ children }: AppLayoutProps) {
         {navMenu}
       </Drawer>
 
-      <ChangePasswordModal open={passwordOpen} onClose={() => setPasswordOpen(false)} />
+      <ThemeStudio open={themeOpen} onClose={() => setThemeOpen(false)} />
+
+      <ChangePasswordModal
+        open={passwordOpen}
+        onClose={() => setPasswordOpen(false)}
+        onChanged={() => setMustChangePassword(false)}
+      />
     </Layout>
   );
 }

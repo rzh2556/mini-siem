@@ -3,6 +3,7 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Card, Col, Empty, Row, Segmented, Table, Tag } from 'antd';
 import { AlertOutlined, BugOutlined, FileTextOutlined, ThunderboltOutlined } from '@ant-design/icons';
 import ReactECharts from 'echarts-for-react';
+import { graphic } from 'echarts';
 import type { EChartsOption } from 'echarts';
 import type { ColumnsType } from 'antd/es/table';
 import dayjs from 'dayjs';
@@ -15,20 +16,12 @@ import type {
   TimelineResponse,
   TopSrcIp,
 } from '../api/types';
+import { DASHBOARD_RANGE_OPTIONS, SEVERITY_LABELS } from '../api/constants';
 import AttackMap from '../components/AttackMap';
-import SeverityTag, { SEVERITY_COLORS, SEVERITY_LABELS } from '../components/SeverityTag';
+import SeverityTag from '../components/SeverityTag';
 import StatCard from '../components/StatCard';
 import { formatNumber } from '../utils/format';
-import { CHART, PALETTE } from '../theme';
-
-/** 可选统计时间范围 */
-const RANGE_OPTIONS = [
-  { label: '最近 1 小时', value: 1 },
-  { label: '最近 6 小时', value: 6 },
-  { label: '最近 24 小时', value: 24 },
-  { label: '最近 7 天', value: 168 },
-  { label: '最近 30 天', value: 720 },
-];
+import { useTheme } from '../theme';
 
 /** 时间范围对应的趋势图分桶间隔（与后端允许的 interval 取值保持一致） */
 const INTERVAL_BY_HOURS: Record<number, string> = {
@@ -37,15 +30,6 @@ const INTERVAL_BY_HOURS: Record<number, string> = {
   24: '1h',
   168: '6h',
   720: '1d',
-};
-
-/** 图表坐标轴与分割线配色（统一取自主题调色板） */
-const AXIS_COLOR = CHART.axis;
-const SPLIT_COLOR = CHART.split;
-const TOOLTIP_STYLE = {
-  backgroundColor: CHART.tooltipBg,
-  borderColor: CHART.tooltipBorder,
-  textStyle: { color: PALETTE.text },
 };
 
 /** 自动刷新间隔（毫秒） */
@@ -58,6 +42,8 @@ export default function Dashboard() {
   const [timeline, setTimeline] = useState<TimelineResponse | null>(null);
   const [geo, setGeo] = useState<GeoAttacker[]>([]);
   const [loading, setLoading] = useState(true);
+  // 图表配色来自当前主题（canvas 拿不到 CSS 变量，只能取真实色值）
+  const { chart, palette } = useTheme();
 
   /** 加载总览、趋势与地图数据，错误提示由 axios 拦截器统一处理 */
   const load = useCallback(async () => {
@@ -92,33 +78,50 @@ export default function Dashboard() {
   const topSrcIps = overview?.top_src_ips ?? [];
   const hosts = overview?.hosts ?? [];
 
+  /** 坐标轴、分割线与浮层的统一样式 */
+  const axisStyle = useMemo(
+    () => ({
+      axis: { color: chart.axis },
+      split: { color: chart.split },
+      tooltip: {
+        backgroundColor: chart.tooltipBg,
+        borderColor: chart.tooltipBorder,
+        borderWidth: 1,
+        padding: [8, 12],
+        textStyle: { color: chart.text, fontSize: 12 },
+        extraCssText: 'border-radius:10px;backdrop-filter:blur(6px);',
+      },
+    }),
+    [chart],
+  );
+
   /** 日志/告警双 Y 轴趋势折线图配置 */
   const timelineOption: EChartsOption = useMemo(
     () => ({
       backgroundColor: 'transparent',
-      tooltip: { trigger: 'axis', ...TOOLTIP_STYLE },
-      legend: { data: ['日志量', '告警量'], textStyle: { color: AXIS_COLOR }, top: 0 },
+      tooltip: { trigger: 'axis', ...axisStyle.tooltip },
+      legend: { data: ['日志量', '告警量'], textStyle: { color: axisStyle.axis.color }, top: 0 },
       grid: { left: 60, right: 60, top: 42, bottom: 46 },
       xAxis: {
         type: 'category',
         boundaryGap: false,
         data: points.map((point) => dayjs(point.time).format('MM-DD HH:mm')),
-        axisLine: { lineStyle: { color: SPLIT_COLOR } },
-        axisLabel: { color: AXIS_COLOR, hideOverlap: true },
+        axisLine: { lineStyle: { color: axisStyle.split.color } },
+        axisLabel: { color: axisStyle.axis.color, hideOverlap: true },
       },
       yAxis: [
         {
           type: 'value',
           name: '日志',
-          nameTextStyle: { color: AXIS_COLOR },
-          axisLabel: { color: AXIS_COLOR },
-          splitLine: { lineStyle: { color: SPLIT_COLOR } },
+          nameTextStyle: { color: axisStyle.axis.color },
+          axisLabel: { color: axisStyle.axis.color },
+          splitLine: { lineStyle: { color: axisStyle.split.color } },
         },
         {
           type: 'value',
           name: '告警',
-          nameTextStyle: { color: AXIS_COLOR },
-          axisLabel: { color: AXIS_COLOR },
+          nameTextStyle: { color: axisStyle.axis.color },
+          axisLabel: { color: axisStyle.axis.color },
           splitLine: { show: false },
         },
       ],
@@ -129,9 +132,22 @@ export default function Dashboard() {
           smooth: true,
           showSymbol: false,
           data: points.map((point) => point.logs),
-          itemStyle: { color: CHART.primary },
-          lineStyle: { width: 2, shadowBlur: 12, shadowColor: 'rgba(63,140,255,0.35)' },
-          areaStyle: { color: 'rgba(63,140,255,0.16)' },
+          itemStyle: { color: chart.primary },
+          lineStyle: {
+            width: 2.4,
+            shadowBlur: 14,
+            shadowColor: chart.areaTop,
+            color: new graphic.LinearGradient(0, 0, 1, 0, [
+              { offset: 0, color: chart.primary },
+              { offset: 1, color: chart.accent },
+            ]),
+          },
+          areaStyle: {
+            color: new graphic.LinearGradient(0, 0, 0, 1, [
+              { offset: 0, color: chart.areaTop },
+              { offset: 1, color: chart.areaBottom },
+            ]),
+          },
         },
         {
           name: '告警量',
@@ -140,12 +156,12 @@ export default function Dashboard() {
           showSymbol: false,
           yAxisIndex: 1,
           data: points.map((point) => point.alerts),
-          itemStyle: { color: CHART.severity.high },
-          lineStyle: { width: 2 },
+          itemStyle: { color: chart.severity.high },
+          lineStyle: { width: 2, type: 'dashed' },
         },
       ],
     }),
-    [points],
+    [points, axisStyle, chart],
   );
 
   /** 告警等级分布环形图配置 */
@@ -153,73 +169,80 @@ export default function Dashboard() {
     const severities: Severity[] = ['critical', 'high', 'medium', 'low'];
     return {
       backgroundColor: 'transparent',
-      tooltip: { trigger: 'item', ...TOOLTIP_STYLE },
-      legend: { bottom: 0, textStyle: { color: AXIS_COLOR } },
+      tooltip: { trigger: 'item', ...axisStyle.tooltip },
+      legend: { bottom: 0, textStyle: { color: axisStyle.axis.color } },
       series: [
         {
           type: 'pie',
           radius: ['46%', '70%'],
           center: ['50%', '45%'],
-          itemStyle: { borderColor: CHART.card, borderWidth: 2 },
-          label: { color: PALETTE.textSecondary, formatter: '{b}: {c}' },
+          itemStyle: { borderColor: chart.cardBg, borderWidth: 2 },
+          label: { color: chart.textSecondary, formatter: '{b}: {c}' },
           data: severities.map((level) => ({
             name: SEVERITY_LABELS[level],
             value: distribution ? distribution[level] : 0,
-            itemStyle: { color: SEVERITY_COLORS[level] },
+            itemStyle: { color: chart.severity[level] },
           })),
         },
       ],
     };
-  }, [distribution]);
+  }, [distribution, axisStyle, chart]);
 
   /** TOP 触发规则横向柱状图配置（倒序使第一名显示在顶部） */
   const ruleOption: EChartsOption = useMemo(() => {
     const ordered = [...topRules].reverse();
     return {
       backgroundColor: 'transparent',
-      tooltip: { trigger: 'axis', axisPointer: { type: 'shadow' }, ...TOOLTIP_STYLE },
+      tooltip: { trigger: 'axis', axisPointer: { type: 'shadow' }, ...axisStyle.tooltip },
       grid: { left: 8, right: 40, top: 16, bottom: 16, containLabel: true },
       xAxis: {
         type: 'value',
-        axisLabel: { color: AXIS_COLOR },
-        splitLine: { lineStyle: { color: SPLIT_COLOR } },
+        axisLabel: { color: axisStyle.axis.color },
+        splitLine: { lineStyle: { color: axisStyle.split.color } },
       },
       yAxis: {
         type: 'category',
         data: ordered.map((rule) => rule.name),
-        axisLabel: { color: AXIS_COLOR },
-        axisLine: { lineStyle: { color: SPLIT_COLOR } },
+        axisLabel: { color: axisStyle.axis.color },
+        axisLine: { lineStyle: { color: axisStyle.split.color } },
       },
       series: [
         {
           type: 'bar',
           barWidth: 14,
           data: ordered.map((rule) => rule.count),
-          itemStyle: { color: CHART.cyan, borderRadius: [0, 4, 4, 0] },
-          label: { show: true, position: 'right', color: AXIS_COLOR },
+          itemStyle: {
+            borderRadius: [0, 6, 6, 0],
+            color: new graphic.LinearGradient(1, 0, 0, 0, [
+              { offset: 0, color: chart.accent },
+              { offset: 1, color: chart.primary },
+            ]),
+          },
+          label: { show: true, position: 'right', color: axisStyle.axis.color },
         },
       ],
     };
-  }, [topRules]);
+  }, [topRules, axisStyle, chart]);
 
   /** 日志来源类型分布饼图配置 */
   const sourceOption: EChartsOption = useMemo(
     () => ({
       backgroundColor: 'transparent',
-      tooltip: { trigger: 'item', ...TOOLTIP_STYLE },
-      legend: { bottom: 0, textStyle: { color: AXIS_COLOR } },
+      color: chart.series,
+      tooltip: { trigger: 'item', ...axisStyle.tooltip },
+      legend: { bottom: 0, textStyle: { color: axisStyle.axis.color } },
       series: [
         {
           type: 'pie',
           radius: '68%',
           center: ['50%', '44%'],
-          itemStyle: { borderColor: CHART.card, borderWidth: 2 },
-          label: { color: PALETTE.textSecondary, formatter: '{b}: {c}' },
+          itemStyle: { borderColor: chart.cardBg, borderWidth: 2 },
+          label: { color: chart.textSecondary, formatter: '{b}: {c}' },
           data: sourceTypes.map((item) => ({ name: item.name, value: item.count })),
         },
       ],
     }),
-    [sourceTypes],
+    [sourceTypes, axisStyle, chart],
   );
 
   /** TOP 攻击源 IP 表格列定义 */
@@ -276,21 +299,19 @@ export default function Dashboard() {
   const hasSeverityData = Object.values(severityDistribution).some((value) => value > 0);
   const alertsTotal = overview?.alerts_total ?? 0;
   const openAlerts = overview?.open_alerts ?? 0;
-  const rangeLabel = RANGE_OPTIONS.find((item) => item.value === hours)?.label ?? '';
+  const rangeLabel = DASHBOARD_RANGE_OPTIONS.find((item) => item.value === hours)?.label ?? '';
 
   return (
     <div>
       <div className="page-header">
         <div>
           <h2 className="page-title">安全态势总览</h2>
-          <div className="page-subtitle">
-            统计范围：{rangeLabel} · 每 30 秒自动刷新
-          </div>
+          <div className="page-subtitle">统计范围：{rangeLabel} · 每 30 秒自动刷新</div>
         </div>
         <div className="page-toolbar">
           <Segmented
             value={hours}
-            options={RANGE_OPTIONS}
+            options={DASHBOARD_RANGE_OPTIONS}
             onChange={(value) => setHours(Number(value))}
           />
         </div>
@@ -302,7 +323,7 @@ export default function Dashboard() {
             title="日志总量"
             value={overview?.logs_total ?? 0}
             icon={<FileTextOutlined />}
-            color={PALETTE.primary}
+            color={palette.primary}
             hint={`统计范围：${rangeLabel}`}
           />
         </Col>
@@ -311,7 +332,7 @@ export default function Dashboard() {
             title="告警总量"
             value={alertsTotal}
             icon={<AlertOutlined />}
-            color={PALETTE.cyan}
+            color={palette.accent}
             hint={`未处理 ${formatNumber(openAlerts)} 条`}
           />
         </Col>
@@ -320,7 +341,7 @@ export default function Dashboard() {
             title="未处理告警"
             value={openAlerts}
             icon={<BugOutlined />}
-            color={PALETTE.warning}
+            color={palette.warning}
             hint={
               alertsTotal > 0
                 ? `占全部告警 ${((openAlerts / alertsTotal) * 100).toFixed(1)}%`
@@ -333,7 +354,7 @@ export default function Dashboard() {
             title="严重告警数"
             value={seriousAlerts}
             icon={<ThunderboltOutlined />}
-            color={PALETTE.danger}
+            color={palette.danger}
             hint={`严重 ${severityDistribution.critical} · 高危 ${severityDistribution.high}`}
           />
         </Col>
@@ -342,6 +363,7 @@ export default function Dashboard() {
       <Row gutter={[16, 16]} style={{ marginTop: 16 }}>
         <Col xs={24} xl={16}>
           <Card
+            className="card-lift"
             title={<span className="card-title">日志与告警时间趋势</span>}
             loading={loading && !overview}
           >
@@ -355,6 +377,7 @@ export default function Dashboard() {
         </Col>
         <Col xs={24} xl={8}>
           <Card
+            className="card-lift"
             title={<span className="card-title">告警等级分布</span>}
             loading={loading && !overview}
           >
@@ -380,7 +403,7 @@ export default function Dashboard() {
 
       <Row gutter={[16, 16]} style={{ marginTop: 16 }}>
         <Col xs={24} xl={12}>
-          <Card title={<span className="card-title">TOP 攻击源 IP</span>}>
+          <Card className="card-lift" title={<span className="card-title">TOP 攻击源 IP</span>}>
             <Table
               rowKey="src_ip"
               size="small"
@@ -393,7 +416,7 @@ export default function Dashboard() {
           </Card>
         </Col>
         <Col xs={24} xl={12}>
-          <Card title={<span className="card-title">TOP 触发规则</span>}>
+          <Card className="card-lift" title={<span className="card-title">TOP 触发规则</span>}>
             <ReactECharts
               className="chart-block"
               style={{ height: 340 }}
@@ -406,7 +429,7 @@ export default function Dashboard() {
 
       <Row gutter={[16, 16]} style={{ marginTop: 16 }}>
         <Col xs={24} xl={12}>
-          <Card title={<span className="card-title">日志来源类型分布</span>}>
+          <Card className="card-lift" title={<span className="card-title">日志来源类型分布</span>}>
             <ReactECharts
               className="chart-block"
               style={{ height: 320 }}
@@ -416,7 +439,7 @@ export default function Dashboard() {
           </Card>
         </Col>
         <Col xs={24} xl={12}>
-          <Card title={<span className="card-title">主机 TOP 排行</span>}>
+          <Card className="card-lift" title={<span className="card-title">主机 TOP 排行</span>}>
             <Table
               rowKey="name"
               size="small"
@@ -432,7 +455,7 @@ export default function Dashboard() {
 
       <Row gutter={[16, 16]} style={{ marginTop: 16 }}>
         <Col span={24}>
-          <Card title={<span className="card-title">攻击地图</span>}>
+          <Card className="card-lift" title={<span className="card-title">攻击地图</span>}>
             <AttackMap attackers={geo} height={380} />
           </Card>
         </Col>

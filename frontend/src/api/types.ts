@@ -323,6 +323,27 @@ export interface LoginResponse {
 /** 当前登录用户 */
 export interface CurrentUser {
   username: string;
+  /** 是否仍在使用初始密码（为 true 时后端除改密外的接口一律 403） */
+  must_change_password: boolean;
+}
+
+/** 修改密码入参 */
+export interface ChangePasswordRequest {
+  old_password: string;
+  new_password: string;
+}
+
+/**
+ * 修改密码响应。
+ * 改密会递增后端的 token_version，旧 JWT 立即失效，所以响应里带回了新令牌，
+ * 前端必须落盘，否则下一次请求就会 401。
+ */
+export interface ChangePasswordResponse {
+  message: string;
+  access_token: string;
+  expires_at: string;
+  username: string;
+  must_change_password: boolean;
 }
 
 /** 后台可编辑的运行参数 */
@@ -401,6 +422,9 @@ export interface SystemInfo {
   server_time: string;
 }
 
+/** 告警列表可排序字段 */
+export type AlertSortField = 'last_seen' | 'first_seen' | 'count';
+
 /** 告警列表查询参数 */
 export interface AlertQuery {
   status?: AlertStatus | string;
@@ -414,6 +438,10 @@ export interface AlertQuery {
   to?: string;
   page?: number;
   size?: number;
+  /** 排序字段，默认按最近发生时间 */
+  sort?: AlertSortField;
+  /** 排序方向 */
+  order?: 'asc' | 'desc';
 }
 
 /** 日志文件上传后的解析结果预览条目 */

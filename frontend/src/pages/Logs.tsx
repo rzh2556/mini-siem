@@ -1,5 +1,5 @@
 /** 日志检索页面：全文检索 + 多维筛选 + 服务端分页，筛选条件与 URL 查询参数保持同步。 */
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import type { ReactNode } from 'react';
 import {
@@ -20,6 +20,7 @@ import {
   Tooltip,
 } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
+import { TIME_RANGE_OPTIONS } from '../api/constants';
 import {
   bulkDeleteLogs,
   deleteLog,
@@ -31,16 +32,6 @@ import {
 import type { LogEvent, LogFilters, LogQuery, UploadBatchItem } from '../api/types';
 import { formatTime } from '../utils/format';
 import UploadLogModal from '../components/UploadLogModal';
-
-/** 可选时间范围（相对时间由后端解析，空值代表不限时间） */
-const TIME_RANGES = [
-  { label: '不限时间', value: '' },
-  { label: '最近 1 小时', value: '1h' },
-  { label: '最近 6 小时', value: '6h' },
-  { label: '最近 24 小时', value: '24h' },
-  { label: '最近 7 天', value: '7d' },
-  { label: '最近 30 天', value: '30d' },
-];
 
 /** 默认不限时间：检索属于主动查询，默认加 24 小时窗口会导致导入历史日志后“查不到内容” */
 const DEFAULT_FROM = '';
@@ -209,7 +200,17 @@ export default function Logs() {
 
   // 搜索框与筛选表单跟随 URL 变化（例如从告警页跳转携带 src_ip 时）
   useEffect(() => {
-    setKeyword(query.q ?? '');
+    const nextKeyword = query.q ?? '';
+    if (pendingKeyword.current !== null) {
+      // 这次变更可能只是自己刚写入的防抖结果：URL 追平就不要再回填，避免打断输入
+      const isOwnWrite = nextKeyword === pendingKeyword.current;
+      pendingKeyword.current = null;
+      if (!isOwnWrite) {
+        setKeyword(nextKeyword);
+      }
+    } else {
+      setKeyword(nextKeyword);
+    }
     form.setFieldsValue({
       source_type: query.source_type,
       host: query.host,
@@ -241,13 +242,63 @@ export default function Logs() {
     [searchParams, setSearchParams],
   );
 
-  /** 提交全文检索关键字 */
+  // 关键词和筛选条件的每次击键都会改写 URL 并触发一次后端检索，连续输入时请求会成串堆积，
+  // 因此用 350ms 尾触发防抖把一次输入过程合并成一次检索
+  const debounceTimer = useRef<number | null>(null);
+  // 记录输入框最近一次写入 URL 的关键词：URL 更新有延迟，同步 effect 若直接回填会把
+  // 用户已经敲进去的新字符倒退回旧值，所以用这个值区分「自己的写入」和「外部改写」
+  const pendingKeyword = useRef<string | null>(null);
+  // 防抖窗口内可能先后改了关键词和某个筛选条件，必须把两次改动累积起来一起提交，
+  // 否则后一次调用会把前一次的 patch 覆盖掉（例如刚输入的关键词被下拉框的改动吞掉）
+  const pendingPatch = useRef<Record<string, unknown>>({});
+
+  /** 取消尚未触发的防抖检索（已累积的改动一并丢弃） */
+  const cancelDebounce = useCallback(() => {
+    if (debounceTimer.current !== null) {
+      window.clearTimeout(debounceTimer.current);
+      debounceTimer.current = null;
+    }
+    pendingPatch.current = {};
+  }, []);
+
+  /** 防抖版 applyParams：把窗口内的改动合并后只发一次检索 */
+  const applyParamsDebounced = useCallback(
+    (patch: Record<string, unknown>) => {
+      if (debounceTimer.current !== null) {
+        window.clearTimeout(debounceTimer.current);
+      }
+      pendingPatch.current = { ...pendingPatch.current, ...patch };
+      debounceTimer.current = window.setTimeout(() => {
+        debounceTimer.current = null;
+        const merged = pendingPatch.current;
+        pendingPatch.current = {};
+        applyParams(merged);
+      }, 350);
+    },
+    [applyParams],
+  );
+
+  // 卸载时清掉未触发的定时器，避免离开页面后仍去改写 URL
+  useEffect(() => cancelDebounce, [cancelDebounce]);
+
+  /** 提交全文检索关键字（回车或点搜索时立即生效，不再等待防抖） */
   const handleSearchKeyword = (value: string) => {
+    cancelDebounce();
+    pendingKeyword.current = value.trim();
     applyParams({ q: value.trim() || undefined });
+  };
+
+  /** 关键词输入：输入框立即回显，检索请求走防抖 */
+  const handleKeywordChange = (value: string) => {
+    setKeyword(value);
+    pendingKeyword.current = value.trim();
+    applyParamsDebounced({ q: value.trim() || undefined });
   };
 
   /** 重置全部检索条件 */
   const handleReset = () => {
+    cancelDebounce();
+    pendingKeyword.current = null;
     setKeyword('');
     form.resetFields();
     applyParams({
@@ -468,7 +519,7 @@ export default function Logs() {
             style={{ width: 320 }}
             placeholder="全文检索，如 failed AND ssh NOT internal"
             value={keyword}
-            onChange={(event) => setKeyword(event.target.value)}
+            onChange={(event) => handleKeywordChange(event.target.value)}
             onSearch={handleSearchKeyword}
           />
           <Button onClick={load}>刷新</Button>
@@ -480,7 +531,7 @@ export default function Logs() {
         <Form<LogFilterForm>
           form={form}
           layout="vertical"
-          onValuesChange={(_changed, allValues) => applyParams({ ...allValues })}
+          onValuesChange={(_changed, allValues) => applyParamsDebounced({ ...allValues })}
         >
           <Row gutter={12}>
             <Col xs={12} md={4}>
@@ -533,7 +584,7 @@ export default function Logs() {
             </Col>
             <Col xs={12} md={3}>
               <Form.Item name="from" label="时间范围">
-                <Select options={TIME_RANGES} />
+                <Select options={TIME_RANGE_OPTIONS} />
               </Form.Item>
             </Col>
           </Row>

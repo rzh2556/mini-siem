@@ -1,23 +1,8 @@
 /** 严重等级展示：统一的颜色与中文文案映射，供标签与图表共用。 */
 import { Tag } from 'antd';
+import { SEVERITY_LABELS } from '../api/constants';
 import type { Severity } from '../api/types';
-import { CHART } from '../theme';
-
-/** 严重等级 -> 中文文案 */
-export const SEVERITY_LABELS: Record<Severity, string> = {
-  critical: '严重',
-  high: '高危',
-  medium: '中危',
-  low: '低危',
-};
-
-/** 严重等级 -> 展示颜色（暗色背景下取更亮的色值） */
-export const SEVERITY_COLORS: Record<Severity, string> = {
-  critical: CHART.severity.critical,
-  high: CHART.severity.high,
-  medium: CHART.severity.medium,
-  low: CHART.severity.low,
-};
+import { useTheme } from '../theme';
 
 /** 严重等级权重，用于比较高低（数值越大越严重） */
 export const SEVERITY_WEIGHT: Record<Severity, number> = {
@@ -40,15 +25,18 @@ interface SeverityTagProps {
 
 /** 渲染中文严重等级标签，未知等级按原值展示。 */
 export default function SeverityTag({ severity }: SeverityTagProps) {
+  // 等级色跟随当前配色（canvas 里的图表拿不到 CSS 变量，所以色值从主题里取）
+  const { chart } = useTheme();
+
   if (severity && isSeverity(severity)) {
-    const color = SEVERITY_COLORS[severity];
+    const color = chart.severity[severity];
     return (
       <Tag
         className="severity-tag"
         style={{
           color,
-          background: `${color}1f`,
-          borderColor: `${color}59`,
+          background: `color-mix(in srgb, ${color} 13%, transparent)`,
+          borderColor: `color-mix(in srgb, ${color} 42%, transparent)`,
           marginInlineEnd: 0,
         }}
       >

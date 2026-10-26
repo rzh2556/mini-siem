@@ -1,6 +1,7 @@
 /** 修改密码弹窗：登录后用户自助修改当前账号密码。 */
 import { useState } from 'react';
 import { Form, Input, Modal, message } from 'antd';
+import { saveToken } from '../api/client';
 import { changePassword } from '../api/endpoints';
 
 /** 与后端保持一致的密码长度约束 */
@@ -9,6 +10,8 @@ const MIN_PASSWORD_LENGTH = 8;
 interface ChangePasswordModalProps {
   open: boolean;
   onClose: () => void;
+  /** 改密成功后的回调：上层可用它清掉「仍在使用初始密码」的提示 */
+  onChanged?: () => void;
 }
 
 interface FormValues {
@@ -18,27 +21,38 @@ interface FormValues {
 }
 
 /** 渲染修改密码表单弹窗。 */
-export default function ChangePasswordModal({ open, onClose }: ChangePasswordModalProps) {
+export default function ChangePasswordModal({
+  open,
+  onClose,
+  onChanged,
+}: ChangePasswordModalProps) {
   const [form] = Form.useForm<FormValues>();
   const [submitting, setSubmitting] = useState(false);
 
-  /** 提交修改：成功后关闭弹窗并清空表单。 */
+  /** 提交修改：成功后先换上新令牌，再关闭弹窗并清空表单。 */
   const handleOk = async () => {
-    const values = await form.validateFields();
+    let values: FormValues;
+    try {
+      values = await form.validateFields();
+    } catch {
+      // validateFields 校验失败是 reject 而非业务错误，不接住就会变成 unhandled rejection
+      message.warning('请检查表单中标记为红字的必填项');
+      return;
+    }
     setSubmitting(true);
     try {
-      await changePassword({
+      const result = await changePassword({
         old_password: values.oldPassword,
         new_password: values.newPassword,
       });
-      message.success('密码修改成功，下次登录请使用新密码');
+      // 后端改密会递增 token_version，旧 JWT 立即失效；不换上新令牌的话，
+      // 下一个请求就会 401 把用户踢回登录页，看起来像是「改完密码就掉线」
+      saveToken(result.access_token);
+      message.success('密码修改成功，当前会话已使用新令牌');
       form.resetFields();
+      onChanged?.();
       onClose();
-    } catch (error) {
-      if (error && typeof error === 'object' && 'errorFields' in error) {
-        // 表单校验失败，不提示全局错误
-        return;
-      }
+    } catch {
       // 其他错误由 axios 拦截器统一提示
     } finally {
       setSubmitting(false);

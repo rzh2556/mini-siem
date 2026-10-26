@@ -40,6 +40,19 @@ function extractError(error: unknown): string {
   return typeof detail === 'string' && detail ? detail : '登录失败，请稍后重试';
 }
 
+/**
+ * 校验登录后的跳转目标。
+ * redirect 来自地址栏，属于不可信输入：必须是以单个 `/` 开头的站内路径，
+ * 否则 `//evil.com`、`/\evil.com` 会被浏览器当成外站地址，形成开放重定向。
+ */
+function safeRedirect(raw: string): string {
+  if (!raw.startsWith('/') || raw.startsWith('//') || raw.includes('\\')) {
+    return '/';
+  }
+  // 回到登录页本身没有意义，直接进首页
+  return raw.startsWith('/login') ? '/' : raw;
+}
+
 /** 渲染登录页。 */
 export default function Login() {
   const navigate = useNavigate();
@@ -56,8 +69,7 @@ export default function Login() {
 
   /** 登录成功后的统一跳转。 */
   const enterApp = () => {
-    const target = redirectTarget.startsWith('/login') ? '/' : redirectTarget;
-    navigate(target, { replace: true });
+    navigate(safeRedirect(redirectTarget), { replace: true });
   };
 
   /** 提交登录表单。 */
@@ -86,10 +98,12 @@ export default function Login() {
   const handleChangePassword = async (values: ChangeFormValues) => {
     setChanging(true);
     try {
-      await changePassword({
+      const result = await changePassword({
         old_password: values.oldPassword,
         new_password: values.newPassword,
       });
+      // 改密后后端作废旧令牌，必须换成响应里的新令牌，否则进主页立刻 401 被弹回登录页
+      saveToken(result.access_token);
       enterApp();
     } catch {
       // 错误提示由 axios 拦截器统一处理

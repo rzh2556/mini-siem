@@ -15,15 +15,27 @@ import {
   message,
 } from 'antd';
 import { DeleteOutlined, PlusOutlined } from '@ant-design/icons';
+import { SEVERITY_OPTIONS } from '../api/constants';
 import { createRule, replaceRule } from '../api/endpoints';
-import type { Rule, RuleCondition, RuleType, Severity } from '../api/types';
+import type {
+  Rule,
+  RuleCondition,
+  RuleSavePayload,
+  RuleType,
+  Severity,
+  TimeWindowConfig,
+} from '../api/types';
 
-/** 严重等级选项 */
-const SEVERITY_OPTIONS = [
-  { label: '严重', value: 'critical' },
-  { label: '高危', value: 'high' },
-  { label: '中危', value: 'medium' },
-  { label: '低危', value: 'low' },
+/** 时间窗默认值：与后端 TimeWindowConfig 的默认值保持一致，避免新建规则时提交空字符串 */
+const DEFAULT_TIME_WINDOW: TimeWindowConfig = { start: '08:00', end: '20:00', mode: 'outside' };
+
+/** HH:MM（24 小时制），后端用 time.fromisoformat 解析，格式错会让规则直接失效 */
+const HHMM_PATTERN = /^([01]\d|2[0-3]):[0-5]\d$/;
+
+/** 时间窗模式选项 */
+const TIME_WINDOW_MODE_OPTIONS = [
+  { label: '仅在窗口内检测（inside）', value: 'inside' },
+  { label: '仅在窗口外检测（outside）', value: 'outside' },
 ];
 
 /** 规则类型选项 */
@@ -75,6 +87,10 @@ interface RuleFormValues {
   tags: string[];
   all_of: FlatCondition[];
   any_of: FlatCondition[];
+  tw_enabled: boolean;
+  tw_start: string;
+  tw_end: string;
+  tw_mode: TimeWindowConfig['mode'];
   threshold_count?: number;
   threshold_window?: number;
   threshold_groupby?: string[];
@@ -232,6 +248,7 @@ export default function RuleEditModal({ open, initial, onClose, onSaved }: RuleE
   const [form] = Form.useForm<RuleFormValues>();
   const [submitting, setSubmitting] = useState(false);
   const ruleType = Form.useWatch('type', form);
+  const timeWindowEnabled = Form.useWatch('tw_enabled', form);
 
   const isEdit = useMemo(() => Boolean(initial), [initial]);
 
@@ -251,6 +268,11 @@ export default function RuleEditModal({ open, initial, onClose, onSaved }: RuleE
         tags: initial.tags ?? [],
         all_of: flattenConditions(initial.all_of),
         any_of: flattenConditions(initial.any_of),
+        // 时间窗原先没有编辑入口，整体替换保存时会被后端覆盖成 null，这里必须完整回填
+        tw_enabled: Boolean(initial.time_window),
+        tw_start: initial.time_window?.start ?? DEFAULT_TIME_WINDOW.start,
+        tw_end: initial.time_window?.end ?? DEFAULT_TIME_WINDOW.end,
+        tw_mode: initial.time_window?.mode ?? DEFAULT_TIME_WINDOW.mode,
         threshold_count: initial.threshold?.count,
         threshold_window: initial.threshold?.window,
         threshold_groupby: initial.threshold?.group_by ?? ['src_ip'],
@@ -270,6 +292,10 @@ export default function RuleEditModal({ open, initial, onClose, onSaved }: RuleE
         tags: [],
         all_of: [{ field: 'raw', op: 'contains', value: '' }],
         any_of: [],
+        tw_enabled: false,
+        tw_start: DEFAULT_TIME_WINDOW.start,
+        tw_end: DEFAULT_TIME_WINDOW.end,
+        tw_mode: DEFAULT_TIME_WINDOW.mode,
         threshold_count: 5,
         threshold_window: 300,
         threshold_groupby: ['src_ip'],
@@ -283,7 +309,14 @@ export default function RuleEditModal({ open, initial, onClose, onSaved }: RuleE
 
   /** 组装规则载荷并提交到后端。 */
   const handleOk = async () => {
-    const values = await form.validateFields();
+    let values: RuleFormValues;
+    try {
+      values = await form.validateFields();
+    } catch {
+      // validateFields 校验失败是 reject 而非业务错误，不接住就会变成 unhandled rejection
+      message.warning('请检查表单中标记为红字的必填项');
+      return;
+    }
     const allOf = buildConditions(values.all_of);
     const anyOf = buildConditions(values.any_of);
     if (allOf.length === 0 && anyOf.length === 0) {
@@ -291,7 +324,8 @@ export default function RuleEditModal({ open, initial, onClose, onSaved }: RuleE
       return;
     }
 
-    const payload = {
+    // PUT /rules/{id} 是整体替换，任何字段漏传都会被后端当成「删除该字段」，因此这里必须与 Rule 结构一一对应
+    const payload: RuleSavePayload = {
       id: values.id.trim(),
       name: values.name.trim(),
       description: values.description?.trim() ?? '',
@@ -302,6 +336,13 @@ export default function RuleEditModal({ open, initial, onClose, onSaved }: RuleE
       tags: values.tags ?? [],
       all_of: allOf,
       any_of: anyOf,
+      time_window: values.tw_enabled
+        ? {
+            start: values.tw_start.trim(),
+            end: values.tw_end.trim(),
+            mode: values.tw_mode ?? DEFAULT_TIME_WINDOW.mode,
+          }
+        : null,
       threshold:
         values.type === 'threshold'
           ? {
@@ -317,7 +358,7 @@ export default function RuleEditModal({ open, initial, onClose, onSaved }: RuleE
         ignore_ips: values.sup_ignore_ips ?? [],
         ignore_internal: values.sup_ignore_internal ?? false,
       },
-    } as unknown as Rule;
+    };
 
     setSubmitting(true);
     try {
@@ -426,6 +467,46 @@ export default function RuleEditModal({ open, initial, onClose, onSaved }: RuleE
             </Space>
           </>
         ) : null}
+
+        <Divider orientation="left" style={{ margin: '12px 0 8px' }}>
+          时间窗 time_window
+        </Divider>
+        <Space wrap size={16} align="baseline">
+          <Form.Item name="tw_enabled" label="启用时间窗" valuePropName="checked">
+            <Switch checkedChildren="启用" unCheckedChildren="关闭" />
+          </Form.Item>
+          <Form.Item
+            name="tw_start"
+            label="开始时间（HH:MM）"
+            rules={[
+              { required: timeWindowEnabled, message: '请输入开始时间' },
+              { pattern: HHMM_PATTERN, message: '请按 HH:MM 填写，如 08:00' },
+            ]}
+          >
+            <Input style={{ width: 120 }} placeholder="08:00" disabled={!timeWindowEnabled} />
+          </Form.Item>
+          <Form.Item
+            name="tw_end"
+            label="结束时间（HH:MM）"
+            rules={[
+              { required: timeWindowEnabled, message: '请输入结束时间' },
+              { pattern: HHMM_PATTERN, message: '请按 HH:MM 填写，如 20:00' },
+            ]}
+          >
+            <Input style={{ width: 120 }} placeholder="20:00" disabled={!timeWindowEnabled} />
+          </Form.Item>
+          <Form.Item name="tw_mode" label="检测模式">
+            <Select
+              options={TIME_WINDOW_MODE_OPTIONS}
+              style={{ width: 220 }}
+              disabled={!timeWindowEnabled}
+            />
+          </Form.Item>
+        </Space>
+        <Typography.Paragraph type="secondary" style={{ fontSize: 12, marginTop: -4 }}>
+          时间窗按日志时间（服务器本地时区）判断：开始时间晚于结束时间表示跨天，例如 22:00~06:00。
+          关闭时间窗表示不限检测时段。
+        </Typography.Paragraph>
 
         <Divider orientation="left" style={{ margin: '12px 0 8px' }}>
           降噪配置 suppression
