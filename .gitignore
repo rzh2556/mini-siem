@@ -38,8 +38,8 @@ agent/state/
 # 沙箱/审计工具留下的恢复目录与临时工作目录
 .acl-recovery/
 .audit-harness/
+# 测试与本地脚本的临时工作区（conftest.py 在系统临时目录不可写时会退回到这里）
 .tmp/
-# pytest/临时数据库的工作目录兜底位置（见 backend/tests/conftest.py）
 
 # ---------- 规则仓库镜像 ----------
 # sigma-master/ 是上游 Sigma 规则仓库的下载/解压目录，体积大且可随时重新下载，
