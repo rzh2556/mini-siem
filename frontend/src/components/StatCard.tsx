@@ -15,10 +15,12 @@ interface StatCardProps {
   color: string;
   /** 数值下方的补充说明 */
   hint?: string;
+  /** 自定义数值文案：用于评分这类带小数的指标（传入时忽略 value 的默认格式化） */
+  valueText?: string;
 }
 
 /** 渲染单个指标卡（图标 + 数值 + 说明）。 */
-export default function StatCard({ title, value, icon, color, hint }: StatCardProps) {
+export default function StatCard({ title, value, icon, color, hint, valueText }: StatCardProps) {
   return (
     <Card className="stat-card">
       <div className="stat-card__body">
@@ -35,7 +37,7 @@ export default function StatCard({ title, value, icon, color, hint }: StatCardPr
         </div>
         <div className="stat-card__content">
           <div className="stat-card__title">{title}</div>
-          <div className="stat-card__value">{formatNumber(value)}</div>
+          <div className="stat-card__value">{valueText ?? formatNumber(value)}</div>
           {hint ? <div className="stat-card__hint">{hint}</div> : null}
         </div>
       </div>

@@ -75,6 +75,8 @@ FIELD_MAP: dict[str, str] = {
     "ack_comment": "ack_comment",
     "group_key": "group_key",
     "count": "count",
+    "risk_score": "risk_score",
+    "risk_level": "risk_level",
     "first_seen": "first_seen",
     "last_seen": "last_seen",
     "batch_id": "batch_id",
@@ -97,6 +99,7 @@ ALERT_COLUMNS = (
     "count", "group_key", "src_ip", "dst_ip", "host", "user_name",
     "description", "ack_comment",
     "geo_country", "geo_country_code", "geo_city", "geo_lat", "geo_lon",
+    "risk_score", "risk_level",
 )
 
 SCHEMA_SQL = """
@@ -135,6 +138,7 @@ CREATE TABLE IF NOT EXISTS alerts (
     src_ip TEXT, dst_ip TEXT, host TEXT, user_name TEXT,
     description TEXT, ack_comment TEXT,
     geo_country TEXT, geo_country_code TEXT, geo_city TEXT, geo_lat REAL, geo_lon REAL,
+    risk_score REAL DEFAULT 0, risk_level TEXT,
     data TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_alerts_status ON alerts(status);
@@ -369,6 +373,9 @@ def _alert_row_values(doc: dict[str, Any]) -> dict[str, Any]:
         "geo_city": geo.get("city"),
         "geo_lat": geo.get("lat"),
         "geo_lon": geo.get("lon"),
+        # 风险分：老告警没有该字段时落 0，保证索引列非 NULL、排序不出现空洞
+        "risk_score": float(doc.get("risk_score") or 0.0),
+        "risk_level": doc.get("risk_level"),
     }
 
 
@@ -437,15 +444,30 @@ class SQLiteStorage:
             self._conn.commit()
 
     def _migrate(self) -> None:
-        """老版本数据库升级：为 logs 表补充 batch_id 列并建立索引（幂等）。
+        """老版本数据库升级：补齐缺失列与索引（幂等）。
 
-        注意：索引必须在补列之后创建。老库的 logs 表初始没有 batch_id 列，
+        注意：索引必须在补列之后创建。老库的 alerts 表初始没有 risk_score 列，
         若在 SCHEMA_SQL 里直接建该索引会因缺列导致整个初始化失败。
         """
         columns = {row["name"] for row in self._conn.execute("PRAGMA table_info(logs)")}
         if "batch_id" not in columns:
             self._conn.execute("ALTER TABLE logs ADD COLUMN batch_id TEXT")
         self._conn.execute("CREATE INDEX IF NOT EXISTS idx_logs_batch ON logs(batch_id)")
+
+        # 风险量化（v1.7）：老库补 risk_score / risk_level 两列，并按风险分建索引
+        alert_columns = {row["name"] for row in self._conn.execute("PRAGMA table_info(alerts)")}
+        added: list[str] = []
+        if "risk_score" not in alert_columns:
+            self._conn.execute("ALTER TABLE alerts ADD COLUMN risk_score REAL DEFAULT 0")
+            added.append("risk_score")
+        if "risk_level" not in alert_columns:
+            self._conn.execute("ALTER TABLE alerts ADD COLUMN risk_level TEXT")
+            added.append("risk_level")
+        if added:
+            logger.info("日志库迁移：alerts 表新增 %s 列", ", ".join(added))
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_alerts_risk ON alerts(risk_score DESC)"
+        )
 
     async def _call(self, func, *args) -> Any:
         """在线程中加锁执行同步数据库操作，避免阻塞事件循环。"""

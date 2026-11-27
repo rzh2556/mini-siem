@@ -13,6 +13,8 @@ from collections import defaultdict, deque
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
+from app.config import settings
+from app.engine import risk as risk_model
 from app.models.schemas import Alert, AlertSample, Rule
 from app.storage import StorageBackend
 from app.utils.net import is_internal_ip
@@ -69,13 +71,22 @@ class AlertAggregator:
         whitelist: set[str],
         ignore_internal: bool,
         min_severity: str,
+        risk_params: "risk_model.RiskParams | None" = None,
+        asset_lookup: Any = None,
     ) -> None:
-        """初始化降噪参数与内存中的冷却状态。"""
+        """初始化降噪参数与内存中的冷却状态。
+
+        ``asset_lookup`` 是资产库对象（``AssetStore``），用于取资产重要性参与风险评分；
+        为 None 时所有主机按「未登记资产」处理（权重中性）。
+        """
         self.cooldown = cooldown
         self.whitelist = whitelist
         self.ignore_internal = ignore_internal
         self.min_severity = min_severity
-        # (rule_id, group_key) -> {"id": 告警ID, "expire": 过期时间}
+        # 风险评分参数与资产重要性来源（后台改权重后热更新 risk_params）
+        self.risk_params = risk_params or risk_model.RiskParams.from_settings(settings)
+        self.asset_lookup = asset_lookup
+        # (rule_id, group_key) -> {"id": 告警ID, "expire": 过期时间, "risk": 风险分}
         self._active: dict[tuple[str, str], dict[str, Any]] = {}
 
     # ---------------- 抑制判断 ----------------
@@ -130,6 +141,7 @@ class AlertAggregator:
         timestamp: datetime,
         geo: dict[str, Any] | None,
         observed_at: datetime | None = None,
+        intel_weight: float = 1.0,
     ) -> tuple[str, bool]:
         """创建新告警或合并到冷却窗口内的已有告警，返回 (告警ID, 是否新建)。
 
@@ -144,17 +156,31 @@ class AlertAggregator:
         now = observed_at or datetime.now(timezone.utc)
         existing = self.active_alert_id(rule.id, group_key, now)
         cooldown = self.cooldown_for(rule)
+        # 资产重要性只查一次：合并路径下也要用它重算风险分
+        importance = self._asset_importance(fields.get("host"))
 
         if existing:
             await storage.increment_alert(
                 existing, count=1, last_seen=event_time, sample=sample.model_dump(mode="json")
             )
+            await self._refresh_risk(storage, existing, rule, importance, event_time, group_key)
             self._active[(rule.id, group_key)] = {
                 "id": existing,
                 "expire": now + timedelta(seconds=cooldown),
             }
             return existing, False
 
+        risk_score, risk_level = risk_model.score(
+            self.risk_params,
+            severity=rule.severity,
+            importance=importance,
+            event_time=event_time,
+            count=1,
+        )
+        # 威胁情报加成：已知恶意 IP / URL 命中时提升风险分（系数来自情报的威胁类型）
+        if intel_weight and intel_weight != 1.0:
+            risk_score = round(risk_score * float(intel_weight), 2)
+            risk_level = risk_model.level_for(risk_score)
         alert = Alert(
             rule_id=rule.id,
             rule_name=rule.name,
@@ -172,13 +198,77 @@ class AlertAggregator:
             tags=list(rule.tags),
             samples=[sample],
             geo=geo,  # type: ignore[arg-type]
+            risk_score=risk_score,
+            risk_level=risk_level,  # type: ignore[arg-type]
+            asset_importance=importance,
         )
         alert_id = await storage.index_alert(alert.model_dump(mode="json", exclude={"id"}))
         self._active[(rule.id, group_key)] = {
             "id": alert_id,
             "expire": now + timedelta(seconds=cooldown),
+            "risk": risk_score,
+            "count": 1,
         }
         return alert_id, True
+
+    # ---------------- 风险评分 ----------------
+
+    def _asset_importance(self, hostname: str | None) -> int:
+        """取主机在资产库里的重要性；未登记或查询失败都返回 0（按中性权重计算）。"""
+        if not hostname or self.asset_lookup is None:
+            return 0
+        getter = getattr(self.asset_lookup, "importance_of", None)
+        if getter is None:
+            return 0
+        try:
+            return int(getter(hostname) or 0)
+        except Exception as exc:  # noqa: BLE001 - 资产查询失败不应影响告警落库
+            logger.warning("读取资产重要性失败（%s）：%s", hostname, exc)
+            return 0
+
+    async def _refresh_risk(
+        self,
+        storage: StorageBackend,
+        alert_id: str,
+        rule: Rule,
+        importance: int,
+        event_time: datetime,
+        group_key: str,
+    ) -> None:
+        """告警合并后重算风险分并回写（次数增加会让分数上升）。
+
+        次数取自内存里维护的 ``count``（首次建告警时为 1，每次合并 +1），
+        与存储层的累加值保持一致，因此不需要额外读库。
+        """
+        key = (rule.id, group_key)
+        item = self._active.get(key) or {}
+        count = int(item.get("count", 1)) + 1
+        previous = float(item.get("risk", 0.0))
+        value, level = risk_model.score(
+            self.risk_params,
+            severity=rule.severity,
+            importance=importance,
+            event_time=event_time,
+            count=count,
+        )
+        item["count"] = count
+        if value > previous:
+            # 分数没有上升就不写库：持续攻击且次数系数已封顶时，避免每批都产生一次写操作
+            try:
+                await storage.update_alert(alert_id, {"risk_score": value, "risk_level": level})
+            except Exception as exc:  # noqa: BLE001 - 评分回写失败不影响告警合并
+                logger.debug("风险分回写失败（%s）：%s", alert_id, exc)
+            item["risk"] = value
+        self._active[key] = item
+
+    def last_risk(self, rule_id: str, group_key: str) -> tuple[float, str]:
+        """取某分组当前记录的风险分与等级（供通知等旁路使用）。
+
+        没有记录时返回 (0.0, "low")，调用方自行决定回退策略。
+        """
+        item = self._active.get((rule_id, group_key)) or {}
+        value = float(item.get("risk", 0.0))
+        return value, risk_model.level_for(value)
 
     def prune(self) -> None:
         """清理已过期的冷却记录。"""

@@ -21,8 +21,14 @@ import {
 } from 'antd';
 import {
   AlertOutlined,
+  AuditOutlined,
+  BarChartOutlined,
   BgColorsOutlined,
+  BookOutlined,
+  BugOutlined,
   DashboardOutlined,
+  DatabaseOutlined,
+  DesktopOutlined,
   FileSearchOutlined,
   GlobalOutlined,
   KeyOutlined,
@@ -30,9 +36,13 @@ import {
   MenuFoldOutlined,
   MenuOutlined,
   MenuUnfoldOutlined,
+  NodeIndexOutlined,
   SafetyCertificateOutlined,
+  SafetyOutlined,
+  ScheduleOutlined,
   SettingOutlined,
   SlidersOutlined,
+  ThunderboltOutlined,
   UserOutlined,
 } from '@ant-design/icons';
 import { fetchHealth } from '../api/endpoints';
@@ -55,6 +65,7 @@ const NAV_GROUPS: Array<{ title: string; items: NavItem[] }> = [
     title: '概览',
     items: [
       { key: '/', icon: <DashboardOutlined />, label: '仪表盘' },
+      { key: '/screen', icon: <DesktopOutlined />, label: '态势大屏' },
       { key: '/map', icon: <GlobalOutlined />, label: '攻击地图' },
     ],
   },
@@ -63,6 +74,25 @@ const NAV_GROUPS: Array<{ title: string; items: NavItem[] }> = [
     items: [
       { key: '/alerts', icon: <AlertOutlined />, label: '告警中心' },
       { key: '/logs', icon: <FileSearchOutlined />, label: '日志检索' },
+      { key: '/trace', icon: <NodeIndexOutlined />, label: '关联溯源' },
+    ],
+  },
+  {
+    title: '资产',
+    items: [
+      { key: '/assets', icon: <DatabaseOutlined />, label: '资产管理' },
+      { key: '/vulns', icon: <BugOutlined />, label: '漏洞管理' },
+    ],
+  },
+  {
+    title: '运营',
+    items: [
+      { key: '/tickets', icon: <ScheduleOutlined />, label: '工单中心' },
+      { key: '/response', icon: <ThunderboltOutlined />, label: '响应编排' },
+      { key: '/intel', icon: <SafetyOutlined />, label: '威胁情报' },
+      { key: '/compliance', icon: <AuditOutlined />, label: '配置合规' },
+      { key: '/knowledge', icon: <BookOutlined />, label: '安全知识库' },
+      { key: '/reports', icon: <BarChartOutlined />, label: '安全报表' },
     ],
   },
   {
@@ -80,6 +110,15 @@ const PAGE_TITLES: Record<string, string> = {
   '/map': '攻击地图',
   '/alerts': '告警中心',
   '/logs': '日志检索',
+  '/trace': '关联溯源',
+  '/assets': '资产管理',
+  '/vulns': '漏洞管理',
+  '/tickets': '工单中心',
+  '/intel': '威胁情报',
+  '/compliance': '配置合规',
+  '/knowledge': '安全知识库',
+  '/reports': '安全报表',
+  '/response': '响应编排',
   '/rules': '规则管理',
   '/admin': '系统设置',
 };

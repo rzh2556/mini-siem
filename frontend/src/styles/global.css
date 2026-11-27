@@ -1871,3 +1871,77 @@ html[data-mode='light'] .stat-card:hover {
     transition-duration: 0.001ms !important;
   }
 }
+
+/* ---------- 态势大屏 ---------- */
+/* 大屏是独立路由（不套侧边布局），铺满视口并按 12 栏网格排布卡片 */
+.screen-page {
+  min-height: 100vh;
+  padding: 16px 20px 24px;
+  background: var(--bg);
+}
+
+.screen-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+  margin-bottom: 16px;
+}
+
+.screen-header .ant-typography {
+  color: var(--text);
+}
+
+.screen-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 16px;
+}
+
+/* 横跨整行的卡片（顶部指标、趋势、攻击链） */
+.screen-card--wide {
+  grid-column: 1 / -1;
+}
+
+.screen-card .ant-card-head-title {
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.screen-metric {
+  text-align: center;
+  min-width: 110px;
+}
+
+.screen-metric__value {
+  font-size: 34px;
+  font-weight: 700;
+  line-height: 1.2;
+  font-variant-numeric: tabular-nums;
+  /* 大屏远距离观看，数值用主色渐变增强可读性 */
+  color: var(--text);
+}
+
+.screen-metric__label {
+  margin-top: 4px;
+  font-size: 12px;
+  letter-spacing: 1px;
+  color: var(--text-tertiary);
+}
+
+@media (max-width: 1100px) {
+  .screen-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .screen-metric__value {
+    font-size: 26px;
+  }
+}
+
+@media (max-width: 680px) {
+  .screen-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

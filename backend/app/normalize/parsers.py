@@ -456,6 +456,270 @@ def parse_windows(fields: dict[str, Any], raw: str) -> dict[str, Any]:
     }
 
 
+# ---------------- 网络与安全设备日志 ----------------
+
+# CEF（Common Event Format）：CEF:0|厂商|产品|版本|事件签名|事件名|严重度|扩展键值对
+CEF_RE = re.compile(
+    r"^CEF:(?P<cef_version>\d+)\|(?P<vendor>[^|]*)\|(?P<product>[^|]*)\|(?P<version>[^|]*)\|"
+    r"(?P<signature>[^|]*)\|(?P<name>[^|]*)\|(?P<severity>[^|]*)\|(?P<extension>.*)$"
+)
+# CEF 扩展字段：key=value。value 允许含空格（如 msg=SQL injection attempt），
+# 因此用「下一个 key= 之前的所有内容」作为 value，而不是遇到空格就截断。
+# 注意不能用 `(?:^|\s)` 做前导：那样会把分隔用的空格吞掉，导致相邻字段漏匹配。
+CEF_KEY_SPLIT_RE = re.compile(r"(?<!\S)([A-Za-z][\w.]*)=")
+
+# LEEF（Log Event Extended Format）：LEEF:1.0|厂商|产品|版本|事件ID|分隔符|键值对
+# 分隔符是「第 6 个竖线之后的第一个字符」，所以要用捕获组把它取出来。
+LEEF_RE = re.compile(
+    r"^LEEF:(?P<version>[\d.]+)\|(?P<vendor>[^|]*)\|(?P<product>[^|]*)\|"
+    r"(?P<leef_version>[^|]*)\|(?P<event_id>[^|]*)\|(?P<sep>.)(?P<body>.*)$"
+)
+
+# Snort / Suricata 快速日志：`[**] [1:1000001:1] msg [**] [Classification: x] [Priority: 1] {TCP} 1.2.3.4:80 -> 5.6.7.8:443`
+IDS_RE = re.compile(
+    r"\[\*\*\]\s*\[(?P<sid>[\d:]+)\]\s*(?P<msg>.*?)\s*\[\*\*\]"
+    r"(?:\s*\[Classification:\s*(?P<classification>[^\]]*)\])?"
+    r"(?:\s*\[Priority:\s*(?P<priority>\d+)\])?"
+    r"(?:\s*\{(?P<proto>\w+)\})?"
+    r"(?:\s*(?P<src_ip>\d{1,3}(?:\.\d{1,3}){3})(?::(?P<src_port>\d+))?\s*->\s*"
+    r"(?P<dst_ip>\d{1,3}(?:\.\d{1,3}){3})(?::(?P<dst_port>\d+))?)?"
+)
+
+# 防火墙：iptables / ufw 的典型拒绝行
+# iptables: "IN=eth0 OUT= MAC=.. SRC=1.2.3.4 DST=5.6.7.8 LEN=60 PROTO=TCP SPT=1234 DPT=22"
+FW_IPTABLES_RE = re.compile(
+    r"(?:IN=(?P<in_if>\S*))?.*?SRC=(?P<src_ip>\d{1,3}(?:\.\d{1,3}){3})\s+"
+    r"DST=(?P<dst_ip>\d{1,3}(?:\.\d{1,3}){3})"
+    r".*?(?:PROTO=(?P<proto>\w+))?"
+    r"(?:.*?SPT=(?P<src_port>\d+))?"
+    r"(?:.*?DPT=(?P<dst_port>\d+))?"
+)
+# ufw: "[UFW BLOCK] IN=eth0 ... SRC=1.2.3.4 DST=5.6.7.8 ... PROTO=TCP SPT=1 DPT=22"
+FW_UFW_RE = re.compile(r"\[UFW (?P<action>\w+)\].*$")
+# pfsense / 通用：`filterlog: 5,,,1000000103,igb0,match,block,in,4,0x0,,64,...`
+FW_ACTION_RE = re.compile(r"\b(block|deny|drop|allow|accept|reject)\b", re.IGNORECASE)
+
+# Windows 安全日志之外的审计日志（Linux auditd）：type=SYSCALL msg=audit(1729000000.123:456): ...
+# 只取记录类型与序号，具体字段（exe/comm/cmd/acct）在下面单独提取：
+# 不同 audit 记录的字段顺序并不固定，用一条大正则同时抓多个字段很容易漏。
+AUDITD_RE = re.compile(
+    r"type=(?P<type>\w+)\s+msg=audit\((?P<ts>[\d.]+):(?P<seq>\d+)\)"
+)
+
+# 严重度映射：设备侧的 0-10 分或 high/medium/low 文本 -> 本项目的 level
+LEVEL_BY_DEVICE_SEVERITY = {
+    "0": "info", "1": "info", "2": "info", "3": "low",
+    "4": "low", "5": "medium", "6": "medium", "7": "high",
+    "8": "high", "9": "critical", "10": "critical",
+    "unknown": "medium",
+    "informational": "info", "info": "info", "low": "low", "medium": "medium",
+    "high": "high", "critical": "critical", "very-high": "critical",
+}
+
+
+def parse_cef(line: str) -> dict[str, Any]:
+    """解析 ArcSight CEF 格式（多数商业安全设备都支持导出）。"""
+    match = CEF_RE.match(line.strip())
+    if not match:
+        return {}
+    extension = match.group("extension") or ""
+    ext: dict[str, str] = {}
+    # 先找出所有 key= 的位置，再按位置切片取 value（value 内允许有空格）
+    marks = list(CEF_KEY_SPLIT_RE.finditer(extension))
+    for index, mark in enumerate(marks):
+        start = mark.end()
+        end = marks[index + 1].start() if index + 1 < len(marks) else len(extension)
+        # CEF 转义：\| 与 \\ 需要还原为字面字符
+        ext[mark.group(1)] = (
+            extension[start:end].strip().replace("\\|", "|").replace("\\\\", "\\")
+        )
+
+    severity_text = (match.group("severity") or "").strip().lower()
+    fields: dict[str, Any] = {
+        "message": f"{match.group('name') or match.group('signature')}",
+        "level": LEVEL_BY_DEVICE_SEVERITY.get(severity_text, "medium"),
+    }
+    # 常见扩展字段映射到统一字段。CEF 里 src/dst 是最常用的简写，
+# 不同厂商还会用 sourceAddress/destinationAddress 等标准名，两者都要覆盖。
+    for source_key, target in (
+        ("src", "src_ip"), ("sourceAddress", "src_ip"),
+        ("dst", "dst_ip"), ("dhost", "dst_ip"), ("destinationAddress", "dst_ip"),
+        ("suser", "user"), ("spt", "src_port"), ("dpt", "dst_port"),
+        ("request", "url"), ("deviceExternalId", "event_id"),
+        ("cat", "channel"), ("app", "process"),
+    ):
+        if ext.get(source_key):
+            fields[target] = ext[source_key]
+    if ext.get("msg"):
+        fields["message"] = ext["msg"]
+    # 端口转成整数（字段类型不匹配会导致 LogEvent 校验失败）
+    for port_key in ("src_port", "dst_port"):
+        if fields.get(port_key):
+            try:
+                fields[port_key] = int(fields[port_key])
+            except (TypeError, ValueError):
+                fields.pop(port_key, None)
+    if fields.get("src_ip") and not is_valid_ip(str(fields["src_ip"])):
+        fields.pop("src_ip", None)
+    if fields.get("dst_ip") and not is_valid_ip(str(fields["dst_ip"])):
+        fields.pop("dst_ip", None)
+    return fields
+
+
+def parse_leef(line: str) -> dict[str, Any]:
+    """解析 IBM QRadar LEEF 格式。"""
+    match = LEEF_RE.match(line.strip())
+    if not match:
+        return {}
+    sep = match.group("sep")
+    body = match.group("body") or ""
+    pairs: dict[str, str] = {}
+    for chunk in body.split(sep):
+        key, _, value = chunk.partition("=")
+        if key and _:
+            pairs[key.strip()] = value.strip()
+
+    fields: dict[str, Any] = {
+        "message": pairs.get("msg") or pairs.get("message") or match.group("event_id") or "",
+        "level": LEVEL_BY_DEVICE_SEVERITY.get(
+            str(pairs.get("sev") or pairs.get("severity") or "").lower(), "medium"
+        ),
+    }
+    for source_key, target in (
+        ("src", "src_ip"), ("dst", "dst_ip"), ("usrName", "user"),
+        ("srcPort", "src_port"), ("dstPort", "dst_port"), ("identSrc", "src_ip"),
+    ):
+        if pairs.get(source_key):
+            fields[target] = pairs[source_key]
+    for port_key in ("src_port", "dst_port"):
+        if fields.get(port_key):
+            try:
+                fields[port_key] = int(fields[port_key])
+            except (TypeError, ValueError):
+                fields.pop(port_key, None)
+    if fields.get("src_ip") and not is_valid_ip(str(fields["src_ip"])):
+        fields.pop("src_ip", None)
+    return fields
+
+
+def parse_ids(line: str) -> dict[str, Any]:
+    """解析 Snort / Suricata fast 日志。
+
+    优先级 1 最严重，映射到 critical；4 最轻。
+    """
+    match = IDS_RE.search(line)
+    if not match:
+        return {}
+    priority = match.group("priority")
+    level = "medium"
+    if priority:
+        level = {"1": "critical", "2": "high", "3": "medium", "4": "low"}.get(priority, "medium")
+    fields: dict[str, Any] = {
+        "message": (match.group("msg") or "").strip(),
+        "level": level,
+    }
+    if match.group("src_ip"):
+        fields["src_ip"] = match.group("src_ip")
+    if match.group("dst_ip"):
+        fields["dst_ip"] = match.group("dst_ip")
+    for port_key, value in (("src_port", match.group("src_port")), ("dst_port", match.group("dst_port"))):
+        if value:
+            fields[port_key] = int(value)
+    if match.group("sid"):
+        # SID 是设备的规则标识，放进 event_id 便于按签名聚合
+        sid = match.group("sid").split(":")[1] if ":" in match.group("sid") else match.group("sid")
+        if sid.isdigit():
+            fields["event_id"] = int(sid)
+    if match.group("classification"):
+        fields["channel"] = match.group("classification").strip()
+    return fields
+
+
+def parse_firewall(line: str) -> dict[str, Any]:
+    """解析防火墙日志（iptables / ufw / pfsense 等）。"""
+    fields: dict[str, Any] = {}
+    action_match = FW_ACTION_RE.search(line)
+    looks_like_firewall = "SRC=" in line or "[UFW " in line or "filterlog" in line
+    if not looks_like_firewall:
+        return {}
+
+    if action_match:
+        action = action_match.group(1).lower()
+        blocked = action in ("block", "deny", "drop", "reject")
+        fields["level"] = "medium" if blocked else "info"
+        fields["message"] = f"防火墙{'拦截' if blocked else '放行'}流量"
+
+    iptables_match = FW_IPTABLES_RE.search(line)
+    if iptables_match:
+        for key, target in (("src_ip", "src_ip"), ("dst_ip", "dst_ip")):
+            value = iptables_match.group(key)
+            if value and is_valid_ip(value):
+                fields[target] = value
+        for port_key in ("src_port", "dst_port"):
+            value = iptables_match.group(port_key)
+            if value:
+                fields[port_key] = int(value)
+        if iptables_match.group("proto"):
+            fields["channel"] = iptables_match.group("proto")
+    if "[UFW " in line and "message" not in fields:
+        ufw_match = FW_UFW_RE.search(line)
+        if ufw_match:
+            fields["message"] = f"UFW {ufw_match.group('action')}"
+            fields["level"] = "medium"
+    return fields
+
+
+def parse_auditd(line: str) -> dict[str, Any]:
+    """解析 Linux auditd 记录（type=SYSCALL/USER_AUTH 等）。"""
+    match = AUDITD_RE.search(line)
+    if not match:
+        return {}
+    fields: dict[str, Any] = {
+        "message": f"auditd {match.group('type')}",
+        "channel": match.group("type"),
+        "level": "info",
+    }
+    # 各字段单独提取：audit 记录里字段顺序不固定
+    comm = re.search(r'\bcomm="?([^"\s]+)"?', line)
+    if comm:
+        fields["process"] = comm.group(1)
+    # 命令优先用 cmd=，没有时退回 proctitle（hex 编码）
+    cmd = re.search(r'\bcmd="?([^"]+)"?', line)
+    if cmd:
+        fields["command"] = cmd.group(1).strip()
+    exe = re.search(r'\bexe="?([^"\s]+)"?', line)
+    if exe and "process" not in fields:
+        fields["process"] = exe.group(1).rsplit("/", 1)[-1]
+    # USER_AUTH 类记录带 acct=
+    acct = re.search(r'\bacct="?([^"\s]+)"?', line)
+    if acct:
+        fields["user"] = acct.group(1)
+    if match.group("type") in ("USER_AUTH", "USER_LOGIN", "USER_ACCT"):
+        fields["level"] = "low"
+    if fields.get("command") or fields.get("process") in ("sudo", "su"):
+        fields["level"] = "medium"
+    return fields
+
+
+def parse_security_device(line: str) -> dict[str, Any]:
+    """安全设备日志统一入口：按格式特征依次尝试 CEF / LEEF / IDS / 防火墙 / auditd。
+
+    顺序很关键：CEF/LEEF 的结构前缀最强，必须先判；防火墙的 ``SRC=`` 特征在
+    CEF 扩展字段里也会出现，放到前面会把整条 CEF 日志吞掉。
+    """
+    text = line.lstrip()
+    # 强前缀格式直接按类型解析，不走后续特征匹配
+    if text.startswith("CEF:"):
+        return parse_cef(text)
+    if text.startswith("LEEF:"):
+        return parse_leef(text)
+    for parser in (parse_ids, parse_auditd, parse_firewall):
+        parsed = parser(line)
+        if parsed:
+            return parsed
+    return {}
+
+
 def build_event(host: str, source_type: str, raw: str, fields: dict[str, Any] | None = None) -> LogEvent:
     """把解析结果组装成统一的 LogEvent 对象。"""
     parsed: dict[str, Any] = dict(fields or {})
@@ -474,8 +738,12 @@ def build_event(host: str, source_type: str, raw: str, fields: dict[str, Any] | 
         parsed = {**parse_ssh(line), **{k: v for k, v in parsed.items() if v not in (None, "")}}
     elif source_type == "linux":
         parsed = {**parse_ssh(line), **{k: v for k, v in parsed.items() if v not in (None, "")}}
+    elif source_type in ("firewall", "ids", "waf", "vpn", "cef", "leef"):
+        # 安全设备日志：先按设备格式解析，失败再退回通用 syslog
+        device_parsed = parse_security_device(line) or parse_syslog(line)
+        parsed = {**device_parsed, **{k: v for k, v in parsed.items() if v not in (None, "")}}
     else:  # syslog / unknown 走通用解析
-        text_parsed = parse_access_log(line) or parse_syslog(line)
+        text_parsed = parse_access_log(line) or parse_security_device(line) or parse_syslog(line)
         parsed = {**text_parsed, **{k: v for k, v in parsed.items() if v not in (None, "")}}
 
     parsed.setdefault("timestamp", datetime.now(timezone.utc))
@@ -492,9 +760,14 @@ def build_event(host: str, source_type: str, raw: str, fields: dict[str, Any] | 
 
 
 # 内容特征 -> 日志类型，按优先级从上到下匹配
+# 安全设备格式放在前面：CEF/LEEF/IDS 的结构特征很强，避免被后面的通用 syslog 规则先吃掉
 SOURCE_SIGNATURES: list[tuple[re.Pattern[str], str]] = [
+    (re.compile(r"^CEF:\d+\|"), "cef"),
+    (re.compile(r"^LEEF:[\d.]+\|"), "leef"),
+    (re.compile(r"\[\*\*\] \[\d+:\d+:\d+\]"), "ids"),
+    (re.compile(r"\[UFW (?:BLOCK|ALLOW|LIMIT)\]|\bSRC=\d+\.\d+\.\d+\.\d+\s+DST=|filterlog:"), "firewall"),
     (re.compile(r"sshd\[\d+\]|Failed password for|Accepted (?:password|publickey) for|Invalid user "), "ssh"),
-    (re.compile(r"sudo:|pam_unix\("), "linux"),
+    (re.compile(r"sudo:|pam_unix\(|type=(?:SYSCALL|USER_AUTH|USER_LOGIN)\s+msg=audit"), "linux"),
     (re.compile(r'"(?:GET|POST|HEAD|PUT|DELETE|OPTIONS) \S* ?HTTP/1\.[01]"'), "nginx"),
     (re.compile(r"\[Security\]|EventID=\d+|EventRecordID|windows_event_log", re.IGNORECASE), "windows"),
     (re.compile(r"\[(?:error|warn|crit|notice)\]|, client: \d+\.\d+\.\d+\.\d+"), "nginx"),
@@ -515,6 +788,19 @@ def guess_source_type(filename: str, text: str) -> str:
         return "apache"
     if name.endswith(".evtx") or "windows" in name:
         return "windows"
+    # 安全设备的文件名约定（如 fw.log / ids.log / waf.log / cef.log）
+    for keyword, source_type in (
+        ("firewall", "firewall"), ("ufw", "firewall"), ("iptables", "firewall"),
+        ("pfsense", "firewall"), ("fortigate", "firewall"), ("fortinet", "firewall"),
+        ("snort", "ids"), ("suricata", "ids"), ("ids", "ids"),
+        ("waf", "waf"), ("vpn", "vpn"), ("cef", "cef"), ("leef", "leef"),
+        ("audit", "linux"),
+    ):
+        if keyword in name:
+            return source_type
+    # "fw.log" / "fw01.log" 这类缩写：按词边界匹配，避免误伤含 fw 的其他文件名
+    if re.search(r"(?:^|[^a-z])fw\d*(?:[^a-z]|$)", name):
+        return "firewall"
     # 注意：Linux 也有 security.log（PAM/audit），仅凭文件名含 security 就判成 Windows
     # 会把整份 Linux 认证日志按 Windows 格式解析。这里要求同时出现 Windows 结构特征。
     if "security" in name:

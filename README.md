@@ -10,15 +10,30 @@ Agent / 上传 → 归一化解析 → 规则引擎 → 告警聚合降噪 → S
 
 | 模块 | 能力 |
 | --- | --- |
-| 采集 | Agent 增量读日志文件（支持轮转、断点续采）、Windows 事件日志（pywin32）、`curl` 推送、页面上传文本日志与 `.evtx` |
-| 解析 | Nginx / Apache 访问与错误日志、SSH 认证、Syslog（RFC3164/5424）、Windows 事件 XML / EVTX → 统一字段 |
-| 检测 | YAML 规则：正则 / 等值 / 包含 / 数值、`all_of` + `any_of`、时间窗；`match`、`threshold`、`first_seen` 三类；内置 27 条，支持后台可视化增删改与 Sigma 导入 |
+| 采集 | Agent 增量读日志文件（支持轮转、断点续采）、Windows 事件日志（pywin32）、`curl` 推送、页面上传文本日志与 `.evtx`；支持 CEF / LEEF / Snort·Suricata / 防火墙 / auditd 等安全设备格式 |
+| 解析 | Nginx / Apache 访问与错误日志、SSH 认证、Syslog（RFC3164/5424）、Windows 事件 XML / EVTX、CEF / LEEF / IDS / 防火墙 / auditd → 统一字段 |
+| 检测 | YAML 规则：正则 / 等值 / 包含 / 数值、`all_of` + `any_of`、时间窗；`match`、`threshold`、`first_seen` 三类；内置 27 条，支持后台可视化增删改与 Sigma 导入；**无监督异常基线**（登录时段 / 频率 / 来源多样性） |
 | 降噪 | 阈值滑动窗口、冷却合并、IP 白名单、内网源抑制、最低等级过滤、样本留存 |
+| **资产** | 资产库（自动发现 + 手工维护）、重要性标注、关联告警与日志趋势、永久忽略列表 |
+| **风险量化** | 四因子评分模型（威胁等级 × 资产重要性 × 时间衰减 × 次数），告警可按风险分排序 |
+| **关联溯源** | 攻击链串联（探测→利用→执行→横向→持久化）、攻击路径还原、疑似失陷资产、影响范围 |
+| **威胁情报** | IOC 库（IP/域名/URL/Hash/UA，支持 TTL）、日志匹配、命中后提升风险分 |
+| **漏洞管理** | 发现→评估→修复→复核生命周期、CVSS 推断、逾期未修统计 |
+| **工单** | 告警转工单、状态机流转、SLA、处置记录、关闭联动告警 |
+| **合规** | 3 套安全基线，基于日志推断，支持「无法判断」三态结论 |
+| **预警通知** | Webhook / 邮件 / 钉钉 / 企业微信，按风险等级触发，带静默期 |
+| **响应编排** | 8 种动作（封禁 / 建单 / 通知 / 打标签 / 关告警 / Webhook…）+ 剧本引擎，支持演练模式与冷却 |
+| **趋势预测** | 线性回归外推 + 置信带 + 环比预警 + 异常点标记（纯统计，零依赖） |
+| **报表** | 日报 / 周报 / 月报，CSV 导出 |
+| **知识库** | 处置经验沉淀，分类 / 标签 / 全文检索 |
+| **审计** | 中间件自动记录写操作，密码令牌脱敏，支持查询与保留期清理 |
 | 告警治理 | 状态流转、批量处置、按批次删除日志、一键封禁源 IP |
 | 自动封禁 | 自动探测 firewalld / ufw / nftables / iptables / Windows 防火墙，按等级与时长封禁并到期解封；默认关闭 + 演练模式 |
-| 可视化 | 指标卡、日志与告警趋势、等级分布、TOP 攻击源 / 规则、GeoIP 世界攻击地图 |
+| 可视化 | 指标卡、日志与告警趋势、等级分布、TOP 攻击源 / 规则、GeoIP 世界攻击地图、**全屏态势大屏（支持专项监控）** |
 | AI 研判 | 可选接 DeepSeek / OpenAI / 通义千问 / Anthropic / Ollama，按需研判单条告警 |
 | 账号 | 管理员 PBKDF2 + JWT 登录，首登强制改密，登录失败限流 |
+
+> 完整的功能对照与实现说明见 [ROADMAP.md](ROADMAP.md)。
 
 ## 技术栈
 
@@ -244,6 +259,10 @@ suppression:
 | `MAX_UPLOAD_MB` / `MAX_UPLOAD_LINES` | `200` / `200000` | 上传大小 / 条数上限 |
 | `CORS_ORIGINS` / `LOCAL_TIMEZONE` / `LOG_LEVEL` | `http://localhost:8080` / `Asia/Shanghai` / `INFO` | 首次部署请改成控制台实际地址；不要用 `*` |
 | `SIEM_GEOIP_ALLOWED_HOSTS` | 空 | 允许在线解析访问的内网主机（逗号分隔），见下文「在线 GeoIP 的内网白名单」 |
+| `OPS_DB_PATH` | `data/ops.db` | 资产 / 工单 / 漏洞 / 情报 / 合规 / 知识库 / 审计库（与 `system.db` 分离） |
+| `ASSET_AUTO_DISCOVERY` | `true` | 资产自动发现开关（后台可热切换） |
+| `RISK_HALF_LIFE_HOURS` | `24` | 风险分时间衰减半衰期 |
+| `AUDIT_RETENTION_DAYS` | `180` | 操作审计保留天数 |
 
 降噪、GeoIP、日志级别、上传限制等多数参数也可在「系统设置」页修改，保存即热生效；`CORS_ORIGINS`、`GEOIP_DB_PATH` 等启动项需重启。配置文件位置：裸机 `/opt/mini-siem/.env`，Docker 项目根目录 `.env`。
 
@@ -394,8 +413,18 @@ sudo bash deploy/install.sh
 | GET/PATCH | `/api/v1/alerts`、`/alerts/{id}` | 告警列表与详情 |
 | POST | `/api/v1/alerts/{id}/ban`、`/alerts/{id}/analyze` | 封禁源 IP / AI 研判 |
 | GET/POST/PUT/DELETE | `/api/v1/rules`、`/rules/reload`、`/rules/import-sigma` | 规则管理 |
-| GET | `/api/v1/stats/overview`、`/timeline`、`/geo`、`/attackers` | 统计与地图 |
-| GET/PUT | `/api/v1/admin/settings`、`/admin/firewall`、`/admin/geoip`、`/admin/ai` | 后台配置 |
+| GET | `/api/v1/stats/overview`、`/timeline`、`/geo`、`/attackers`、`/risk`、`/forecast`、`/anomaly` | 统计、地图、风险量化、趋势预测与异常基线 |
+| GET/PUT | `/api/v1/admin/settings`、`/admin/firewall`、`/admin/geoip`、`/admin/ai`、`/admin/audit` | 后台配置与操作审计 |
+| GET/POST/PUT/DELETE | `/api/v1/assets`、`/assets/ignored` | 资产库与永久忽略列表 |
+| GET/POST/PATCH/DELETE | `/api/v1/tickets`、`/tickets/{id}/comments` | 工单协同处置 |
+| GET | `/api/v1/correlation/chains`、`/trace/impact/{ip}`、`/trace/compromised`、`/trace/timeline` | 关联分析与溯源 |
+| GET/POST/DELETE | `/api/v1/intel`、`/intel/bulk`、`/intel/stats` | 威胁情报 |
+| GET/POST/PATCH/DELETE | `/api/v1/vulns`、`/vulns/bulk` | 漏洞管理 |
+| GET/POST | `/api/v1/compliance/baselines`、`/compliance/check`、`/compliance/results` | 配置合规 |
+| GET/POST/PUT/DELETE | `/api/v1/kb` | 安全知识库 |
+| GET/PUT/POST | `/api/v1/notify`、`/notify/test` | 预警通知 |
+| GET/POST/PUT/DELETE | `/api/v1/response/playbooks`、`/response/runs` | 自动化响应编排 |
+| GET | `/api/v1/reports`、`/reports/export` | 报表生成与导出 |
 | GET | `/api/v1/health` | 健康检查 |
 
 完整参数与响应见 `http://<IP>:8000/docs`。
@@ -405,13 +434,19 @@ sudo bash deploy/install.sh
 ```
 backend/
   app/{api,engine,normalize,storage,models,system}/   # 接口、规则引擎、解析、存储、模型、系统库
+  app/{assets,tickets,intel,ops}/                     # 资产、工单、情报、运营台账（漏洞/合规/知识库）
   rules/{ssh_auth,web_attacks,windows_events,custom_managed}.yml
   reset_admin.py
 frontend/          # React 控制台（Vite 构建产物 dist/ 不入库）
 agent/             # 采集 Agent（siem_agent.py + config.example.yml）
 deploy/            # install.sh + mini-siem.service
 scripts/           # generate_demo_logs.py
+data/
+  siem.db          # 日志与告警（可切换 Elasticsearch）
+  system.db        # 账号、JWT 密钥、后台配置
+  ops.db           # 资产 / 工单 / 漏洞 / 情报 / 合规 / 知识库 / 审计
 docker-compose.yml
+ROADMAP.md         # 功能对照与后续规划
 ```
 
 ## 加固与性能（v1.6）
@@ -483,6 +518,27 @@ SIEM_GEOIP_ALLOWED_HOSTS=geoip.corp.local,10.0.0.9
 4. 开启自动封禁前先演练，确认不会误封合作方 / CDN 出口 IP。
 5. 收紧 `data/` 权限（`chmod 700`）：AI 密钥、JWT 密钥都在这里，AI 密钥为明文存储。
 6. 升级 `fastapi` 以修掉 starlette 已知 CVE（见「加固与性能 → 已知限制」）。
+
+### 平台内置的安全防护
+
+| 攻击面 | 防护措施 |
+| --- | --- |
+| **鉴权** | 120 条 API 路由仅 4 条公开（登录 / 改密 / 健康检查）；JWT 显式限定 HS256，`alg=none` 与算法混淆均无效；改密后旧令牌立即作废 |
+| **SQL 注入** | 所有查询值走参数绑定；排序 / 聚合字段只接受白名单映射，非法值回落到默认 |
+| **路径穿越** | SPA 静态回退用 `is_relative_to` 校验；规则 ID 限 `[a-z0-9_-]{1,63}`；规则文件名为固定值 |
+| **XSS** | 前端不使用 `dangerouslySetInnerHTML`，所有用户输入走 React 文本插值 |
+| **CSRF** | 鉴权走 `Authorization` 头，不使用 Cookie，天然免疫 |
+| **暴力破解** | 登录失败按账号与 IP 双维度限流，约 5 次后返回 429 |
+| **SSRF** | 在线 GeoIP 与通知 Webhook 均拒绝内网 / 环回 / 云元数据地址；只允许 http/https；多地址解析时任一为内网即拒绝。自建内网服务通过 `SIEM_GEOIP_ALLOWED_HOSTS` / `SIEM_NOTIFY_ALLOWED_HOSTS` 放行 |
+| **传输安全** | 出站 HTTPS 请求校验证书，不关闭 TLS 验证 |
+| **点击劫持** | 响应头带 `X-Frame-Options: SAMEORIGIN` 与 CSP `frame-ancestors 'self'` |
+| **内容嗅探** | 响应头带 `X-Content-Type-Options: nosniff` |
+| **正则 DoS** | 规则正则做静态风险检查（长度上限 + 量词嵌套检测），拒绝后才编译 |
+| **敏感信息** | 审计日志对密码 / 令牌 / 密钥整值打码；AI 密钥与 SMTP 密码回显时打码 |
+| **密码存储** | PBKDF2-SHA256，20 万次迭代，随机盐 |
+
+> 未设置 `Strict-Transport-Security`（HSTS）：本项目常见内网 HTTP 部署，强制 HSTS 会把用户挡在门外；
+> 若前面有 nginx 并已启用 HTTPS，建议在 nginx 层添加。
 
 ```bash
 # 裸机

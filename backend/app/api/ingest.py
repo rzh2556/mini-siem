@@ -30,10 +30,18 @@ MAX_EVENTS_PER_REQUEST = 2000
 UPLOAD_CHUNK = 1024 * 1024
 UPLOAD_BATCH = 1000
 PREVIEW_SIZE = 5
-VALID_SOURCE_TYPES = {"auto", "nginx", "apache", "ssh", "linux", "windows", "syslog", "unknown"}
+# 允许来源类型：与 models.schemas.SourceType 保持同步（新增类型时两处都要改）。
+# 前半是主机侧日志，后半是网络与安全设备日志。
+VALID_SOURCE_TYPES = {
+    "auto", "nginx", "apache", "ssh", "linux", "windows", "syslog", "unknown",
+    "firewall", "ids", "vpn", "waf", "cef", "leef",
+}
 # /ingest/raw 的日志类型必须显式合法：非法值会让 build_event 逐条抛异常并被吞掉，
 # 最终表现为 200 + accepted=0，采集方无法察觉自己写错了类型。
-RAW_SOURCE_TYPES = {"nginx", "apache", "ssh", "linux", "windows", "syslog", "unknown"}
+RAW_SOURCE_TYPES = {
+    "nginx", "apache", "ssh", "linux", "windows", "syslog", "unknown",
+    "firewall", "ids", "vpn", "waf", "cef", "leef",
+}
 
 
 @router.post("", response_model=IngestResponse, summary="批量上报日志")

@@ -4,7 +4,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from datetime import datetime, timedelta, timezone
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from app.engine.aggregator import AlertAggregator, ThresholdCounter
 from app.engine.firewall import FirewallManager
@@ -16,10 +16,17 @@ from app.engine.matcher import (
     format_description,
     get_field_value,
 )
+from app.engine import risk as risk_model
 from app.engine.rule_loader import RuleLoader
 from app.models.schemas import AlertSample, IngestEvent, IngestResponse, LogEvent, Rule
 from app.normalize.parsers import build_event
 from app.storage import StorageBackend
+
+if TYPE_CHECKING:  # 仅用于类型标注：运行时避免与 app.assets 形成循环导入
+    from app.assets.discovery import AssetDiscovery
+    from app.engine.notify import Notifier
+    from app.engine.response import ResponseEngine
+    from app.intel.store import IntelStore
 
 logger = logging.getLogger(__name__)
 
@@ -48,6 +55,10 @@ class IngestPipeline:
         aggregator: AlertAggregator,
         geoip: GeoIPResolver,
         firewall: FirewallManager | None = None,
+        asset_discovery: "AssetDiscovery | None" = None,
+        intel: "IntelStore | None" = None,
+        notifier: "Notifier | None" = None,
+        responder: "ResponseEngine | None" = None,
     ) -> None:
         """注入各依赖组件。"""
         self.storage = storage
@@ -56,6 +67,14 @@ class IngestPipeline:
         self.aggregator = aggregator
         self.geoip = geoip
         self.firewall = firewall
+        # 资产自动发现（旁路能力，失败不影响日志入库）
+        self.asset_discovery = asset_discovery
+        # 威胁情报库（内存索引，命中后提升告警风险分）
+        self.intel = intel
+        # 预警通知调度器（后台任务，失败不影响日志入库）
+        self.notifier = notifier
+        # 自动化响应编排：告警落库后按剧本条件触发，动作失败不影响告警本身
+        self.responder = responder
         self.counter = ThresholdCounter()
         # 封禁动作（可能包含外部命令）放到独立任务里执行，避免拖慢日志接收
         self._firewall_tasks: set[asyncio.Task[Any]] = set()
@@ -111,14 +130,24 @@ class IngestPipeline:
             parsed.append(event)
 
         if parsed:
+            # 资产自动发现：只做内存判定 + 每批一次批量落库，放在最前面是为了
+            # 让后续告警页按 host 反查资产时能立刻查到。失败已在 observe() 内部吞掉。
+            if self.asset_discovery is not None:
+                await self.asset_discovery.observe([event.host for event in parsed], now)
             geo_cache = await self._enrich_geo(parsed)
+            # 威胁情报匹配：命中 IOC 的事件打上标签，并把加成系数随命中结果传给告警聚合
+            intel_hits = self._match_intel(parsed)
             # 规则匹配是纯 CPU 计算（正则 + 字段遍历），整批丢到线程里跑。
             # 同步跑在事件循环上时，一批 2000 条日志会让健康检查、页面请求全部排队。
             hits_batch = await asyncio.to_thread(self._match_batch, parsed)
             docs: list[tuple[str, dict[str, Any]]] = []
-            for event, hits in zip(parsed, hits_batch):
+            for index, (event, hits) in enumerate(zip(parsed, hits_batch)):
+                intel = intel_hits[index] if index < len(intel_hits) else None
+                if intel:
+                    # 命中情报的事件打标签，便于日志检索页直接筛出来
+                    event.tags = sorted(set(event.tags) | {"threat_intel", intel["threat"]})
                 for hit in hits:
-                    created = await self._handle_hit(hit, geo_cache, now, realtime)
+                    created = await self._handle_hit(hit, geo_cache, now, realtime, intel)
                     if created:
                         alert_count += 1
                     event.matched_rules.append(hit.rule.id)
@@ -160,6 +189,26 @@ class IngestPipeline:
                 event.geo = cache[event.src_ip]
         return cache
 
+    def _match_intel(self, events: list[LogEvent]) -> list[dict[str, Any] | None]:
+        """用内存 IOC 索引比对整批事件，返回与 events 等长的命中结果。
+
+        情报匹配是纯内存的 set 查询，比规则正则还快，因此直接同步执行；
+        命中计数回写放后台，避免每条命中都写一次库（失败已在 store 内部吞掉）。
+        """
+        if self.intel is None:
+            return [None] * len(events)
+        results: list[dict[str, Any] | None] = []
+        try:
+            for event in events:
+                hit = self.intel.match(event)
+                results.append(hit)
+                if hit:
+                    self.intel.record_hit(hit["ioc_type"], hit["value"])
+        except Exception as exc:  # noqa: BLE001 - 情报匹配失败不能影响日志入库
+            logger.warning("威胁情报匹配失败（已跳过本批）：%s", exc)
+            return [None] * len(events)
+        return results
+
     def _match_batch(self, events: list[LogEvent]) -> list[list[RuleHit]]:
         """整批执行规则匹配（CPU 密集，由线程池调用，见 ``process``）。"""
         results: list[list[RuleHit]] = []
@@ -177,11 +226,14 @@ class IngestPipeline:
         geo_cache: dict[str, Any],
         observed_at: datetime,
         realtime: bool = False,
+        intel: dict[str, Any] | None = None,
     ) -> bool:
         """处理单次规则命中：阈值判断、首次出现判断、告警创建/合并。
 
         ``observed_at`` 是本批的处理时刻（墙钟），只用于冷却与阈值窗口判定；
         事件时间 ``hit.event.timestamp`` 只用于展示与首次出现检测。
+
+        ``intel`` 是该事件命中威胁情报的结果，用于在告警上打标签并提升风险分。
         """
         rule = hit.rule
         event = hit.event
@@ -245,8 +297,15 @@ class IngestPipeline:
             timestamp=event.timestamp,
             geo=geo.model_dump() if geo else None,
             observed_at=observed_at,
+            intel_weight=(intel or {}).get("weight", 1.0),
         )
-        if is_new and realtime and self.firewall is not None:
+        # 风险分由聚合器计算，这里取回最新的用于通知内容
+        risk_score, risk_level = self.aggregator.last_risk(rule.id, group_key)
+        if risk_score <= 0:
+            risk_score, risk_level = risk_model.score(
+                self.aggregator.risk_params, rule.severity, 0, event.timestamp, 1
+            )
+        if is_new and self.firewall is not None and realtime:
             # 只有实时采集的新告警才触发封禁，且不阻塞日志接收
             self._schedule_ban(
                 {
@@ -257,6 +316,27 @@ class IngestPipeline:
                 rule.id,
                 rule.name,
             )
+        if is_new and (self.notifier is not None or self.responder is not None):
+            # 通知与响应编排都需要同一份告警上下文，构造一次后复用
+            alert_context = {
+                "id": alert_id,
+                "rule_id": rule.id,
+                "rule_name": rule.name,
+                "severity": rule.severity,
+                "risk_score": risk_score,
+                "risk_level": risk_level,
+                "host": event.host,
+                "src_ip": src_ip,
+                "count": 1,
+                "last_seen": event.timestamp.isoformat(),
+                "description": description,
+            }
+            if self.notifier is not None:
+                # 预警通知走后台任务：发送失败只统计，不影响日志接收
+                self._schedule_notify(alert_context)
+            if self.responder is not None:
+                # 响应编排同样走后台任务：剧本里可能封禁 IP、建工单、调外部接口
+                self._schedule_respond(alert_context, realtime)
         return is_new
 
     def _schedule_ban(self, alert: dict[str, Any], rule_id: str, rule_name: str) -> None:
@@ -270,6 +350,46 @@ class IngestPipeline:
                 await firewall.handle_alert(alert, rule_id, rule_name)
             except Exception as exc:  # 封禁属于旁路能力，绝不能影响日志处理
                 logger.warning("自动封禁执行异常（规则 %s）：%s", rule_id, exc)
+
+        task = asyncio.create_task(runner())
+        self._firewall_tasks.add(task)
+        task.add_done_callback(self._firewall_tasks.discard)
+
+    def _schedule_notify(self, alert: dict[str, Any]) -> None:
+        """把通知发送排到后台任务，失败只记日志与统计。"""
+        if self.notifier is None:
+            return
+        notifier = self.notifier
+
+        async def runner() -> None:
+            try:
+                await notifier.notify_alert(alert)
+            except Exception as exc:  # noqa: BLE001 - 通知属于旁路能力
+                logger.warning("预警通知执行异常：%s", exc)
+
+        task = asyncio.create_task(runner())
+        self._firewall_tasks.add(task)
+        task.add_done_callback(self._firewall_tasks.discard)
+
+    def _schedule_respond(self, alert: dict[str, Any], realtime: bool) -> None:
+        """把响应剧本执行排到后台任务，失败只记日志。"""
+        if self.responder is None:
+            return
+        responder = self.responder
+
+        async def runner() -> None:
+            try:
+                runs = await responder.handle_alert(alert, realtime=realtime)
+                for run in runs:
+                    logger.info(
+                        "响应剧本「%s」已执行（%s）：成功 %s / 失败 %s",
+                        run["playbook_name"],
+                        run["trigger_reason"],
+                        run["succeeded"],
+                        run["failed"],
+                    )
+            except Exception as exc:  # noqa: BLE001 - 响应编排属于旁路能力
+                logger.warning("响应编排执行异常：%s", exc)
 
         task = asyncio.create_task(runner())
         self._firewall_tasks.add(task)

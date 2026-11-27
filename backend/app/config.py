@@ -35,6 +35,9 @@ class Settings(BaseSettings):
     token_expire_hours: int = 12
     # 账号密码等系统数据使用的独立 SQLite 库（与日志存储后端无关）
     system_db_path: str = "data/system.db"
+    # 资产等安全运营业务数据使用的独立 SQLite 库：与 system.db 分开，
+    # 避免资产增删改与登录鉴权争抢同一把库锁，也便于单独备份业务数据
+    ops_db_path: str = "data/ops.db"
 
     # ---------- 服务 ----------
     agent_token: str = "change-me-agent-token"
@@ -56,6 +59,24 @@ class Settings(BaseSettings):
     # ---------- 规则 ----------
     rules_dir: str = "rules"
     rules_reload_interval: int = 60
+
+    # ---------- 资产 ----------
+    # 资产自动发现总开关：开启时日志里首次出现的主机名会自动建为资产
+    # （status=unknown / importance=3 / asset_type=unknown，不做任何命名猜测）。
+    # 关闭后只保留手工维护的资产，已在内存缓存中的主机名不再新增。
+    asset_auto_discovery: bool = True
+
+    # ---------- 风险量化 ----------
+    # 时间衰减半衰期（小时）：告警风险分每过这么长时间减半
+    risk_half_life_hours: float = 24.0
+    # 威胁等级权重：留空使用引擎默认值（critical=10 / high=6 / medium=3 / low=1）
+    risk_severity_weights: dict[str, float] = {}
+    # 资产重要性权重（1~5）：留空使用默认值（0.5 / 0.8 / 1.0 / 1.5 / 2.0）
+    risk_importance_weights: dict[str, float] = {}
+
+    # ---------- 操作审计 ----------
+    # 审计记录保留天数，超期由维护任务自动清理
+    audit_retention_days: int = 180
 
     # ---------- 时间处理 ----------
     # 无时区信息的日志时间按该时区解释；规则 time_window 也按该时区判断。

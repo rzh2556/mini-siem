@@ -106,7 +106,11 @@ guard_install_dir() {
 }
 
 # ---------- 升级前备份 ----------
-# 升级会覆盖 backend/ 与 rules/，但 data/（SQLite 库）和 .env（令牌/密钥）必须保留。
+# 升级会覆盖 backend/ 与 rules/，但 data/ 与 .env（令牌/密钥）必须保留。
+# data/ 目录里现在有三类库，统一打包即可覆盖：
+#   siem.db    日志与告警（WAL 模式下需连 -wal/-shm 一起复制，tar 整目录天然满足）
+#   system.db  账号 / JWT 密钥 / 后台配置
+#   ops.db     资产 / 工单 / 漏洞 / 情报 / 合规 / 知识库 / 审计
 # 先打包再继续；打包失败就中止，宁可没升级也不能把用户数据弄丢。
 backup_before_upgrade() {
     local stamp="" backup_file="" items=()
@@ -707,6 +711,17 @@ gen_token() {
     head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n'
 }
 
+# 向已存在的 .env 追加一段带标题的配置（升级时补齐新增项用）。
+# 追加而不是重写：保留用户已改过的其它配置，且重跑脚本不会重复追加。
+append_env_block() {
+    local title="$1"
+    local body="$2"
+    {
+        printf '\n# ---- %s（install.sh 升级时自动补充）----\n' "${title}"
+        printf '%s\n' "${body}"
+    } >> "${INSTALL_DIR}/.env"
+}
+
 write_env() {
     local token=""
     if [ -f "${INSTALL_DIR}/.env" ]; then
@@ -725,6 +740,27 @@ write_env() {
                 "${SERVICE_PORT}" >> "${INSTALL_DIR}/.env"
         fi
         log "已同步端口到 .env：SERVICE_PORT=${SERVICE_PORT}"
+
+        # 老版本的 .env 没有 OPS_DB_PATH，而后端工作目录是 INSTALL_DIR/backend，
+        # 相对路径会把 ops.db 落到 backend/data/ 下，与备份的 data/ 分开。
+        # 这里统一补成绝对路径，保证升级后三类数据库仍在同一目录。
+        if ! grep -q '^OPS_DB_PATH=' "${INSTALL_DIR}/.env" 2>/dev/null; then
+            append_env_block "存储与运营数据" \
+"# 资产/工单/漏洞/情报/合规/知识库/审计使用的独立库（升级时由 install.sh 补写）
+OPS_DB_PATH=${INSTALL_DIR}/data/ops.db"
+            log "已在 .env 中补写 OPS_DB_PATH=${INSTALL_DIR}/data/ops.db"
+        fi
+        # 同样补齐新增的可选配置项，避免老安装缺少说明、日后不知道有这个开关
+        if ! grep -q '^ASSET_AUTO_DISCOVERY=' "${INSTALL_DIR}/.env" 2>/dev/null; then
+            append_env_block "资产与风险量化" \
+"# 资产自动发现总开关（后台可热切换；关闭后日志中的新主机名不再自动建资产）
+ASSET_AUTO_DISCOVERY=true
+# 风险分时间衰减半衰期（小时）
+RISK_HALF_LIFE_HOURS=24
+# 操作审计保留天数
+AUDIT_RETENTION_DAYS=180"
+            log "已在 .env 中补写资产与风险量化的默认配置"
+        fi
         return
     fi
 
@@ -746,11 +782,23 @@ SERVICE_PORT=${SERVICE_PORT}
 STORAGE_BACKEND=sqlite
 SQLITE_PATH=${INSTALL_DIR}/data/siem.db
 SYSTEM_DB_PATH=${INSTALL_DIR}/data/system.db
+# 资产/工单/漏洞/情报/合规/知识库/审计使用的独立库。
+# 必须写绝对路径：后端进程的工作目录是 ${INSTALL_DIR}/backend，
+# 沿用相对路径 data/ops.db 会落到 backend/data/ 下，与备份脚本、.gitignore 的 data/ 不一致。
+OPS_DB_PATH=${INSTALL_DIR}/data/ops.db
 ES_RETENTION_DAYS=30
 
 # ---- 规则目录 ----
 RULES_DIR=${INSTALL_DIR}/rules
 RULES_RELOAD_INTERVAL=60
+
+# ---- 资产与风险量化 ----
+# 资产自动发现总开关（后台可热切换）
+ASSET_AUTO_DISCOVERY=true
+# 风险分时间衰减半衰期（小时）；权重留空用内置默认值，后台可热改
+RISK_HALF_LIFE_HOURS=24
+# 操作审计保留天数
+AUDIT_RETENTION_DAYS=180
 
 # ---- 文件上传（EVTX 安全日志可能较大）----
 MAX_UPLOAD_MB=200
@@ -779,6 +827,10 @@ GEOIP_DB_PATH=
 GEOIP_ONLINE_FALLBACK=true
 # 离线库加载成功时是否跳过在线解析（开启可避免上传日志时逐个 IP 联网造成卡顿）
 GEOIP_OFFLINE_ONLY=false
+# 出站地址白名单（SSRF 防护）：在线 GeoIP 与通知 Webhook 默认拒绝内网/云元数据地址，
+# 如需访问自建内网服务，把主机名填在这里（逗号分隔）
+SIEM_GEOIP_ALLOWED_HOSTS=
+SIEM_NOTIFY_ALLOWED_HOSTS=
 
 # ---- 时间处理（必须与日志来源主机时区一致，否则时段规则会反向误判）----
 LOCAL_TIMEZONE=Asia/Shanghai

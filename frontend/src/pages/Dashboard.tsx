@@ -1,17 +1,19 @@
 /** 仪表盘页面：展示核心指标、日志/告警趋势、分布图与 TOP 排行，30 秒自动刷新。 */
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Card, Col, Empty, Row, Segmented, Table, Tag } from 'antd';
-import { AlertOutlined, BugOutlined, FileTextOutlined, ThunderboltOutlined } from '@ant-design/icons';
+import { AlertOutlined, BugOutlined, FileTextOutlined, SafetyOutlined, ThunderboltOutlined } from '@ant-design/icons';
 import ReactECharts from 'echarts-for-react';
 import { graphic } from 'echarts';
 import type { EChartsOption } from 'echarts';
 import type { ColumnsType } from 'antd/es/table';
 import dayjs from 'dayjs';
-import { fetchGeo, fetchOverview, fetchTimeline } from '../api/endpoints';
+import { fetchForecast, fetchGeo, fetchOverview, fetchRiskOverview, fetchTimeline } from '../api/endpoints';
 import type {
+  ForecastResponse,
   GeoAttacker,
   NameCount,
   OverviewResponse,
+  RiskOverview,
   Severity,
   TimelineResponse,
   TopSrcIp,
@@ -41,6 +43,9 @@ export default function Dashboard() {
   const [overview, setOverview] = useState<OverviewResponse | null>(null);
   const [timeline, setTimeline] = useState<TimelineResponse | null>(null);
   const [geo, setGeo] = useState<GeoAttacker[]>([]);
+  const [risk, setRisk] = useState<RiskOverview | null>(null);
+  // 趋势预测：与历史趋势图叠加展示，无数据时不影响原有图表
+  const [forecast, setForecast] = useState<ForecastResponse | null>(null);
   const [loading, setLoading] = useState(true);
   // 图表配色来自当前主题（canvas 拿不到 CSS 变量，只能取真实色值）
   const { chart, palette } = useTheme();
@@ -49,14 +54,20 @@ export default function Dashboard() {
   const load = useCallback(async () => {
     setLoading(true);
     try {
-      const [overviewData, timelineData, geoData] = await Promise.all([
+      const [overviewData, timelineData, geoData, riskData] = await Promise.all([
         fetchOverview(hours),
         fetchTimeline(hours, INTERVAL_BY_HOURS[hours] ?? '1h'),
         fetchGeo(hours),
+        fetchRiskOverview(hours),
       ]);
       setOverview(overviewData);
       setTimeline(timelineData);
       setGeo(geoData.attackers);
+      setRisk(riskData);
+      // 预测失败不应让整个仪表盘报错，单独静默处理
+      fetchForecast(hours, INTERVAL_BY_HOURS[hours] ?? '1h')
+        .then(setForecast)
+        .catch(() => setForecast(null));
     } catch {
       // 请求失败时保留上一次数据，仅结束加载态
     } finally {
@@ -95,17 +106,37 @@ export default function Dashboard() {
     [chart],
   );
 
-  /** 日志/告警双 Y 轴趋势折线图配置 */
-  const timelineOption: EChartsOption = useMemo(
-    () => ({
+  /** 日志/告警双 Y 轴趋势折线图配置（含趋势预测外推） */
+  const timelineOption: EChartsOption = useMemo(() => {
+    // 预测点接在历史序列之后：用 null 占位，让虚线从历史末端接续
+    const forecastAlerts = forecast?.available ? forecast.alerts.points : [];
+
+    const historyLabels = points.map((point) => dayjs(point.time).format('MM-DD HH:mm'));
+    const futureLabels = (forecast?.future_times ?? []).map((time) =>
+      dayjs(time).format('MM-DD HH:mm'),
+    );
+    const categories = [...historyLabels, ...futureLabels];
+
+    /** 在实际点前补 null，使预测线从历史末端开始连续 */
+    const padForecast = (values: number[]) => [
+      ...Array(Math.max(0, points.length - 1)).fill(null),
+      points.length > 0 ? points[points.length - 1].alerts : null,
+      ...values,
+    ];
+
+    return {
       backgroundColor: 'transparent',
       tooltip: { trigger: 'axis', ...axisStyle.tooltip },
-      legend: { data: ['日志量', '告警量'], textStyle: { color: axisStyle.axis.color }, top: 0 },
+      legend: {
+        data: ['日志量', '告警量', ...(forecast?.available ? ['告警量预测'] : [])],
+        textStyle: { color: axisStyle.axis.color },
+        top: 0,
+      },
       grid: { left: 60, right: 60, top: 42, bottom: 46 },
       xAxis: {
         type: 'category',
         boundaryGap: false,
-        data: points.map((point) => dayjs(point.time).format('MM-DD HH:mm')),
+        data: categories,
         axisLine: { lineStyle: { color: axisStyle.split.color } },
         axisLabel: { color: axisStyle.axis.color, hideOverlap: true },
       },
@@ -159,10 +190,24 @@ export default function Dashboard() {
           itemStyle: { color: chart.severity.high },
           lineStyle: { width: 2, type: 'dashed' },
         },
+        // 预测线：点线 + 更浅的颜色，与实测数据明确区分
+        ...(forecast?.available
+          ? [
+              {
+                name: '告警量预测',
+                type: 'line' as const,
+                smooth: true,
+                showSymbol: false,
+                yAxisIndex: 1,
+                data: padForecast(forecastAlerts),
+                itemStyle: { color: chart.severity.medium },
+                lineStyle: { width: 2, type: 'dotted' as const, opacity: 0.9 },
+              },
+            ]
+          : []),
       ],
-    }),
-    [points, axisStyle, chart],
-  );
+    };
+  }, [points, axisStyle, chart, forecast]);
 
   /** 告警等级分布环形图配置 */
   const severityOption: EChartsOption = useMemo(() => {
@@ -318,7 +363,30 @@ export default function Dashboard() {
       </div>
 
       <Row gutter={[16, 16]}>
-        <Col xs={24} sm={12} xl={6}>
+        <Col xs={24} sm={12} xl={5}>
+          {/* 安全评分：0~100，越高越安全；由风险分总量归一化得到 */}
+          <StatCard
+            title="安全评分"
+            value={risk?.safety_score ?? 100}
+            valueText={risk ? risk.safety_score.toFixed(1) : '—'}
+            icon={<SafetyOutlined />}
+            color={
+              !risk || risk.safety_score >= 80
+                ? palette.success
+                : risk.safety_score >= 60
+                  ? palette.warning
+                  : palette.danger
+            }
+            hint={
+              risk
+                ? `风险总量 ${formatNumber(Math.round(risk.total_risk))} · 未处置 ${formatNumber(
+                    risk.active_alerts,
+                  )} 条`
+                : '暂无风险数据'
+            }
+          />
+        </Col>
+        <Col xs={24} sm={12} xl={5}>
           <StatCard
             title="日志总量"
             value={overview?.logs_total ?? 0}
@@ -327,7 +395,7 @@ export default function Dashboard() {
             hint={`统计范围：${rangeLabel}`}
           />
         </Col>
-        <Col xs={24} sm={12} xl={6}>
+        <Col xs={24} sm={12} xl={5}>
           <StatCard
             title="告警总量"
             value={alertsTotal}
@@ -336,7 +404,7 @@ export default function Dashboard() {
             hint={`未处理 ${formatNumber(openAlerts)} 条`}
           />
         </Col>
-        <Col xs={24} sm={12} xl={6}>
+        <Col xs={24} sm={12} xl={5}>
           <StatCard
             title="未处理告警"
             value={openAlerts}
@@ -349,7 +417,7 @@ export default function Dashboard() {
             }
           />
         </Col>
-        <Col xs={24} sm={12} xl={6}>
+        <Col xs={24} sm={12} xl={4}>
           <StatCard
             title="严重告警数"
             value={seriousAlerts}

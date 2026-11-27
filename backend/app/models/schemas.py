@@ -8,7 +8,28 @@ from pydantic import BaseModel, ConfigDict, Field
 
 Severity = Literal["low", "medium", "high", "critical"]
 AlertStatus = Literal["open", "acknowledged", "closed"]
-SourceType = Literal["nginx", "apache", "ssh", "windows", "syslog", "linux", "unknown"]
+# 日志来源类型：前 7 类是主机侧日志，后 4 类是网络与安全设备
+SourceType = Literal[
+    "nginx",      # Web 访问日志
+    "apache",
+    "ssh",        # SSH 认证
+    "windows",    # Windows 事件日志
+    "syslog",     # 通用系统日志
+    "linux",      # Linux 系统/审计日志
+    "firewall",   # 防火墙：iptables/ufw/pfsense/华为/思科 ACL
+    "ids",        # 入侵检测：Snort/Suricata 告警
+    "vpn",        # VPN 与堡垒机登录
+    "waf",        # Web 应用防火墙
+    "cef",        # 通用 CEF 格式（ArcSight 系安全设备）
+    "leef",       # 通用 LEEF 格式（QRadar 系安全设备）
+    "unknown",
+]
+
+# 资产类型：自动发现出来的资产一律为 unknown，不做任何基于主机名的猜测
+AssetType = Literal["server", "terminal", "network", "security", "other", "unknown"]
+AssetStatus = Literal["online", "offline", "unknown"]
+# 资产来源：manual 手工录入 / auto 自动发现
+AssetSource = Literal["manual", "auto"]
 
 
 def utcnow() -> datetime:
@@ -102,6 +123,13 @@ class Alert(BaseModel):
     samples: list[AlertSample] = Field(default_factory=list)
     geo: GeoInfo | None = None
     ack_comment: str | None = None
+
+    # 风险量化：落库时按「威胁等级 × 资产重要性 × 时间衰减 × 次数」计算并持久化，
+    # 既能按风险分排序，也让历史告警带着当时的口径，不受后续权重调整影响。
+    risk_score: float = 0.0
+    risk_level: Literal["low", "medium", "high", "critical"] = "low"
+    # 计算时使用的资产重要性（0 表示该主机尚未登记为资产）
+    asset_importance: int = 0
 
     created_at: datetime = Field(default_factory=utcnow)
     updated_at: datetime = Field(default_factory=utcnow)
@@ -280,6 +308,11 @@ class SettingsUpdate(BaseModel):
     rules_reload_interval: int | None = Field(default=None, ge=5, le=3600)
     max_upload_mb: int | None = Field(default=None, ge=1, le=4096)
     max_upload_lines: int | None = Field(default=None, ge=10_000, le=2_000_000)
+    asset_auto_discovery: bool | None = None
+    # 风险量化参数：半衰期（小时）与各等级权重，改后只影响新产生的告警
+    risk_half_life_hours: float | None = Field(default=None, ge=0.5, le=24 * 365)
+    risk_severity_weights: dict[str, float] | None = None
+    risk_importance_weights: dict[str, float] | None = None
 
 
 class AlertUpdate(BaseModel):
@@ -556,5 +589,355 @@ class GeoTestResponse(BaseModel):
     url: str = ""
     # 本次结果来自哪个通道：online / offline，空串表示未解析成功
     source: str = ""
+
+
+# ---------------- 资产 ----------------
+
+
+class Asset(BaseModel):
+    """资产对象：把日志里零散出现的 host 字符串升级为有属性的实体。
+
+    自动发现只负责「登记」，不猜测任何属性——新建资产时 asset_type 恒为 unknown、
+    importance 恒为中间值 3、status 恒为 unknown，其余字段留空等待人工补录。
+    """
+
+    id: str
+    hostname: str
+    display_name: str | None = None
+    ip: str | None = None
+    mac: str | None = None
+    os: str | None = None
+    asset_type: AssetType = "unknown"
+    # 1~5，数值越大越重要；参与后续风险评分计算
+    importance: int = 3
+    owner: str | None = None
+    department: str | None = None
+    tags: list[str] = Field(default_factory=list)
+    status: AssetStatus = "unknown"
+    source: AssetSource = "manual"
+    note: str | None = None
+    first_seen: datetime
+    last_seen: datetime
+    created_at: datetime
+    updated_at: datetime
+
+
+class AssetCreate(BaseModel):
+    """手工新建资产：只有主机名必填，其余留空后由采集或人工补齐。"""
+
+    hostname: str = Field(min_length=1, max_length=255)
+    display_name: str | None = Field(default=None, max_length=255)
+    ip: str | None = Field(default=None, max_length=64)
+    mac: str | None = Field(default=None, max_length=64)
+    os: str | None = Field(default=None, max_length=128)
+    asset_type: AssetType = "unknown"
+    importance: int = Field(default=3, ge=1, le=5)
+    owner: str | None = Field(default=None, max_length=128)
+    department: str | None = Field(default=None, max_length=128)
+    tags: list[str] = Field(default_factory=list)
+    status: AssetStatus = "unknown"
+    note: str | None = Field(default=None, max_length=2000)
+
+
+class AssetUpdate(BaseModel):
+    """更新资产：只提交需要修改的字段（None 表示保持原值）。"""
+
+    hostname: str | None = Field(default=None, min_length=1, max_length=255)
+    display_name: str | None = Field(default=None, max_length=255)
+    ip: str | None = Field(default=None, max_length=64)
+    mac: str | None = Field(default=None, max_length=64)
+    os: str | None = Field(default=None, max_length=128)
+    asset_type: AssetType | None = None
+    importance: int | None = Field(default=None, ge=1, le=5)
+    owner: str | None = Field(default=None, max_length=128)
+    department: str | None = Field(default=None, max_length=128)
+    tags: list[str] | None = None
+    status: AssetStatus | None = None
+    note: str | None = Field(default=None, max_length=2000)
+
+
+class AssetBulkUpdate(BaseModel):
+    """批量标注：给选中的资产统一设置重要性 / 责任人 / 部门 / 类型 / 状态。"""
+
+    ids: list[str] = Field(min_length=1, max_length=1000)
+    asset_type: AssetType | None = None
+    importance: int | None = Field(default=None, ge=1, le=5)
+    owner: str | None = Field(default=None, max_length=128)
+    department: str | None = Field(default=None, max_length=128)
+    status: AssetStatus | None = None
+
+
+class AssetList(BaseModel):
+    """资产分页结果。"""
+
+    total: int
+    items: list[Asset]
+    # 自动发现总开关的当前状态，前端据此展示「已暂停自动发现」提示
+    auto_discovery: bool = True
+
+
+class AssetStats(BaseModel):
+    """资产统计：列表页顶部的汇总条与分布图。"""
+
+    total: int
+    # 按来源：手工录入 / 自动发现
+    manual: int = 0
+    auto: int = 0
+    # 尚未补录任何属性的自动发现资产数量，用于提醒「有待标注」
+    unannotated: int = 0
+    by_type: dict[str, int] = Field(default_factory=dict)
+    by_importance: dict[str, int] = Field(default_factory=dict)
+    by_department: dict[str, int] = Field(default_factory=dict)
+    by_status: dict[str, int] = Field(default_factory=dict)
+
+
+class IgnoredHost(BaseModel):
+    """永久忽略的主机名：删除资产后登记在此，后续采集不再自动重建。"""
+
+    hostname: str
+    note: str | None = None
+    operator: str | None = None
+    created_at: datetime
+
+
+class IgnoredHostCreate(BaseModel):
+    """新增忽略项。"""
+
+    hostname: str = Field(min_length=1, max_length=255)
+    note: str | None = Field(default=None, max_length=500)
+
+
+# ---------------- 操作审计 ----------------
+
+AuditMethod = Literal["POST", "PUT", "PATCH", "DELETE"]
+
+
+class AuditLog(BaseModel):
+    """一条操作审计记录。"""
+
+    id: int
+    ts: datetime
+    username: str | None = None
+    action: str
+    method: str
+    path: str
+    status: int
+    domain: str | None = None
+    detail: str | None = None
+    ip: str | None = None
+    user_agent: str | None = None
+
+
+class AuditList(BaseModel):
+    """审计分页结果。"""
+
+    total: int
+    items: list[AuditLog]
+
+
+# ---------------- 工单 ----------------
+
+TicketStatus = Literal["open", "in_progress", "review", "closed"]
+TicketPriority = Literal["critical", "high", "medium", "low"]
+
+
+class TicketComment(BaseModel):
+    """工单处置记录入参。"""
+
+    content: str = Field(min_length=1, max_length=4000)
+
+
+class TicketCreate(BaseModel):
+    """新建工单入参；title 可留空，由告警上下文自动生成。"""
+
+    title: str | None = Field(default=None, max_length=255)
+    description: str | None = Field(default=None, max_length=4000)
+    alert_id: str | None = None
+    host: str | None = None
+    src_ip: str | None = None
+    severity: Severity | None = None
+    risk_score: float | None = None
+    priority: TicketPriority | None = None
+    assignee: str | None = Field(default=None, max_length=128)
+
+
+class TicketUpdate(BaseModel):
+    """更新工单入参（全部可选）。"""
+
+    status: TicketStatus | None = None
+    assignee: str | None = Field(default=None, max_length=128)
+    priority: TicketPriority | None = None
+    resolution: str | None = Field(default=None, max_length=4000)
+    comment: str | None = Field(default=None, max_length=4000)
+
+
+class TicketList(BaseModel):
+    """工单分页结果。"""
+
+    total: int
+    items: list[dict[str, Any]]
+
+
+class TicketStats(BaseModel):
+    """工单统计。"""
+
+    total: int
+    by_status: dict[str, int]
+    overdue: int
+    by_assignee: dict[str, int]
+
+
+# ---------------- 威胁情报 ----------------
+
+IocType = Literal["ip", "domain", "url", "hash", "user_agent"]
+
+
+class IocCreate(BaseModel):
+    """新增 IOC 入参。"""
+
+    ioc_type: IocType
+    value: str = Field(min_length=1, max_length=1024)
+    threat: str = Field(default="unknown", max_length=32)
+    severity: Severity = "medium"
+    note: str | None = Field(default=None, max_length=1000)
+    # TTL 天数；留空表示永久有效
+    ttl_days: int | None = Field(default=None, ge=1, le=3650)
+
+
+class IocBulkImport(BaseModel):
+    """批量导入入参。"""
+
+    items: list[IocCreate] = Field(min_length=1, max_length=5000)
+    source: str | None = Field(default=None, max_length=128)
+
+
+class IocList(BaseModel):
+    """IOC 分页结果。"""
+
+    total: int
+    items: list[dict[str, Any]]
+
+
+class IocStats(BaseModel):
+    """情报统计。"""
+
+    total: int
+    active: int
+    expired: int
+    by_type: dict[str, int]
+    by_threat: dict[str, int]
+    top_hits: list[dict[str, Any]]
+
+
+# ---------------- 漏洞 ----------------
+
+VulnStatus = Literal["discovered", "assessing", "fixing", "fixed", "verified", "ignored"]
+
+
+class VulnCreate(BaseModel):
+    """新增 / 导入漏洞。"""
+
+    title: str = Field(min_length=1, max_length=255)
+    hostname: str | None = Field(default=None, max_length=255)
+    cve_id: str | None = Field(default=None, max_length=64)
+    description: str | None = Field(default=None, max_length=4000)
+    # 留空时按 CVSS 分值自动推断（默认值不能写死成 medium，否则 CVSS 推断永远不生效）
+    severity: Severity | None = None
+    cvss: float = Field(default=0.0, ge=0, le=10)
+    source: str | None = Field(default=None, max_length=64)
+    solution: str | None = Field(default=None, max_length=2000)
+
+
+class VulnUpdate(BaseModel):
+    """更新漏洞状态与处置信息。"""
+
+    status: VulnStatus | None = None
+    severity: Severity | None = None
+    solution: str | None = Field(default=None, max_length=2000)
+    hostname: str | None = Field(default=None, max_length=255)
+
+
+class VulnBulkImport(BaseModel):
+    """批量导入漏洞（CSV / 扫描器导出）。"""
+
+    items: list[VulnCreate] = Field(min_length=1, max_length=5000)
+    source: str | None = Field(default=None, max_length=64)
+
+
+# ---------------- 配置合规 ----------------
+
+class ComplianceRun(BaseModel):
+    """执行一次基线检查。"""
+
+    baseline: str | None = Field(default=None, max_length=64, description="留空表示全部基线")
+    hours: int = Field(default=168, ge=1, le=8760)
+
+
+# ---------------- 安全知识库 ----------------
+
+class KbArticleCreate(BaseModel):
+    """知识库文章入参。"""
+
+    title: str = Field(min_length=1, max_length=255)
+    category: str = Field(default="其他", max_length=64)
+    tags: list[str] = Field(default_factory=list)
+    content: str = Field(min_length=1, max_length=50000)
+
+
+# ---------------- 预警通知 ----------------
+
+class NotifyChannel(BaseModel):
+    """通知渠道配置。"""
+
+    type: Literal["webhook", "email", "dingtalk", "wecom", "generic"]
+    name: str = Field(min_length=1, max_length=64)
+    enabled: bool = True
+    # Webhook / IM 的地址
+    url: str | None = Field(default=None, max_length=512)
+    # 邮件相关
+    smtp_host: str | None = Field(default=None, max_length=255)
+    smtp_port: int = Field(default=465, ge=1, le=65535)
+    smtp_user: str | None = Field(default=None, max_length=255)
+    smtp_password: str | None = Field(default=None, max_length=512)
+    mail_to: str | None = Field(default=None, max_length=1024, description="多个收件人用逗号分隔")
+    use_ssl: bool = True
+
+
+class NotifyConfigUpdate(BaseModel):
+    """通知配置更新。"""
+
+    enabled: bool | None = None
+    # 触发通知的最低风险等级
+    min_risk_level: Severity | None = None
+    # 触发通知的最低风险分（0 表示不限制）
+    min_risk_score: float | None = Field(default=None, ge=0)
+    # 静默期（秒）：同一规则同一主机在该时间内只通知一次
+    silence_seconds: int | None = Field(default=None, ge=0, le=86400)
+    channels: list[NotifyChannel] | None = None
+
+
+# ---------------- 自动化响应编排 ----------------
+
+
+class PlaybookSave(BaseModel):
+    """剧本保存入参。"""
+
+    id: str = Field(min_length=2, max_length=64)
+    name: str = Field(min_length=1, max_length=128)
+    description: str = Field(default="", max_length=1000)
+    enabled: bool = True
+    # 触发条件：min_risk_level / min_risk_score / severity / rule_ids / hosts / only_realtime
+    trigger: dict[str, Any] = Field(default_factory=dict)
+    # 动作列表：[{type: ban_ip, seconds: 3600}, ...]
+    actions: list[dict[str, Any]] = Field(default_factory=list, max_length=20)
+    stop_on_error: bool = False
+    dry_run: bool = False
+    cooldown_seconds: int = Field(default=300, ge=0, le=86400)
+
+
+class PlaybookRunRequest(BaseModel):
+    """手动执行剧本入参。"""
+
+    alert_id: str = Field(min_length=1, max_length=128)
 
 

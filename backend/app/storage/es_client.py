@@ -77,6 +77,10 @@ ALERT_MAPPING: dict[str, Any] = {
         "description": {"type": "text"},
         "tags": {"type": "keyword"},
         "ack_comment": {"type": "text"},
+        # 风险量化：float 便于范围过滤与排序，risk_level 用于聚合分布
+        "risk_score": {"type": "float"},
+        "risk_level": {"type": "keyword"},
+        "asset_importance": {"type": "integer"},
         "samples": {"type": "object", "enabled": False},
         "geo": {
             "properties": {

@@ -81,6 +81,14 @@ services:
       - JWT_SECRET=${JWT_SECRET:?JWT_SECRET must be set}
       - TOKEN_EXPIRE_HOURS=${TOKEN_EXPIRE_HOURS:-12}
       - SYSTEM_DB_PATH=/app/data/system.db
+      # 资产等安全运营业务数据（独立库，便于单独备份）
+      - OPS_DB_PATH=${OPS_DB_PATH:-/app/data/ops.db}
+      # 资产自动发现总开关（后台可热切换）
+      - ASSET_AUTO_DISCOVERY=${ASSET_AUTO_DISCOVERY:-true}
+      # 风险量化：时间衰减半衰期（小时）；权重留空用内置默认值
+      - RISK_HALF_LIFE_HOURS=${RISK_HALF_LIFE_HOURS:-24}
+      # 操作审计保留天数
+      - AUDIT_RETENTION_DAYS=${AUDIT_RETENTION_DAYS:-180}
       - RULES_DIR=/app/rules
       - RULES_RELOAD_INTERVAL=${RULES_RELOAD_INTERVAL:-60}
       # 朴素时间戳与规则 time_window 按此时区解释，需与日志来源主机时区一致
@@ -89,6 +97,9 @@ services:
       - MAX_UPLOAD_LINES=${MAX_UPLOAD_LINES:-200000}
       - GEOIP_DB_PATH=${GEOIP_DB_PATH:-/app/geoip/GeoLite2-City.mmdb}
       - GEOIP_ONLINE_FALLBACK=${GEOIP_ONLINE_FALLBACK:-true}
+      # 出站地址白名单（SSRF 防护的逃生口）：自建内网 GeoIP / 通知服务时填写主机名
+      - SIEM_GEOIP_ALLOWED_HOSTS=${SIEM_GEOIP_ALLOWED_HOSTS:-}
+      - SIEM_NOTIFY_ALLOWED_HOSTS=${SIEM_NOTIFY_ALLOWED_HOSTS:-}
       - ALERT_COOLDOWN=${ALERT_COOLDOWN:-300}
       - MIN_ALERT_SEVERITY=${MIN_ALERT_SEVERITY:-low}
       - IP_WHITELIST=${IP_WHITELIST:-127.0.0.1,::1}

@@ -7,7 +7,20 @@ export type Severity = 'low' | 'medium' | 'high' | 'critical';
 export type AlertStatus = 'open' | 'acknowledged' | 'closed';
 
 /** 日志来源类型 */
-export type SourceType = 'nginx' | 'apache' | 'ssh' | 'windows' | 'syslog' | 'linux' | 'unknown';
+export type SourceType =
+  | 'nginx'
+  | 'apache'
+  | 'ssh'
+  | 'windows'
+  | 'syslog'
+  | 'linux'
+  | 'firewall'
+  | 'ids'
+  | 'vpn'
+  | 'waf'
+  | 'cef'
+  | 'leef'
+  | 'unknown';
 
 /** 规则类型 */
 export type RuleType = 'match' | 'threshold' | 'first_seen';
@@ -162,6 +175,12 @@ export interface Alert {
   samples?: AlertSample[] | null;
   geo?: GeoInfo | null;
   ack_comment?: string | null;
+  /** 风险分：威胁等级 × 资产重要性 × 时间衰减 × 次数 */
+  risk_score?: number | null;
+  /** 风险等级：按风险分划分，不一定等于规则声明的 severity */
+  risk_level?: Severity | null;
+  /** 计算风险分时用到的资产重要性，0 表示该主机未登记为资产 */
+  asset_importance?: number | null;
   created_at?: string | null;
   updated_at?: string | null;
 }
@@ -370,6 +389,8 @@ export interface EditableSettings {
   max_upload_mb: number;
   /** 单文件最多解析的日志条数 */
   max_upload_lines: number;
+  /** 资产自动发现总开关：关闭后日志里新出现的主机名不再自动建资产 */
+  asset_auto_discovery: boolean;
 }
 
 /** 只读部署参数 */
@@ -423,7 +444,7 @@ export interface SystemInfo {
 }
 
 /** 告警列表可排序字段 */
-export type AlertSortField = 'last_seen' | 'first_seen' | 'count';
+export type AlertSortField = 'last_seen' | 'first_seen' | 'count' | 'risk_score';
 
 /** 告警列表查询参数 */
 export interface AlertQuery {
@@ -442,6 +463,8 @@ export interface AlertQuery {
   sort?: AlertSortField;
   /** 排序方向 */
   order?: 'asc' | 'desc';
+  /** 只看风险分不低于该值的告警 */
+  min_risk?: number;
 }
 
 /** 日志文件上传后的解析结果预览条目 */
@@ -840,6 +863,653 @@ export interface GeoTestResponse {
   url: string;
   /** online / offline，空串表示未解析成功 */
   source: string;
+}
+
+// ---------------- 风险量化 ----------------
+
+/** 风险最高的告警摘要 */
+export interface RiskAlertItem {
+  id: string;
+  rule_name?: string | null;
+  severity?: Severity | null;
+  risk_score: number;
+  risk_level?: Severity | null;
+  host?: string | null;
+  src_ip?: string | null;
+  count: number;
+  last_seen?: string | null;
+}
+
+/** 风险最高的资产 */
+export interface RiskAssetItem {
+  host: string;
+  risk: number;
+  alerts: number;
+  severity?: Severity | null;
+  last_seen?: string | null;
+}
+
+/** 风险量化统计响应 */
+export interface RiskOverview {
+  hours: number;
+  /** 安全评分 0~100，越高越安全 */
+  safety_score: number;
+  /** 窗口内未关闭告警的风险总和 */
+  total_risk: number;
+  active_alerts: number;
+  risk_levels: Record<Severity, number>;
+  top_alerts: RiskAlertItem[];
+  top_assets: RiskAssetItem[];
+  params: {
+    half_life_hours: number;
+    severity_weights: Record<string, number>;
+    importance_weights: Record<string, number>;
+  };
+}
+
+// ---------------- 资产 ----------------
+
+/** 资产类型：自动发现的资产一律为 unknown，不做基于主机名的猜测 */
+export type AssetType = 'server' | 'terminal' | 'network' | 'security' | 'other' | 'unknown';
+
+/** 资产状态 */
+export type AssetStatus = 'online' | 'offline' | 'unknown';
+
+/** 资产来源：manual 手工录入 / auto 自动发现 */
+export type AssetSource = 'manual' | 'auto';
+
+/** 资产对象 */
+export interface Asset {
+  id: string;
+  hostname: string;
+  display_name?: string | null;
+  ip?: string | null;
+  mac?: string | null;
+  os?: string | null;
+  asset_type: AssetType;
+  /** 1~5，数值越大越重要 */
+  importance: number;
+  owner?: string | null;
+  department?: string | null;
+  tags: string[];
+  status: AssetStatus;
+  source: AssetSource;
+  note?: string | null;
+  first_seen: string;
+  last_seen: string;
+  created_at: string;
+  updated_at: string;
+}
+
+/** 资产列表查询参数 */
+export interface AssetQuery {
+  page?: number;
+  size?: number;
+  keyword?: string;
+  importance?: number;
+  asset_type?: AssetType;
+  department?: string;
+  status?: AssetStatus;
+  source?: AssetSource;
+  sort?: string;
+  order?: 'asc' | 'desc';
+}
+
+/** 资产分页结果 */
+export interface AssetListResult {
+  total: number;
+  items: Asset[];
+  /** 自动发现总开关的当前状态 */
+  auto_discovery: boolean;
+}
+
+/** 资产统计 */
+export interface AssetStats {
+  total: number;
+  manual: number;
+  auto: number;
+  /** 尚未补录属性的自动发现资产数量 */
+  unannotated: number;
+  by_type: Record<string, number>;
+  by_importance: Record<string, number>;
+  by_department: Record<string, number>;
+  by_status: Record<string, number>;
+}
+
+/** 新建资产入参 */
+export interface AssetCreatePayload {
+  hostname: string;
+  display_name?: string;
+  ip?: string;
+  mac?: string;
+  os?: string;
+  asset_type?: AssetType;
+  importance?: number;
+  owner?: string;
+  department?: string;
+  tags?: string[];
+  status?: AssetStatus;
+  note?: string;
+}
+
+/** 更新资产入参（只提交需要修改的字段） */
+export type AssetUpdatePayload = Partial<AssetCreatePayload>;
+
+/** 批量标注入参 */
+export interface AssetBulkUpdatePayload {
+  ids: string[];
+  asset_type?: AssetType;
+  importance?: number;
+  owner?: string;
+  department?: string;
+  status?: AssetStatus;
+}
+
+/** 永久忽略的主机名 */
+export interface IgnoredHost {
+  hostname: string;
+  note?: string | null;
+  operator?: string | null;
+  created_at: string;
+}
+
+/** 该资产的告警摘要项 */
+export interface AssetAlertItem {
+  id: string;
+  rule_name?: string | null;
+  severity?: Severity | null;
+  status?: AlertStatus | null;
+  count: number;
+  src_ip?: string | null;
+  last_seen?: string | null;
+}
+
+/** 该资产的告警列表响应 */
+export interface AssetAlertListResult {
+  total: number;
+  items: AssetAlertItem[];
+}
+
+/** 该资产的日志/告警趋势 */
+export interface AssetTrendResponse {
+  hours: number;
+  interval: string;
+  hostname: string;
+  points: Array<{ time: string; logs: number; alerts: number }>;
+}
+
+// ---------------- 自动化响应编排 ----------------
+
+/** 剧本动作 */
+export interface PlaybookAction {
+  type: string;
+  /** ban_ip 的封禁时长（秒） */
+  seconds?: number;
+  /** create_ticket 的优先级 */
+  priority?: string;
+  /** create_ticket 的处理人 */
+  assignee?: string;
+  /** tag_alert 的标签 */
+  tags?: string[];
+  /** webhook 地址 */
+  url?: string;
+  /** close_alert 的关闭备注 */
+  comment?: string;
+}
+
+/** 触发条件 */
+export interface PlaybookTrigger {
+  min_risk_level?: Severity;
+  min_risk_score?: number;
+  severity?: Severity[];
+  rule_ids?: string[];
+  hosts?: string[];
+  only_realtime?: boolean;
+}
+
+/** 响应剧本 */
+export interface Playbook {
+  id: string;
+  name: string;
+  description: string;
+  enabled: boolean;
+  trigger: PlaybookTrigger;
+  actions: PlaybookAction[];
+  stop_on_error: boolean;
+  dry_run: boolean;
+  cooldown_seconds: number;
+  created_at: string;
+  updated_at: string;
+}
+
+/** 剧本保存入参 */
+export interface PlaybookSavePayload {
+  id: string;
+  name: string;
+  description?: string;
+  enabled?: boolean;
+  trigger?: PlaybookTrigger;
+  actions?: PlaybookAction[];
+  stop_on_error?: boolean;
+  dry_run?: boolean;
+  cooldown_seconds?: number;
+}
+
+/** 单个动作的执行结果 */
+export interface PlaybookActionResult {
+  index: number;
+  type: string;
+  status: 'success' | 'failed' | 'skipped' | 'dry_run';
+  message?: string;
+  target?: string;
+}
+
+/** 剧本执行记录 */
+export interface PlaybookRun {
+  id: string;
+  playbook_id: string;
+  playbook_name: string;
+  alert_id?: string | null;
+  rule_name?: string | null;
+  host?: string | null;
+  src_ip?: string | null;
+  risk_level?: string | null;
+  risk_score?: number | null;
+  trigger_reason: string;
+  dry_run: boolean;
+  started_at: string;
+  finished_at: string;
+  results: PlaybookActionResult[];
+  succeeded: number;
+  failed: number;
+}
+
+// ---------------- 趋势预测与异常检测 ----------------
+
+/** 单条序列的预测结果 */
+export interface ForecastSeries {
+  available: boolean;
+  reason?: string;
+  slope: number;
+  points: number[];
+  lower: number[];
+  upper: number[];
+  residual_std?: number;
+  trend?: string;
+}
+
+/** 趋势预测响应 */
+export interface ForecastResponse {
+  hours: number;
+  interval: string;
+  points: Array<{ time: string; logs: number; alerts: number }>;
+  available: boolean;
+  steps: number;
+  interval_minutes: number;
+  alerts: ForecastSeries;
+  logs: ForecastSeries;
+  future_times: string[];
+  anomalies: Array<{ index: number; time?: string; value: number; z_score: number; message: string }>;
+  comparison: {
+    current: number;
+    previous: number;
+    change_percent: number;
+    significant: boolean;
+    direction: 'up' | 'down' | 'flat';
+  };
+  note: string;
+}
+
+/** 异常行为基线响应 */
+export interface AnomalyResponse {
+  hours: number;
+  scanned: number;
+  login_events: number;
+  baseline: {
+    available: boolean;
+    reason?: string;
+    samples?: number;
+    hourly_mean?: number;
+    hourly_std?: number;
+    users?: Array<{ user: string; active_hours: number; sources: number }>;
+    built_at?: string;
+  };
+  note: string;
+}
+
+// ---------------- 操作审计 ----------------
+
+/** 审计记录 */
+export interface AuditLog {
+  id: number;
+  ts: string;
+  username?: string | null;
+  action: string;
+  method: string;
+  path: string;
+  status: number;
+  domain?: string | null;
+  detail?: string | null;
+  ip?: string | null;
+  user_agent?: string | null;
+}
+
+/** 审计分页结果 */
+export interface AuditListResult {
+  total: number;
+  items: AuditLog[];
+}
+
+// ---------------- 工单 ----------------
+
+/** 工单状态 */
+export type TicketStatus = 'open' | 'in_progress' | 'review' | 'closed';
+
+/** 工单优先级 */
+export type TicketPriority = 'critical' | 'high' | 'medium' | 'low';
+
+/** 工单处置记录 */
+export interface TicketCommentItem {
+  id: number;
+  ticket_id: number;
+  author?: string | null;
+  action: string;
+  content: string;
+  created_at: string;
+}
+
+/** 工单 */
+export interface Ticket {
+  id: string;
+  alert_id?: string | null;
+  title: string;
+  description?: string | null;
+  host?: string | null;
+  src_ip?: string | null;
+  severity?: Severity | null;
+  risk_score: number;
+  priority: TicketPriority;
+  status: TicketStatus;
+  assignee?: string | null;
+  creator?: string | null;
+  sla_deadline?: string | null;
+  resolution?: string | null;
+  created_at: string;
+  updated_at: string;
+  closed_at?: string | null;
+  overdue?: boolean;
+  comments?: TicketCommentItem[];
+}
+
+/** 工单统计 */
+export interface TicketStats {
+  total: number;
+  by_status: Record<string, number>;
+  overdue: number;
+  by_assignee: Record<string, number>;
+}
+
+/** 新建工单入参 */
+export interface TicketCreatePayload {
+  title?: string;
+  description?: string;
+  alert_id?: string;
+  host?: string;
+  src_ip?: string;
+  severity?: Severity;
+  risk_score?: number;
+  priority?: TicketPriority;
+  assignee?: string;
+}
+
+/** 更新工单入参 */
+export interface TicketUpdatePayload {
+  status?: TicketStatus;
+  assignee?: string;
+  priority?: TicketPriority;
+  resolution?: string;
+  comment?: string;
+}
+
+// ---------------- 关联与溯源 ----------------
+
+/** 攻击链 */
+export interface AttackChain {
+  src_ip: string;
+  stages: string[];
+  stage_labels: string[];
+  depth: number;
+  hosts: string[];
+  rules: string[];
+  rule_count: number;
+  alert_count: number;
+  total_risk: number;
+  start: string;
+  end: string;
+  duration_minutes: number;
+  window_minutes: number;
+  advanced: boolean;
+  impact?: ImpactScope;
+  compromised?: CompromisedAsset[];
+  steps?: AttackStep[];
+}
+
+/** 攻击路径中的一步 */
+export interface AttackStep {
+  step: number;
+  time?: string | null;
+  host?: string | null;
+  rule_name?: string | null;
+  stage: string;
+  stage_label: string;
+  severity?: Severity | null;
+  risk_score: number;
+  count: number;
+}
+
+/** 影响范围 */
+export interface ImpactScope {
+  src_ip: string;
+  affected_hosts: string[];
+  affected_count: number;
+  rules: string[];
+  stages: string[];
+  stage_labels: string[];
+  high_risk_alerts: number;
+  total_risk: number;
+  advanced: boolean;
+}
+
+/** 疑似失陷资产 */
+export interface CompromisedAsset {
+  host: string;
+  reasons: string[];
+  risk: number;
+  sources?: string[];
+  first_time?: string | null;
+}
+
+/** 攻击链列表响应 */
+export interface ChainListResult {
+  hours: number;
+  window_minutes: number;
+  scanned: number;
+  total: number;
+  items: AttackChain[];
+}
+
+// ---------------- 威胁情报 ----------------
+
+/** IOC 类型 */
+export type IocType = 'ip' | 'domain' | 'url' | 'hash' | 'user_agent';
+
+/** IOC */
+export interface Ioc {
+  id: number;
+  ioc_type: IocType;
+  value: string;
+  threat: string;
+  severity: Severity;
+  source?: string | null;
+  note?: string | null;
+  hits: number;
+  last_hit?: string | null;
+  expires_at?: string | null;
+  created_at: string;
+}
+
+/** 情报统计 */
+export interface IntelStats {
+  total: number;
+  active: number;
+  expired: number;
+  by_type: Record<string, number>;
+  by_threat: Record<string, number>;
+  top_hits: Array<{ value: string; ioc_type: string; threat: string; hits: number; last_hit?: string }>;
+}
+
+// ---------------- 漏洞 ----------------
+
+/** 漏洞状态 */
+export type VulnStatus = 'discovered' | 'assessing' | 'fixing' | 'fixed' | 'verified' | 'ignored';
+
+/** 漏洞 */
+export interface Vulnerability {
+  id: string;
+  hostname?: string | null;
+  cve_id?: string | null;
+  title: string;
+  description?: string | null;
+  severity: Severity;
+  cvss: number;
+  status: VulnStatus;
+  source?: string | null;
+  solution?: string | null;
+  discovered_at: string;
+  updated_at: string;
+  fixed_at?: string | null;
+  verified_at?: string | null;
+}
+
+/** 漏洞统计 */
+export interface VulnStats {
+  total: number;
+  by_status: Record<string, number>;
+  by_severity: Record<string, number>;
+  by_host: Array<{ hostname: string; count: number }>;
+  overdue: number;
+  overdue_days: number;
+}
+
+// ---------------- 合规 ----------------
+
+/** 合规检查结果项 */
+export interface ComplianceResult {
+  baseline: string;
+  item_id: string;
+  title: string;
+  hostname?: string | null;
+  status: 'pass' | 'fail' | 'unknown';
+  detail?: string | null;
+  checked_at?: string;
+}
+
+/** 合规基线定义 */
+export interface ComplianceBaseline {
+  key: string;
+  name: string;
+  items: Array<{ item_id: string; title: string; description: string }>;
+}
+
+/** 合规统计 */
+export interface ComplianceStats {
+  total: number;
+  passed: number;
+  failed: number;
+  unknown: number;
+  pass_rate: number;
+  by_baseline: Record<string, Record<string, number>>;
+  by_item: Array<{ item_id: string; title: string; pass: number; fail: number; unknown: number }>;
+}
+
+// ---------------- 知识库 ----------------
+
+/** 知识条目 */
+export interface KbArticle {
+  id: string;
+  title: string;
+  category: string;
+  tags: string[];
+  content?: string;
+  excerpt?: string;
+  author?: string | null;
+  source: string;
+  created_at: string;
+  updated_at: string;
+}
+
+// ---------------- 通知 ----------------
+
+/** 通知渠道 */
+export interface NotifyChannel {
+  type: 'webhook' | 'email' | 'dingtalk' | 'wecom' | 'generic';
+  name: string;
+  enabled: boolean;
+  url?: string;
+  smtp_host?: string;
+  smtp_port?: number;
+  smtp_user?: string;
+  smtp_password?: string;
+  mail_to?: string;
+  use_ssl?: boolean;
+}
+
+/** 通知配置与统计 */
+export interface NotifyResponse {
+  config: {
+    enabled: boolean;
+    min_risk_level: Severity;
+    min_risk_score: number;
+    silence_seconds: number;
+    channels: NotifyChannel[];
+  };
+  stats: {
+    sent: number;
+    failed: number;
+    skipped: number;
+    last_error?: string | null;
+    last_sent_at?: string | null;
+  };
+  channel_types: Array<{ value: string; label: string }>;
+}
+
+// ---------------- 报表 ----------------
+
+/** 安全报表 */
+export interface SecurityReport {
+  period: string;
+  period_label: string;
+  start: string;
+  end: string;
+  generated_at: string;
+  summary: {
+    logs_total: number;
+    alerts_total: number;
+    alert_events: number;
+    closed_alerts: number;
+    close_rate: number;
+    total_risk: number;
+    safety_score: number | null;
+  };
+  severity: Record<string, number>;
+  risk_levels: Record<string, number>;
+  status: Record<string, number>;
+  top_rules: Array<{ key: string; count: number }>;
+  top_hosts: Array<{ key: string; count: number }>;
+  top_sources: Array<{ key: string; count: number }>;
+  log_sources: Array<{ key: string; count: number }>;
+  tickets?: TicketStats;
+  vulnerabilities?: VulnStats;
 }
 
 

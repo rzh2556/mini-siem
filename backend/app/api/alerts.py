@@ -31,6 +31,7 @@ SORT_FIELDS = {
     "last_seen": "最近发生时间",
     "first_seen": "首次发生时间",
     "count": "关联次数",
+    "risk_score": "风险分",
 }
 DEFAULT_SORT_FIELD = "last_seen"
 
@@ -49,8 +50,9 @@ async def list_alerts(
     time_to: str | None = Query(default=None, alias="to"),
     page: int = Query(default=1, ge=1),
     size: int = Query(default=20, ge=1, le=200),
-    sort: str = Query(default=DEFAULT_SORT_FIELD, description="排序字段：last_seen/first_seen/count"),
+    sort: str = Query(default=DEFAULT_SORT_FIELD, description="排序字段：last_seen/first_seen/count/risk_score"),
     order: str = Query(default="desc", pattern="^(asc|desc)$", description="排序方向：asc/desc"),
+    min_risk: float | None = Query(default=None, ge=0, description="只看风险分不低于该值的告警"),
 ) -> dict[str, Any]:
     """按条件分页查询告警，默认按最近发生时间倒序。"""
     sort_field = sort if sort in SORT_FIELDS else DEFAULT_SORT_FIELD
@@ -71,6 +73,8 @@ async def list_alerts(
             filters.append({"term": {field: value}})
     if time_filter := time_range_filter("last_seen", parse_time(time_from), parse_time(time_to)):
         filters.append(time_filter)
+    if min_risk is not None:
+        filters.append({"range": {"risk_score": {"gte": min_risk}}})
 
     must: list[dict[str, Any]] = []
     if keyword:

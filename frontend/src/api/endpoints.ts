@@ -12,7 +12,24 @@ import type {
   AlertFirewallState,
   AlertQuery,
   AlertStatus,
+  Asset,
+  AssetAlertListResult,
+  AssetBulkUpdatePayload,
+  AssetCreatePayload,
+  AssetListResult,
+  AssetQuery,
+  AssetStats,
+  AssetTrendResponse,
+  AssetUpdatePayload,
+  AttackChain,
+  AuditListResult,
+  AnomalyResponse,
+  ChainListResult,
   ChangePasswordRequest,
+  ForecastResponse,
+  Playbook,
+  PlaybookRun,
+  PlaybookSavePayload,
   ChangePasswordResponse,
   CurrentUser,
   DeleteResult,
@@ -29,6 +46,15 @@ import type {
   GeoTestRequest,
   GeoTestResponse,
   HealthResponse,
+  IgnoredHost,
+  ImpactScope,
+  CompromisedAsset,
+  ComplianceBaseline,
+  ComplianceResult,
+  ComplianceStats,
+  IntelStats,
+  Ioc,
+  KbArticle,
   LoginRequest,
   LoginResponse,
   LogEvent,
@@ -36,17 +62,28 @@ import type {
   LogQuery,
   OverviewResponse,
   PageResult,
+  NotifyChannel,
+  NotifyResponse,
+  RiskOverview,
   Rule,
   RulesResponse,
   RuleSavePayload,
   RuleUpdatePayload,
+  SecurityReport,
+  Severity,
   SigmaImportResponse,
   SettingsResponse,
   SettingsSaveResponse,
   SystemInfo,
+  Ticket,
+  TicketCreatePayload,
+  TicketStats,
+  TicketUpdatePayload,
   TimelineResponse,
   UploadBatchList,
   UploadResult,
+  Vulnerability,
+  VulnStats,
 } from './types';
 
 /** 过滤空值参数，避免把空字符串或 undefined 传给后端。 */
@@ -86,6 +123,14 @@ export async function fetchTimeline(hours: number, interval: string): Promise<Ti
 export async function fetchGeo(hours: number, limit?: number): Promise<GeoResponse> {
   const { data } = await client.get<GeoResponse>('/stats/geo', {
     params: cleanParams({ hours, limit }),
+  });
+  return data;
+}
+
+/** 风险量化统计：安全评分、风险等级分布、风险最高的告警与资产。 */
+export async function fetchRiskOverview(hours: number, top = 10): Promise<RiskOverview> {
+  const { data } = await client.get<RiskOverview>('/stats/risk', {
+    params: { hours, top },
   });
   return data;
 }
@@ -457,6 +502,595 @@ export async function testGeoConfig(payload: GeoTestRequest): Promise<GeoTestRes
   const { data } = await client.post<GeoTestResponse>('/admin/geoip/test', payload, {
     timeout: 60000,
   });
+  return data;
+}
+
+// ---------------------------------------------------------------- 资产
+
+/** 资产统计：总数、来源构成与各维度分布。 */
+export async function fetchAssetStats(): Promise<AssetStats> {
+  const { data } = await client.get<AssetStats>('/assets/stats');
+  return data;
+}
+
+/** 分页查询资产列表（支持关键词 / 类型 / 重要性 / 部门 / 状态 / 来源筛选）。 */
+export async function fetchAssets(params: AssetQuery): Promise<AssetListResult> {
+  const { data } = await client.get<AssetListResult>('/assets', {
+    params: cleanParams(params as Record<string, unknown>),
+  });
+  return data;
+}
+
+/** 新建资产。 */
+export async function createAsset(payload: AssetCreatePayload): Promise<Asset> {
+  const { data } = await client.post<Asset>('/assets', payload);
+  return data;
+}
+
+/** 更新资产（只提交需要修改的字段）。 */
+export async function updateAsset(id: string, payload: AssetUpdatePayload): Promise<Asset> {
+  const { data } = await client.put<Asset>(`/assets/${id}`, payload);
+  return data;
+}
+
+/** 批量标注资产（重要性 / 责任人 / 部门 / 类型 / 状态）。 */
+export async function bulkUpdateAssets(
+  payload: AssetBulkUpdatePayload,
+): Promise<{ updated: number }> {
+  const { data } = await client.patch<{ updated: number }>('/assets/bulk', payload);
+  return data;
+}
+
+/** 删除资产；默认同时加入永久忽略列表，避免下次采集重建。 */
+export async function deleteAsset(
+  id: string,
+  ignore = true,
+): Promise<{ deleted: boolean; hostname: string; ignored: boolean }> {
+  const { data } = await client.delete<{ deleted: boolean; hostname: string; ignored: boolean }>(
+    `/assets/${id}`,
+    { params: { ignore } },
+  );
+  return data;
+}
+
+/** 批量删除资产。 */
+export async function bulkDeleteAssets(
+  ids: string[],
+  ignore = true,
+): Promise<{ deleted: number }> {
+  const { data } = await client.post<{ deleted: number }>('/assets/bulk-delete', ids, {
+    params: { ignore },
+  });
+  return data;
+}
+
+/** 该资产的告警列表。 */
+export async function fetchAssetAlerts(
+  id: string,
+  hours = 168,
+  page = 1,
+  size = 20,
+): Promise<AssetAlertListResult> {
+  const { data } = await client.get<AssetAlertListResult>(`/assets/${id}/alerts`, {
+    params: { hours, page, size },
+  });
+  return data;
+}
+
+/** 该资产的日志量趋势。 */
+export async function fetchAssetTrend(id: string, hours = 24): Promise<AssetTrendResponse> {
+  const { data } = await client.get<AssetTrendResponse>(`/assets/${id}/trend`, {
+    params: { hours },
+  });
+  return data;
+}
+
+/** 永久忽略的主机名列表。 */
+export async function fetchIgnoredHosts(): Promise<IgnoredHost[]> {
+  const { data } = await client.get<IgnoredHost[]>('/assets/ignored');
+  return data;
+}
+
+/** 新增永久忽略项（若已有同名资产会一并移除）。 */
+export async function addIgnoredHost(payload: {
+  hostname: string;
+  note?: string;
+}): Promise<IgnoredHost[]> {
+  const { data } = await client.post<IgnoredHost[]>('/assets/ignored', payload);
+  return data;
+}
+
+/** 解除忽略，该主机名下次采集会被重新自动发现。 */
+export async function removeIgnoredHost(hostname: string): Promise<{ removed: boolean }> {
+  const { data } = await client.delete<{ removed: boolean }>(
+    `/assets/ignored/${encodeURIComponent(hostname)}`,
+  );
+  return data;
+}
+
+// ---------------------------------------------------------------- 操作审计
+
+/** 分页查询操作审计记录。 */
+export async function fetchAuditLogs(params: {
+  page?: number;
+  size?: number;
+  username?: string;
+  domain?: string;
+  method?: string;
+  keyword?: string;
+  days?: number;
+}): Promise<AuditListResult> {
+  const { data } = await client.get<AuditListResult>('/admin/audit', {
+    params: cleanParams(params as Record<string, unknown>),
+  });
+  return data;
+}
+
+/** 按保留期清理审计记录（days=0 表示全部清空）。 */
+export async function purgeAuditLogs(days = 0): Promise<{ deleted: number }> {
+  const { data } = await client.delete<{ deleted: number }>('/admin/audit', { params: { days } });
+  return data;
+}
+
+// ---------------------------------------------------------------- 工单
+
+/** 工单统计。 */
+export async function fetchTicketStats(): Promise<TicketStats> {
+  const { data } = await client.get<TicketStats>('/tickets/stats');
+  return data;
+}
+
+/** 分页查询工单。 */
+export async function fetchTickets(params: {
+  page?: number;
+  size?: number;
+  status?: string;
+  assignee?: string;
+  priority?: string;
+  keyword?: string;
+  overdue_only?: boolean;
+}): Promise<{ total: number; items: Ticket[] }> {
+  const { data } = await client.get<{ total: number; items: Ticket[] }>('/tickets', {
+    params: cleanParams(params as Record<string, unknown>),
+  });
+  return data;
+}
+
+/** 按告警查未关闭工单（没有则为 null）。 */
+export async function fetchTicketByAlert(alertId: string): Promise<{ ticket: Ticket | null }> {
+  const { data } = await client.get<{ ticket: Ticket | null }>(`/tickets/by-alert/${alertId}`);
+  return data;
+}
+
+/** 新建工单（可从告警上下文自动补全）。 */
+export async function createTicket(payload: TicketCreatePayload): Promise<Ticket> {
+  const { data } = await client.post<Ticket>('/tickets', payload);
+  return data;
+}
+
+/** 工单详情（含处置记录）。 */
+export async function fetchTicket(id: string): Promise<Ticket> {
+  const { data } = await client.get<Ticket>(`/tickets/${id}`);
+  return data;
+}
+
+/** 更新工单：流转状态、指派、调整优先级或填写处置结论。 */
+export async function updateTicket(
+  id: string,
+  payload: TicketUpdatePayload,
+): Promise<Ticket> {
+  const { data } = await client.patch<Ticket>(`/tickets/${id}`, payload);
+  return data;
+}
+
+/** 追加处置记录。 */
+export async function addTicketComment(id: string, content: string): Promise<Ticket> {
+  const { data } = await client.post<Ticket>(`/tickets/${id}/comments`, { content });
+  return data;
+}
+
+/** 删除工单。 */
+export async function deleteTicket(id: string): Promise<{ deleted: boolean }> {
+  const { data } = await client.delete<{ deleted: boolean }>(`/tickets/${id}`);
+  return data;
+}
+
+// ---------------------------------------------------------------- 关联与溯源
+
+/** 攻击链列表。 */
+export async function fetchAttackChains(
+  hours: number,
+  windowMinutes?: number,
+): Promise<ChainListResult> {
+  const { data } = await client.get<ChainListResult>('/correlation/chains', {
+    params: cleanParams({ hours, window_minutes: windowMinutes }),
+  });
+  return data;
+}
+
+/** 单个攻击源的攻击链、路径与失陷判定。 */
+export async function fetchChainDetail(
+  srcIp: string,
+  hours = 72,
+): Promise<{
+  src_ip: string;
+  chain_count: number;
+  chains: AttackChain[];
+  compromised: CompromisedAsset[];
+  impact: ImpactScope | null;
+}> {
+  const { data } = await client.get(`/correlation/chains/${encodeURIComponent(srcIp)}`, {
+    params: { hours },
+  });
+  return data;
+}
+
+/** 影响范围分析。 */
+export async function fetchImpact(srcIp: string, hours = 72): Promise<ImpactScope> {
+  const { data } = await client.get<ImpactScope>(
+    `/trace/impact/${encodeURIComponent(srcIp)}`,
+    { params: { hours } },
+  );
+  return data;
+}
+
+/** 疑似失陷资产列表。 */
+export async function fetchCompromisedAssets(
+  hours = 72,
+): Promise<{ total: number; items: CompromisedAsset[]; note: string }> {
+  const { data } = await client.get<{ total: number; items: CompromisedAsset[]; note: string }>(
+    '/trace/compromised',
+    { params: { hours } },
+  );
+  return data;
+}
+
+/** 攻击时间线。 */
+export async function fetchAttackTimeline(
+  hours = 24,
+  limit = 50,
+): Promise<{
+  items: Array<{
+    id: string;
+    time: string;
+    stage: string;
+    stage_label: string;
+    rule_name?: string | null;
+    severity?: Severity | null;
+    risk_score: number;
+    host?: string | null;
+    src_ip?: string | null;
+    count: number;
+  }>;
+}> {
+  const { data } = await client.get('/trace/timeline', { params: { hours, limit } });
+  return data;
+}
+
+// ---------------------------------------------------------------- 威胁情报
+
+/** IOC 与威胁类型枚举。 */
+export async function fetchIntelTypes(): Promise<{ ioc_types: string[]; threat_types: string[] }> {
+  const { data } = await client.get('/intel/types');
+  return data;
+}
+
+/** 情报统计。 */
+export async function fetchIntelStats(): Promise<IntelStats> {
+  const { data } = await client.get<IntelStats>('/intel/stats');
+  return data;
+}
+
+/** 分页查询 IOC。 */
+export async function fetchIocs(params: {
+  page?: number;
+  size?: number;
+  ioc_type?: string;
+  threat?: string;
+  keyword?: string;
+  active_only?: boolean;
+}): Promise<{ total: number; items: Ioc[] }> {
+  const { data } = await client.get<{ total: number; items: Ioc[] }>('/intel', {
+    params: cleanParams(params as Record<string, unknown>),
+  });
+  return data;
+}
+
+/** 新增 IOC。 */
+export async function createIoc(payload: {
+  ioc_type: string;
+  value: string;
+  threat: string;
+  severity?: Severity;
+  note?: string;
+  ttl_days?: number;
+}): Promise<Ioc> {
+  const { data } = await client.post<Ioc>('/intel', payload);
+  return data;
+}
+
+/** 批量导入 IOC。 */
+export async function bulkImportIocs(payload: {
+  items: Array<Record<string, unknown>>;
+  source?: string;
+}): Promise<{ imported: number; updated: number; skipped: number; total: number }> {
+  const { data } = await client.post('/intel/bulk', payload);
+  return data;
+}
+
+/** 删除 IOC。 */
+export async function deleteIoc(id: number): Promise<{ deleted: boolean }> {
+  const { data } = await client.delete<{ deleted: boolean }>(`/intel/${id}`);
+  return data;
+}
+
+// ---------------------------------------------------------------- 漏洞
+
+/** 漏洞统计。 */
+export async function fetchVulnStats(): Promise<VulnStats> {
+  const { data } = await client.get<VulnStats>('/vulns/stats');
+  return data;
+}
+
+/** 分页查询漏洞。 */
+export async function fetchVulns(params: {
+  page?: number;
+  size?: number;
+  status?: string;
+  severity?: string;
+  hostname?: string;
+  keyword?: string;
+}): Promise<{ total: number; items: Vulnerability[] }> {
+  const { data } = await client.get<{ total: number; items: Vulnerability[] }>('/vulns', {
+    params: cleanParams(params as Record<string, unknown>),
+  });
+  return data;
+}
+
+/** 新增漏洞。 */
+export async function createVuln(payload: {
+  title: string;
+  hostname?: string;
+  cve_id?: string;
+  description?: string;
+  severity?: Severity;
+  cvss?: number;
+  solution?: string;
+}): Promise<Vulnerability> {
+  const { data } = await client.post<Vulnerability>('/vulns', payload);
+  return data;
+}
+
+/** 更新漏洞状态或处置信息。 */
+export async function updateVuln(
+  id: string,
+  payload: { status?: string; severity?: Severity; solution?: string; hostname?: string },
+): Promise<Vulnerability> {
+  const { data } = await client.patch<Vulnerability>(`/vulns/${id}`, payload);
+  return data;
+}
+
+/** 删除漏洞。 */
+export async function deleteVuln(id: string): Promise<{ deleted: boolean }> {
+  const { data } = await client.delete<{ deleted: boolean }>(`/vulns/${id}`);
+  return data;
+}
+
+// ---------------------------------------------------------------- 合规
+
+/** 可用的合规基线。 */
+export async function fetchComplianceBaselines(): Promise<{ items: ComplianceBaseline[] }> {
+  const { data } = await client.get<{ items: ComplianceBaseline[] }>('/compliance/baselines');
+  return data;
+}
+
+/** 执行基线检查。 */
+export async function runComplianceCheck(payload: {
+  baseline?: string;
+  hours?: number;
+}): Promise<{ checked: number; hosts: number; message?: string; results: ComplianceResult[] }> {
+  const { data } = await client.post('/compliance/check', payload);
+  return data;
+}
+
+/** 合规检查结果明细。 */
+export async function fetchComplianceResults(
+  baseline?: string,
+): Promise<{ total: number; items: ComplianceResult[] }> {
+  const { data } = await client.get<{ total: number; items: ComplianceResult[] }>(
+    '/compliance/results',
+    { params: cleanParams({ baseline }) },
+  );
+  return data;
+}
+
+/** 合规统计。 */
+export async function fetchComplianceStats(): Promise<ComplianceStats> {
+  const { data } = await client.get<ComplianceStats>('/compliance/stats');
+  return data;
+}
+
+// ---------------------------------------------------------------- 知识库
+
+/** 分页查询知识条目。 */
+export async function fetchArticles(params: {
+  page?: number;
+  size?: number;
+  category?: string;
+  keyword?: string;
+}): Promise<{ total: number; items: KbArticle[]; categories: Record<string, number> }> {
+  const { data } = await client.get<{ total: number; items: KbArticle[]; categories: Record<string, number> }>(
+    '/kb',
+    { params: cleanParams(params as Record<string, unknown>) },
+  );
+  return data;
+}
+
+/** 知识条目详情（含完整正文）。 */
+export async function fetchArticle(id: string): Promise<KbArticle> {
+  const { data } = await client.get<KbArticle>(`/kb/${id}`);
+  return data;
+}
+
+/** 新增知识条目。 */
+export async function createArticle(payload: {
+  title: string;
+  category?: string;
+  tags?: string[];
+  content: string;
+}): Promise<KbArticle> {
+  const { data } = await client.post<KbArticle>('/kb', payload);
+  return data;
+}
+
+/** 更新知识条目。 */
+export async function updateArticle(
+  id: string,
+  payload: { title: string; category?: string; tags?: string[]; content: string },
+): Promise<KbArticle> {
+  const { data } = await client.put<KbArticle>(`/kb/${id}`, payload);
+  return data;
+}
+
+/** 删除知识条目。 */
+export async function deleteArticle(id: string): Promise<{ deleted: boolean }> {
+  const { data } = await client.delete<{ deleted: boolean }>(`/kb/${id}`);
+  return data;
+}
+
+// ---------------------------------------------------------------- 预警通知
+
+/** 获取通知配置与运行统计。 */
+export async function fetchNotifyConfig(): Promise<NotifyResponse> {
+  const { data } = await client.get<NotifyResponse>('/notify');
+  return data;
+}
+
+/** 保存通知配置。 */
+export async function saveNotifyConfig(payload: {
+  enabled?: boolean;
+  min_risk_level?: Severity;
+  min_risk_score?: number;
+  silence_seconds?: number;
+  channels?: NotifyChannel[];
+}): Promise<{ message: string; config: NotifyResponse['config'] }> {
+  const { data } = await client.put('/notify', payload);
+  return data;
+}
+
+/** 测试通知渠道连通性。 */
+export async function testNotifyChannel(
+  channel: NotifyChannel,
+): Promise<{ ok: boolean; message: string }> {
+  const { data } = await client.post<{ ok: boolean; message: string }>('/notify/test', channel, {
+    timeout: 60000,
+  });
+  return data;
+}
+
+// ---------------------------------------------------------------- 报表
+
+/** 生成安全报表。 */
+export async function fetchReport(period: string): Promise<SecurityReport> {
+  const { data } = await client.get<SecurityReport>('/reports', { params: { period } });
+  return data;
+}
+
+/** 报表 CSV 导出地址（带令牌不适合直接下载，改为请求后生成 blob）。 */
+export async function exportReport(period: string): Promise<Blob> {
+  const { data } = await client.get('/reports/export', {
+    params: { period },
+    responseType: 'blob',
+  });
+  return data as Blob;
+}
+
+// ---------------------------------------------------------------- 响应编排
+
+/** 可用动作与触发条件枚举。 */
+export async function fetchResponseMeta(): Promise<{
+  actions: Array<{ value: string; label: string }>;
+  triggers: Array<{ value: string; label: string }>;
+}> {
+  const { data } = await client.get('/response/meta');
+  return data;
+}
+
+/** 响应编排统计。 */
+export async function fetchResponseStats(): Promise<{
+  playbooks: number;
+  enabled: number;
+  runs: number;
+  succeeded: number;
+  failed: number;
+  success_rate: number;
+}> {
+  const { data } = await client.get('/response/stats');
+  return data;
+}
+
+/** 剧本列表。 */
+export async function fetchPlaybooks(): Promise<{ total: number; items: Playbook[] }> {
+  const { data } = await client.get<{ total: number; items: Playbook[] }>('/response/playbooks');
+  return data;
+}
+
+/** 新建剧本。 */
+export async function createPlaybook(payload: PlaybookSavePayload): Promise<Playbook> {
+  const { data } = await client.post<Playbook>('/response/playbooks', payload);
+  return data;
+}
+
+/** 更新剧本。 */
+export async function updatePlaybook(
+  id: string,
+  payload: PlaybookSavePayload,
+): Promise<Playbook> {
+  const { data } = await client.put<Playbook>(`/response/playbooks/${id}`, payload);
+  return data;
+}
+
+/** 删除剧本。 */
+export async function deletePlaybook(id: string): Promise<{ deleted: boolean }> {
+  const { data } = await client.delete<{ deleted: boolean }>(`/response/playbooks/${id}`);
+  return data;
+}
+
+/** 对指定告警手动执行剧本。 */
+export async function runPlaybook(id: string, alertId: string): Promise<PlaybookRun> {
+  const { data } = await client.post<PlaybookRun>(`/response/playbooks/${id}/run`, {
+    alert_id: alertId,
+  });
+  return data;
+}
+
+/** 剧本执行记录。 */
+export async function fetchPlaybookRuns(
+  limit = 50,
+): Promise<{ total: number; items: PlaybookRun[] }> {
+  const { data } = await client.get<{ total: number; items: PlaybookRun[] }>('/response/runs', {
+    params: { limit },
+  });
+  return data;
+}
+
+// ---------------------------------------------------------------- 趋势预测与异常检测
+
+/** 态势趋势预测。 */
+export async function fetchForecast(
+  hours: number,
+  interval: string,
+  steps = 6,
+): Promise<ForecastResponse> {
+  const { data } = await client.get<ForecastResponse>('/stats/forecast', {
+    params: { hours, interval, steps },
+  });
+  return data;
+}
+
+/** 异常行为基线。 */
+export async function fetchAnomalyBaseline(hours = 168): Promise<AnomalyResponse> {
+  const { data } = await client.get<AnomalyResponse>('/stats/anomaly', { params: { hours } });
   return data;
 }
 

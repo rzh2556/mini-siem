@@ -1,25 +1,29 @@
 """管理后台接口：运行参数查看/修改、采集令牌重置、系统信息、AI 分析配置。"""
 from __future__ import annotations
 
+import asyncio
 import logging
 import platform
 import secrets
 import socket
 import sys
 import time
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 
 from app.api.utils import require_admin
 from app.config import settings
 from app.engine import ai
 from app.engine import geoip as geo_engine
 from app.engine.firewall import FirewallError, FirewallManager, format_ban_row
+from app.engine.risk import RiskParams
 from app.models.schemas import (
     AIConfigUpdate,
     AITestRequest,
+    AuditList,
     FirewallBanRequest,
     FirewallConfigUpdate,
     GeoConfigUpdate,
@@ -55,6 +59,7 @@ def _read_only_settings() -> dict[str, Any]:
         "frontend_dist": settings.frontend_dist or "",
         "rules_dir": settings.rules_dir,
         "system_db_path": settings.system_db_path,
+        "ops_db_path": settings.ops_db_path,
         "admin_username": settings.admin_username,
         "token_expire_hours": settings.token_expire_hours,
     }
@@ -121,6 +126,15 @@ async def update_settings(payload: SettingsUpdate) -> dict[str, Any]:
             state.geoip.prefer_online = settings.geoip_prefer_online
     if "log_level" in changes:
         logging.getLogger().setLevel(getattr(logging, settings.log_level.upper(), logging.INFO))
+    # 资产自动发现：热切换调度器，无需重启
+    if "asset_auto_discovery" in changes and state.asset_discovery is not None:
+        state.asset_discovery.set_enabled(settings.asset_auto_discovery)
+    # 风险评分参数：热更新聚合器持有的权重（只影响之后新产生的告警，历史告警保留原口径）
+    if state.aggregator is not None and any(
+        key in changes
+        for key in ("risk_half_life_hours", "risk_severity_weights", "risk_importance_weights")
+    ):
+        state.aggregator.risk_params = RiskParams.from_settings(settings)
 
     # 同步回写 .env：方便直接在文件中查看与备份；不可写时仅记录日志，不影响系统库中的保存结果
     env_written = update_env_file(default_env_path(), changes)
@@ -153,6 +167,49 @@ async def regenerate_agent_token() -> dict[str, str]:
     update_env_file(default_env_path(), {"agent_token": token})
     logger.info("管理员重新生成了 Agent 采集令牌")
     return {"agent_token": token, "message": "新令牌已生效，请同步更新各 Agent 的 config.yml"}
+
+
+@router.get("/audit", response_model=AuditList, summary="查询操作审计")
+async def list_audit(
+    page: int = Query(default=1, ge=1),
+    size: int = Query(default=50, ge=1, le=200),
+    username: str | None = None,
+    domain: str | None = None,
+    method: str | None = None,
+    keyword: str | None = Query(default=None, description="路径 / 详情 / 动作模糊搜索"),
+    days: int = Query(default=7, ge=1, le=3650, description="只查最近 N 天"),
+) -> dict[str, Any]:
+    """分页查询写操作审计记录（从新到旧）。"""
+    if state.assets is None:
+        raise HTTPException(status_code=503, detail="审计库尚未就绪")
+    since = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
+    total, items = await asyncio.to_thread(
+        state.assets.query_audit,
+        page=page,
+        size=size,
+        username=username,
+        domain=domain,
+        method=method,
+        keyword=keyword,
+        since=since,
+    )
+    return {"total": total, "items": items}
+
+
+@router.delete("/audit", summary="清理操作审计")
+async def purge_audit(
+    days: int = Query(default=0, ge=0, le=3650, description="保留最近 N 天，0 表示全部清空"),
+    operator: str = Depends(require_admin),
+) -> dict[str, Any]:
+    """按保留期清理审计记录（清理动作本身也会被记入审计）。"""
+    if state.assets is None:
+        raise HTTPException(status_code=503, detail="审计库尚未就绪")
+    before = (
+        (datetime.now(timezone.utc) - timedelta(days=days)).isoformat() if days else None
+    )
+    removed = await asyncio.to_thread(state.assets.purge_audit, before)
+    logger.info("管理员 %s 清理了 %s 条审计记录（保留 %s 天）", operator, removed, days)
+    return {"deleted": removed}
 
 
 @router.get("/system", summary="获取系统信息")

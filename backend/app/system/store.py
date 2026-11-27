@@ -44,6 +44,12 @@ EDITABLE_SETTINGS: dict[str, type] = {
     "rules_reload_interval": int,
     "max_upload_mb": int,
     "max_upload_lines": int,
+    # 资产自动发现总开关：关闭后日志里新出现的主机名不再自动建资产
+    "asset_auto_discovery": bool,
+    # 风险量化：时间衰减半衰期与各等级权重（改后只影响新产生的告警）
+    "risk_half_life_hours": float,
+    "risk_severity_weights": dict,
+    "risk_importance_weights": dict,
 }
 
 SCHEMA_SQL = """

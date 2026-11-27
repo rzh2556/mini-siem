@@ -21,11 +21,12 @@ import type { TableProps } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
 import type { Key } from 'react';
 import { CheckCircleOutlined, CloseSquareOutlined, EyeOutlined } from '@ant-design/icons';
-import { SEVERITY_OPTIONS, TIME_RANGE_OPTIONS } from '../api/constants';
+import { SEVERITY_LABELS, SEVERITY_OPTIONS, TIME_RANGE_OPTIONS } from '../api/constants';
 import { bulkUpdateAlerts, fetchAlertDetail, fetchAlerts, updateAlert } from '../api/endpoints';
-import type { Alert, AlertQuery, AlertSortField } from '../api/types';
+import type { Alert, AlertQuery, AlertSortField, Severity } from '../api/types';
 import AlertDetailDrawer, { STATUS_COLORS, STATUS_LABELS } from '../components/AlertDetailDrawer';
 import SeverityTag from '../components/SeverityTag';
+import { useTheme } from '../theme';
 import { formatTime } from '../utils/format';
 
 /** 状态下拉选项 */
@@ -40,11 +41,13 @@ const SORT_LABELS: Record<AlertSortField, string> = {
   last_seen: '最近发现',
   first_seen: '首次发现',
   count: '关联次数',
+  risk_score: '风险分',
 };
 
 /** 渲染告警中心页面。 */
 export default function Alerts() {
   const navigate = useNavigate();
+  const { chart } = useTheme();
   const [form] = Form.useForm<AlertQuery>();
   const [query, setQuery] = useState<AlertQuery>({
     page: 1,
@@ -204,6 +207,40 @@ export default function Alerts() {
       key: 'severity',
       width: 90,
       render: (severity: Alert['severity']) => <SeverityTag severity={severity} />,
+    },
+    {
+      // 风险分综合了资产重要性、时间新近度与命中次数，比单纯的规则等级更能反映优先级
+      title: '风险分',
+      dataIndex: 'risk_score',
+      key: 'risk_score',
+      width: 100,
+      align: 'right',
+      sorter: true,
+      sortOrder: sortOrderOf('risk_score'),
+      render: (score?: number | null, record?: Alert) => {
+        const value = score ?? 0;
+        if (value <= 0) {
+          return <Typography.Text type="secondary">-</Typography.Text>;
+        }
+        const color = chart.severity[(record?.risk_level ?? 'low') as Severity];
+        return (
+          <Tooltip
+            title={
+              record?.asset_importance
+                ? `资产重要性 ${record.asset_importance} 级 · 风险等级 ${SEVERITY_LABELS[
+                    (record.risk_level ?? 'low') as Severity
+                  ]}`
+                : `该主机未登记为资产，按中性权重计算 · 风险等级 ${SEVERITY_LABELS[
+                    (record?.risk_level ?? 'low') as Severity
+                  ]}`
+            }
+          >
+            <span style={{ color, fontWeight: 600, fontVariantNumeric: 'tabular-nums' }}>
+              {value.toFixed(1)}
+            </span>
+          </Tooltip>
+        );
+      },
     },
     {
       title: '告警名称',

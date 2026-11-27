@@ -27,8 +27,10 @@ import {
 import { ReloadOutlined, SaveOutlined } from '@ant-design/icons';
 import { SEVERITY_OPTIONS } from '../api/constants';
 import AISettingsCard from '../components/AISettingsCard';
+import AuditLogCard from '../components/AuditLogCard';
 import FirewallSettingsCard from '../components/FirewallSettingsCard';
 import GeoSettingsCard from '../components/GeoSettingsCard';
+import NotifySettingsCard from '../components/NotifySettingsCard';
 import {
   fetchSettings,
   fetchSystemInfo,
@@ -551,6 +553,8 @@ export default function AdminSettings() {
             { key: 'firewall', label: '防火墙封禁', children: <FirewallSettingsCard /> },
             { key: 'geoip', label: 'IP 定位与系统', children: geoipTab },
             { key: 'ai', label: 'AI 分析', children: <AISettingsCard /> },
+            { key: 'notify', label: '预警通知', children: <NotifySettingsCard /> },
+            { key: 'audit', label: '操作审计', children: <AuditLogCard /> },
             { key: 'maintenance', label: '数据维护', children: maintenanceTab },
           ]}
         />

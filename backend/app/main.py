@@ -5,27 +5,59 @@ import asyncio
 import logging
 import secrets
 from contextlib import asynccontextmanager
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import Any
 
+import httpx
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
-from app.api import admin, alerts, auth, ingest, logs, rules, stats
+from app.api import (
+    admin,
+    alerts,
+    assets,
+    auth,
+    compliance,
+    ingest,
+    intel,
+    kb,
+    logs,
+    notify,
+    reports,
+    response,
+    rules,
+    stats,
+    tickets,
+    trace,
+    vulns,
+)
+from app.assets.discovery import AssetDiscovery
+from app.assets.store import AssetStore
 from app.config import settings
 from app.engine.ai import AnalysisGate, load_config as load_ai_config
 from app.engine.aggregator import AlertAggregator
 from app.engine.firewall import FirewallManager
 from app.engine.geoip import GeoIPResolver, load_config as load_geo_config
 from app.engine.matcher import RuleEngine
+from app.engine.notify import Notifier, load_config as load_notify_config
 from app.engine.pipeline import IngestPipeline
+from app.engine.risk import RiskParams
+from app.engine.response import ResponseEngine, load_default_playbooks, restore_playbooks
 from app.engine.rule_loader import RuleLoader
+from app.intel.store import IntelStore
+from app.ops.store import OperationsStore
 from app.state import state
 from app.storage.es_client import ESStorage
 from app.storage.sqlite_client import SQLiteStorage
 from app.system import SystemStore
+from app.system.audit_middleware import AuditMiddleware
+from app.system.security_headers import SecurityHeadersMiddleware
 from app.system.store import EDITABLE_SETTINGS
+from app.tickets.store import TicketStore
+from app.utils.outbound import UrlNotSafeError, validate_outbound_url
 from app.version import get_version_info, startup_banner, version_string
 
 logging.basicConfig(
@@ -42,6 +74,155 @@ _cleanup_counter = 0
 def _maintenance_interval() -> int:
     """返回维护循环间隔（秒），跟随后台可改的 rules_reload_interval 生效。"""
     return max(MIN_MAINTENANCE_INTERVAL, int(settings.rules_reload_interval))
+
+
+def _register_response_actions(engine: ResponseEngine) -> None:
+    """注册响应编排可用的原子动作。
+
+    每个动作只依赖全局 state 里的组件，且内部自带判重与错误处理；
+    抛出的异常会被编排引擎捕获并记录为「动作失败」，不影响后续动作。
+    """
+
+    async def ban_ip(action: dict[str, Any], alert: dict[str, Any]) -> dict[str, Any]:
+        """封禁告警源 IP。"""
+        src_ip = alert.get("src_ip")
+        if not src_ip:
+            raise ValueError("该告警没有源 IP，无法封禁")
+        if state.firewall is None:
+            raise ValueError("防火墙模块未就绪")
+        result = await state.firewall.ban(
+            str(src_ip),
+            seconds=action.get("seconds"),
+            reason=f"响应剧本自动封禁：{alert.get('rule_name') or '告警'}",
+            rule_id=alert.get("rule_id"),
+            alert_id=alert.get("id"),
+            operator="playbook",
+        )
+        if result.get("error"):
+            raise ValueError(result["error"])
+        return {
+            "target": str(src_ip),
+            "message": "演练模式已记录封禁" if result.get("dry_run") else f"已封禁 {src_ip}",
+            "dry_run": bool(result.get("dry_run")),
+        }
+
+    async def unban_ip(action: dict[str, Any], alert: dict[str, Any]) -> dict[str, Any]:
+        """解封 IP（默认解封告警源）。"""
+        target = action.get("ip") or alert.get("src_ip")
+        if not target:
+            raise ValueError("缺少要解封的 IP")
+        if state.firewall is None:
+            raise ValueError("防火墙模块未就绪")
+        await state.firewall.unban(str(target), reason="响应剧本自动解封")
+        return {"target": str(target), "message": f"已解封 {target}"}
+
+    async def create_ticket(action: dict[str, Any], alert: dict[str, Any]) -> dict[str, Any]:
+        """创建工单；同一告警已有未关闭工单时跳过（幂等）。"""
+        if state.tickets is None:
+            raise ValueError("工单模块未就绪")
+        alert_id = alert.get("id")
+        existing = await asyncio.to_thread(state.tickets.find_by_alert, alert_id) if alert_id else None
+        if existing:
+            return {"target": f"#{existing['id']}", "message": "该告警已有未关闭工单，跳过"}
+        ticket = await asyncio.to_thread(
+            state.tickets.create,
+            title=f"{alert.get('rule_name') or '安全事件'} · {alert.get('host') or ''}".strip(),
+            description=alert.get("description"),
+            alert_id=alert_id,
+            host=alert.get("host"),
+            src_ip=alert.get("src_ip"),
+            severity=alert.get("severity"),
+            risk_score=float(alert.get("risk_score") or 0),
+            priority=action.get("priority"),
+            assignee=action.get("assignee") or None,
+            creator="playbook",
+        )
+        return {"target": f"#{ticket['id']}", "message": f"已创建工单 #{ticket['id']}"}
+
+    async def notify(action: dict[str, Any], alert: dict[str, Any]) -> dict[str, Any]:
+        """发送预警通知。"""
+        if state.notifier is None:
+            raise ValueError("通知模块未就绪")
+        sent = await state.notifier.notify_alert(alert)
+        if sent == 0:
+            return {"target": "0", "message": "通知未发送（未启用、渠道为空或被静默期拦截）"}
+        return {"target": str(sent), "message": f"已推送至 {sent} 个渠道"}
+
+    async def tag_alert(action: dict[str, Any], alert: dict[str, Any]) -> dict[str, Any]:
+        """给告警追加标签。"""
+        if state.storage is None:
+            raise ValueError("存储后端未就绪")
+        tags = list(action.get("tags") or [])
+        if not tags:
+            raise ValueError("未指定要追加的标签")
+        current = await state.storage.get_doc(state.storage.alert_index, str(alert.get("id")))
+        if not current:
+            raise ValueError("告警不存在或已被删除")
+        merged = sorted(set(current.get("tags") or []) | set(tags))
+        await state.storage.update_alert(str(alert.get("id")), {"tags": merged})
+        return {"target": str(alert.get("id")), "message": f"已追加标签 {', '.join(tags)}"}
+
+    async def close_alert(action: dict[str, Any], alert: dict[str, Any]) -> dict[str, Any]:
+        """关闭告警。"""
+        if state.storage is None:
+            raise ValueError("存储后端未就绪")
+        comment = action.get("comment") or "由响应剧本自动关闭"
+        await state.storage.update_alert(
+            str(alert.get("id")), {"status": "closed", "ack_comment": comment}
+        )
+        return {"target": str(alert.get("id")), "message": "已关闭告警"}
+
+    async def webhook(action: dict[str, Any], alert: dict[str, Any]) -> dict[str, Any]:
+        """调用外部 Webhook（如联动 EDR / 工单系统）。
+
+        地址同样由管理员在剧本里填写、由服务端发起请求，因此要过 SSRF 校验；
+        内网自建服务请把主机名加入 SIEM_NOTIFY_ALLOWED_HOSTS。
+        """
+        url = action.get("url")
+        if not url:
+            raise ValueError("未配置 Webhook 地址")
+        try:
+            await asyncio.to_thread(
+                validate_outbound_url,
+                url,
+                allow_env="SIEM_NOTIFY_ALLOWED_HOSTS",
+                label="剧本 Webhook 地址",
+            )
+        except UrlNotSafeError as exc:
+            raise ValueError(str(exc)) from exc
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            resp = await client.post(url, json={"playbook": True, "alert": alert,
+                                                "action": action.get("payload") or {}})
+            resp.raise_for_status()
+        return {"target": url, "message": f"调用成功（HTTP {resp.status_code}）"}
+
+    async def wait(action: dict[str, Any], alert: dict[str, Any]) -> dict[str, Any]:
+        """等待若干秒（用于给外部系统留出处理时间）。"""
+        seconds = min(max(0, int(action.get("seconds") or 0)), 300)
+        await asyncio.sleep(seconds)
+        return {"target": f"{seconds}s", "message": f"已等待 {seconds} 秒"}
+
+    for action_type, handler in (
+        ("ban_ip", ban_ip),
+        ("unban_ip", unban_ip),
+        ("create_ticket", create_ticket),
+        ("notify", notify),
+        ("tag_alert", tag_alert),
+        ("close_alert", close_alert),
+        ("webhook", webhook),
+        ("wait", wait),
+    ):
+        engine.register(action_type, handler)
+
+
+def _prune_audit() -> None:
+    """按保留期清理审计记录。"""
+    if state.assets is None:
+        return
+    cutoff = datetime.now(timezone.utc) - timedelta(days=settings.audit_retention_days)
+    removed = state.assets.purge_audit(before=cutoff.isoformat())
+    if removed:
+        logger.info("已清理过期审计记录 %s 条", removed)
 
 
 async def _maintenance_loop() -> None:
@@ -72,6 +253,8 @@ async def _maintenance_loop() -> None:
             if _cleanup_counter >= 3600:
                 _cleanup_counter = 0
                 await state.storage.cleanup_old_indices()
+                # 审计留痕按保留期清理，避免审计表无限增长
+                await asyncio.to_thread(_prune_audit)
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # 后台任务异常不应中断服务
@@ -144,11 +327,28 @@ async def lifespan(app: FastAPI):
     loader = RuleLoader(settings.rules_dir)
     engine = RuleEngine()
     engine.set_rules(loader.load())
+    # 资产库独立于 system.db 与日志存储：资产是业务实体数据，需要单独备份且写入频繁
+    asset_store = AssetStore(settings.ops_db_path)
+    asset_discovery = AssetDiscovery(asset_store, enabled=settings.asset_auto_discovery)
+    # 情报库 / 运营台账 / 工单共用 ops.db 的连接与锁，避免多连接互相抢写
+    intel_store = IntelStore(asset_store.connection, asset_store.lock)
+    ops_store = OperationsStore(asset_store.connection, asset_store.lock)
+    ticket_store = TicketStore(asset_store.connection, asset_store.lock)
+    notifier = Notifier(load_notify_config(system))
+    # 响应编排：先注册动作处理器，再恢复已保存的剧本（无保存则装入内置默认剧本）
+    responder = ResponseEngine()
+    _register_response_actions(responder)
+    restored = restore_playbooks(responder, system.get_value("response_playbooks"))
+    if restored == 0:
+        load_default_playbooks(responder)
     aggregator = AlertAggregator(
         cooldown=settings.alert_cooldown,
         whitelist=settings.whitelist_ips,
         ignore_internal=settings.ignore_internal_src,
         min_severity=settings.min_alert_severity,
+        # 风险评分：资产重要性来自资产库，权重参数可在后台热改
+        risk_params=RiskParams.from_settings(settings),
+        asset_lookup=asset_store,
     )
     geoip = GeoIPResolver(
         settings.geoip_db_path,
@@ -158,7 +358,18 @@ async def lifespan(app: FastAPI):
         prefer_online=settings.geoip_prefer_online,
     )
     firewall = FirewallManager(system)
-    pipeline = IngestPipeline(storage, loader, engine, aggregator, geoip, firewall)
+    pipeline = IngestPipeline(
+        storage,
+        loader,
+        engine,
+        aggregator,
+        geoip,
+        firewall,
+        asset_discovery=asset_discovery,
+        intel=intel_store,
+        notifier=notifier,
+        responder=responder,
+    )
 
     state.system = system
     state.storage = storage
@@ -169,6 +380,15 @@ async def lifespan(app: FastAPI):
     state.pipeline = pipeline
     # 防火墙联动：只处理实时采集产生的新告警，配置持久化在系统库
     state.firewall = firewall
+    # 资产库与自动发现调度器（开关可在「系统设置」热切换）
+    state.assets = asset_store
+    state.asset_discovery = asset_discovery
+    # 工单库复用资产库的连接与锁（同一个 ops.db 文件，避免双写冲突）
+    state.tickets = ticket_store
+    state.ops = ops_store
+    state.intel = intel_store
+    state.notifier = notifier
+    state.responder = responder
     # AI 分析配置常驻内存，后台保存时热更新；并发闸门限制同时请求的模型调用数
     state.ai = load_ai_config(system)
     state.ai_gate = AnalysisGate()
@@ -188,6 +408,7 @@ async def lifespan(app: FastAPI):
     await pipeline.close()
     await geoip.close()
     await storage.close()
+    asset_store.close()
     system.close()
     logger.info("Mini SIEM 后端已关闭")
 
@@ -221,10 +442,32 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+# 审计中间件放在 CORS 之后注册：执行顺序上先于业务路由，能拿到最终状态码
+app.add_middleware(AuditMiddleware)
+# 安全响应头：后端托管前端时没有 nginx 补这些头，必须由应用自己加
+app.add_middleware(SecurityHeadersMiddleware)
 
 API_PREFIX = "/api/v1"
-for module in (auth, ingest, logs, alerts, rules, stats, admin):
-    app.include_router(module.router, prefix=API_PREFIX)
+for module in (
+        auth,
+        ingest,
+        logs,
+        alerts,
+        rules,
+        stats,
+        admin,
+        assets,
+        tickets,
+        trace,
+        intel,
+        vulns,
+        compliance,
+        kb,
+        notify,
+        reports,
+        response,
+    ):
+        app.include_router(module.router, prefix=API_PREFIX)
 
 
 @app.get(f"{API_PREFIX}/health", tags=["系统"], summary="健康检查")

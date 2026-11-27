@@ -13,6 +13,16 @@ const AttackMapPage = lazy(() => import('./pages/AttackMapPage'));
 const Alerts = lazy(() => import('./pages/Alerts'));
 const Logs = lazy(() => import('./pages/Logs'));
 const Rules = lazy(() => import('./pages/Rules'));
+const Assets = lazy(() => import('./pages/Assets'));
+const Tickets = lazy(() => import('./pages/Tickets'));
+const Trace = lazy(() => import('./pages/Trace'));
+const Intel = lazy(() => import('./pages/Intel'));
+const Vulnerabilities = lazy(() => import('./pages/Vulnerabilities'));
+const Compliance = lazy(() => import('./pages/Compliance'));
+const Knowledge = lazy(() => import('./pages/Knowledge'));
+const Reports = lazy(() => import('./pages/Reports'));
+const Response = lazy(() => import('./pages/Response'));
+const Screen = lazy(() => import('./pages/Screen'));
 const AdminSettings = lazy(() => import('./pages/AdminSettings'));
 
 /** 分包加载期间的占位，避免整页空白 */
@@ -32,6 +42,18 @@ export default function App() {
       {/* 登录页：无需登录态 */}
       <Route path="/login" element={<Login />} />
 
+      {/* 大屏：需要登录，但不套侧边布局（投屏时不能有导航栏） */}
+      <Route
+        path="/screen"
+        element={
+          <RequireAuth>
+            <Suspense fallback={<PageFallback />}>
+              <Screen />
+            </Suspense>
+          </RequireAuth>
+        }
+      />
+
       {/* 业务页面：统一经过登录守卫与侧边布局 */}
       <Route
         path="/*"
@@ -44,6 +66,15 @@ export default function App() {
                   <Route path="/map" element={<AttackMapPage />} />
                   <Route path="/alerts" element={<Alerts />} />
                   <Route path="/logs" element={<Logs />} />
+                  <Route path="/trace" element={<Trace />} />
+                  <Route path="/assets" element={<Assets />} />
+                  <Route path="/vulns" element={<Vulnerabilities />} />
+                  <Route path="/tickets" element={<Tickets />} />
+                  <Route path="/intel" element={<Intel />} />
+                  <Route path="/compliance" element={<Compliance />} />
+                  <Route path="/knowledge" element={<Knowledge />} />
+                  <Route path="/reports" element={<Reports />} />
+                  <Route path="/response" element={<Response />} />
                   <Route path="/rules" element={<Rules />} />
                   <Route path="/admin" element={<AdminSettings />} />
                   <Route path="*" element={<Navigate to="/" replace />} />
