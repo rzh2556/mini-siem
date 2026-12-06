@@ -108,8 +108,44 @@ def _merge_channels(old: list[dict[str, Any]], new: list[dict[str, Any]]) -> lis
 
 @router.post("/test", summary="测试通知渠道")
 async def test_channel(payload: NotifyChannel) -> dict[str, Any]:
-    """向指定渠道真实发送一条测试消息（地址同样经过 SSRF 校验）。"""
+    """向指定渠道真实发送一条测试消息（地址同样经过 SSRF 校验）。
+
+    **密码回填**：GET /notify 返回的 smtp_password 是打码的（如 ``18****tT8q``），
+    前端把渠道对象原样 POST 回来时，打码值会被当成真实密码去登录，
+    邮箱必然回 535 authentication failed——看起来像配置错了，实际是打码串被拿去认证。
+
+    保存接口（PUT /notify）有 _merge_channels 做「含 * 视为未修改」的合并，
+    这里漏了同样的处理。测试与保存必须用同一套语义，否则会出现
+    「保存能成功、点测试却失败」的矛盾现象。
+    """
     data = payload.model_dump()
+    # 打码密码回填为库里该渠道的真实密码（按名称匹配，与保存逻辑一致）
+    password = data.get("smtp_password")
+    if isinstance(password, str) and "*" in password:
+        data["smtp_password"] = _stored_password(str(data.get("name") or ""))
     await _check_urls([data])
     ok, message = await _notifier().test_channel(data)
     return {"ok": ok, "message": message}
+
+
+def _stored_password(name: str) -> str | None:
+    """取出库里同名渠道的明文密码；找不到返回 None。
+
+    找不到时保持 None 而不是空串：``_send_email`` 只有 user 与 password 都非空
+    才登录，None 会让它跳过 login 直接 sendmail，从而给出更准确的失败信息
+    （多数服务器会回 530 Authentication required，而不是含糊的 535）。
+
+    匹配策略：
+    1. 按渠道名精确匹配（与保存逻辑一致，最常见）；
+    2. 名字对不上（用户在编辑框里改了名）且库里只有一个渠道时，直接复用那一个——
+       典型场景是「新建渠道前先点测试」，此时按名字必然匹配不到。
+    """
+    if state.notifier is None:
+        return None
+    channels = state.notifier.config.channels or []
+    for channel in channels:
+        if str(channel.get("name") or "") == name:
+            return channel.get("smtp_password")
+    if len(channels) == 1:
+        return channels[0].get("smtp_password")
+    return None
