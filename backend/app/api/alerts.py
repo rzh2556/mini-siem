@@ -53,6 +53,10 @@ async def list_alerts(
     sort: str = Query(default=DEFAULT_SORT_FIELD, description="排序字段：last_seen/first_seen/count/risk_score"),
     order: str = Query(default="desc", pattern="^(asc|desc)$", description="排序方向：asc/desc"),
     min_risk: float | None = Query(default=None, ge=0, description="只看风险分不低于该值的告警"),
+    silenced: bool | None = Query(
+        default=False,
+        description="静默筛选：false（默认）只看正常告警，true 只看静默栏，不传/忽略则全看",
+    ),
 ) -> dict[str, Any]:
     """按条件分页查询告警，默认按最近发生时间倒序。"""
     sort_field = sort if sort in SORT_FIELDS else DEFAULT_SORT_FIELD
@@ -75,6 +79,11 @@ async def list_alerts(
         filters.append(time_filter)
     if min_risk is not None:
         filters.append({"range": {"risk_score": {"gte": min_risk}}})
+    if silenced is False:
+        # 默认列表不含静默告警：被静默的告警只是「不提醒」，仍可在静默栏查看
+        filters.append({"bool": {"must_not": [{"term": {"silenced": True}}]}})
+    elif silenced is True:
+        filters.append({"term": {"silenced": True}})
 
     must: list[dict[str, Any]] = []
     if keyword:

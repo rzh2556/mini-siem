@@ -77,6 +77,8 @@ FIELD_MAP: dict[str, str] = {
     "count": "count",
     "risk_score": "risk_score",
     "risk_level": "risk_level",
+    "silenced": "silenced",
+    "silence_id": "silence_id",
     "first_seen": "first_seen",
     "last_seen": "last_seen",
     "batch_id": "batch_id",
@@ -100,6 +102,7 @@ ALERT_COLUMNS = (
     "description", "ack_comment",
     "geo_country", "geo_country_code", "geo_city", "geo_lat", "geo_lon",
     "risk_score", "risk_level",
+    "silenced", "silence_id",
 )
 
 SCHEMA_SQL = """
@@ -139,6 +142,7 @@ CREATE TABLE IF NOT EXISTS alerts (
     description TEXT, ack_comment TEXT,
     geo_country TEXT, geo_country_code TEXT, geo_city TEXT, geo_lat REAL, geo_lon REAL,
     risk_score REAL DEFAULT 0, risk_level TEXT,
+    silenced INTEGER DEFAULT 0, silence_id TEXT,
     data TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_alerts_status ON alerts(status);
@@ -261,6 +265,9 @@ def _translate_query(query: dict[str, Any] | None) -> tuple[str, list[Any]]:
         # 数组类字段（tags / matched_rules）以逗号分隔存储，需要用包含匹配
         if column in ("tags", "matched_rules"):
             return f"(',' || {column} || ',') LIKE ? ESCAPE '\\'", [f"%,{_escape_like(str(value))},%"]
+        # 布尔字段在 SQLite 中以 0/1 整数存储，直接绑 True/False 会查不到任何行
+        if isinstance(value, bool):
+            return f"{column} = ?", [1 if value else 0]
         return f"{column} = ?", [value]
 
     if "terms" in query:
@@ -376,6 +383,9 @@ def _alert_row_values(doc: dict[str, Any]) -> dict[str, Any]:
         # 风险分：老告警没有该字段时落 0，保证索引列非 NULL、排序不出现空洞
         "risk_score": float(doc.get("risk_score") or 0.0),
         "risk_level": doc.get("risk_level"),
+        # 静默标记：SQLite 用 0/1 存布尔，查询时由 FIELD_MAP 映射到该列
+        "silenced": 1 if doc.get("silenced") else 0,
+        "silence_id": doc.get("silence_id"),
     }
 
 
@@ -467,6 +477,22 @@ class SQLiteStorage:
             logger.info("日志库迁移：alerts 表新增 %s 列", ", ".join(added))
         self._conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_alerts_risk ON alerts(risk_score DESC)"
+        )
+
+        # 告警静默（v1.8）：老库补 silenced / silence_id 两列，并建索引供列表过滤。
+        # 少了这段迁移会「静默地失效」：查询里出现未知字段会被翻译成 1=1，
+        # 结果是筛选静默告警时返回全部告警，看起来像功能没生效，排查成本很高。
+        silenced_added: list[str] = []
+        if "silenced" not in alert_columns:
+            self._conn.execute("ALTER TABLE alerts ADD COLUMN silenced INTEGER DEFAULT 0")
+            silenced_added.append("silenced")
+        if "silence_id" not in alert_columns:
+            self._conn.execute("ALTER TABLE alerts ADD COLUMN silence_id TEXT")
+            silenced_added.append("silence_id")
+        if silenced_added:
+            logger.info("日志库迁移：alerts 表新增 %s 列", ", ".join(silenced_added))
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_alerts_silenced ON alerts(silenced)"
         )
 
     async def _call(self, func, *args) -> Any:

@@ -201,6 +201,105 @@ def test_email_missing_recipients_raises():
         notify._send_email({"type": "email", "smtp_host": "smtp.x"}, "s", "c")
 
 
+def test_email_requires_sender():
+    """缺少发件邮箱时给出明确错误，而不是用主机名冒充 From。
+
+    From: smtp.163.com 是非法地址，163/QQ 会直接拒信，用户只能看到一句
+    「发送失败 553」，很难定位。这里提前拦下并说明原因。
+    """
+    channel = {"type": "email", "smtp_host": "smtp.163.com", "mail_to": "a@b.com"}
+    with pytest.raises(ValueError, match="发件邮箱"):
+        notify._send_email(channel, "s", "c")
+
+
+def test_email_rejects_invalid_sender_format():
+    """发件人不是完整邮箱地址时拒绝。"""
+    channel = {
+        "type": "email",
+        "smtp_host": "smtp.163.com",
+        "smtp_user": "18644719007",
+        "mail_to": "a@b.com",
+    }
+    with pytest.raises(ValueError, match="格式不正确"):
+        notify._send_email(channel, "s", "c")
+
+
+def test_email_port465_forces_ssl(monkeypatch):
+    """端口 465 配成 use_ssl=False 时自动纠正为隐式 TLS。
+
+    465 是隐式 TLS 端口，用 starttls 模式连接会卡在握手阶段直到超时，
+    用户只能看到「超时」而不知道是端口配错。
+    """
+    used: dict = {}
+
+    class FakeSSL:
+        def __init__(self, host, port, timeout=None, context=None):
+            used["mode"] = "ssl"
+            used["port"] = port
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def login(self, user, password):
+            pass
+
+        def sendmail(self, sender, recipients, body):
+            used["sender"] = sender
+
+    monkeypatch.setattr(notify.smtplib, "SMTP_SSL", FakeSSL)
+    channel = {
+        "type": "email",
+        "smtp_host": "smtp.163.com",
+        "smtp_port": 465,
+        "smtp_user": "a@163.com",
+        "mail_to": "b@c.com",
+        "use_ssl": False,
+    }
+    notify._send_email(channel, "s", "c")
+    assert used["mode"] == "ssl"
+    assert used["sender"] == "a@163.com"
+
+
+def test_email_port587_uses_starttls(monkeypatch):
+    """587 端口走 STARTTLS，不应被当成 465 的隐式 TLS。"""
+    used: dict = {}
+
+    class FakeSMTP:
+        def __init__(self, host, port, timeout=None):
+            used["mode"] = "plain"
+            used["port"] = port
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def starttls(self, context=None):
+            used["starttls"] = True
+
+        def login(self, user, password):
+            pass
+
+        def sendmail(self, sender, recipients, body):
+            used["sender"] = sender
+
+    monkeypatch.setattr(notify.smtplib, "SMTP", FakeSMTP)
+    channel = {
+        "type": "email",
+        "smtp_host": "smtp.163.com",
+        "smtp_port": 587,
+        "smtp_user": "a@163.com",
+        "mail_to": "b@c.com",
+    }
+    notify._send_email(channel, "s", "c")
+    assert used["mode"] == "plain"
+    assert used.get("starttls") is True
+
+
 def test_prune_clears_old_silence():
     """prune 清理过期的静默记录。"""
     notifier = notify.Notifier(_config(silence_seconds=1))

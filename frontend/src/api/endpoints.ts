@@ -71,6 +71,7 @@ import type {
   RuleUpdatePayload,
   SecurityReport,
   Severity,
+  SilenceRule,
   SigmaImportResponse,
   SettingsResponse,
   SettingsSaveResponse,
@@ -146,6 +147,67 @@ export async function fetchAlerts(params: AlertQuery): Promise<PageResult<Alert>
 /** 查询单条告警详情（含原始日志样本）。 */
 export async function fetchAlertDetail(id: string): Promise<Alert> {
   const { data } = await client.get<Alert>(`/alerts/${id}`);
+  return data;
+}
+
+/** 静默规则统计。 */
+export async function fetchSilenceStats(): Promise<{
+  total: number;
+  active: number;
+  expired: number;
+  hits: number;
+}> {
+  const { data } = await client.get('/silence/stats');
+  return data;
+}
+
+/** 静默规则列表。 */
+export async function fetchSilenceRules(
+  includeExpired = false,
+): Promise<{ total: number; items: SilenceRule[] }> {
+  const { data } = await client.get<{ total: number; items: SilenceRule[] }>('/silence', {
+    params: { include_expired: includeExpired },
+  });
+  return data;
+}
+
+/** 从某条告警一键生成静默规则（默认锁定「规则 + 来源 IP」）。 */
+export async function silenceFromAlert(payload: {
+  alert_id: string;
+  user?: string;
+  reason?: string;
+  duration?: string;
+}): Promise<SilenceRule> {
+  const { data } = await client.post<SilenceRule>('/silence/from-alert', payload);
+  return data;
+}
+
+/** 手动新增静默规则。 */
+export async function createSilenceRule(payload: {
+  rule_id: string;
+  src_ip?: string;
+  host?: string;
+  user?: string;
+  reason?: string;
+  duration?: string;
+}): Promise<SilenceRule> {
+  const { data } = await client.post<SilenceRule>('/silence', payload);
+  return data;
+}
+
+/** 解除静默规则（历史告警的静默标记保留）。 */
+export async function deleteSilenceRule(id: string): Promise<{ deleted: boolean }> {
+  const { data } = await client.delete<{ deleted: boolean }>(`/silence/${id}`);
+  return data;
+}
+
+/** 解除静默并把此前被静默的历史告警恢复正常。 */
+export async function releaseSilenceRule(
+  id: string,
+): Promise<{ deleted: boolean; restored: number }> {
+  const { data } = await client.post<{ deleted: boolean; restored: number }>(
+    `/silence/${id}/release`,
+  );
   return data;
 }
 

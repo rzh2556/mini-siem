@@ -253,29 +253,52 @@ def _send_email(channel: dict[str, Any], subject: str, content: str) -> None:
     if not host:
         raise ValueError("未配置 SMTP 服务器")
     port = int(channel.get("smtp_port") or 465)
-    user = channel.get("smtp_user")
+    user = (channel.get("smtp_user") or "").strip()
     password = channel.get("smtp_password")
     recipients = [addr.strip() for addr in str(channel.get("mail_to") or "").split(",") if addr.strip()]
     if not recipients:
         raise ValueError("未配置收件人")
 
+    # 发件人：优先用 smtp_user。
+    # 绝大多数邮箱（163/QQ/企业邮）要求 From 与登录账号一致，否则直接拒信；
+    # 拿不到发件人时不能用 SMTP 主机名顶替（From: smtp.163.com 是非法地址，必然被拒），
+    # 直接给出可读错误，避免用户只看到「发送失败 553」。
+    sender = user
+    if not sender:
+        raise ValueError("未配置发件邮箱（smtp_user），部分邮箱要求发件人与登录账号一致")
+    if "@" not in sender:
+        raise ValueError(f"发件邮箱格式不正确：{sender}（应为完整邮箱地址）")
+
     message = MIMEText(content, "plain", "utf-8")
     message["Subject"] = Header(subject, "utf-8")
-    message["From"] = user or host
+    message["From"] = sender
     message["To"] = ", ".join(recipients)
 
-    if channel.get("use_ssl", True):
+    # use_ssl=true 走 465 的隐式 TLS；false 走 587/25 的 STARTTLS。
+    # 端口决定协议模式：把 465 配成 use_ssl=false 会因服务器直接回 TLS 握手而挂住，
+    # 因此这里按端口纠正，并在端口与模式明显矛盾时自动切换，避免用户配错后只看到超时。
+    use_ssl = channel.get("use_ssl")
+    if use_ssl is None:
+        use_ssl = port == 465
+    if port == 465 and not use_ssl:
+        logger.warning("SMTP：端口 465 应使用隐式 TLS，已自动切换 use_ssl=true")
+        use_ssl = True
+    elif use_ssl and port in (25, 587):
+        logger.warning("SMTP：端口 %s 应使用 STARTTLS，已自动切换 use_ssl=false", port)
+        use_ssl = False
+
+    if use_ssl:
         context = ssl.create_default_context()
         with smtplib.SMTP_SSL(host, port, timeout=SEND_TIMEOUT, context=context) as server:
             if user and password:
                 server.login(user, password)
-            server.sendmail(message["From"], recipients, message.as_string())
+            server.sendmail(sender, recipients, message.as_string())
     else:
         with smtplib.SMTP(host, port, timeout=SEND_TIMEOUT) as server:
             server.starttls(context=ssl.create_default_context())
             if user and password:
                 server.login(user, password)
-            server.sendmail(message["From"], recipients, message.as_string())
+            server.sendmail(sender, recipients, message.as_string())
 
 
 def config_from_dict(raw: dict[str, Any] | None) -> NotifyConfig:

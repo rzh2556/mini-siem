@@ -29,6 +29,7 @@ from app.api import (
     reports,
     response,
     rules,
+    silence,
     stats,
     tickets,
     trace,
@@ -47,6 +48,7 @@ from app.engine.pipeline import IngestPipeline
 from app.engine.risk import RiskParams
 from app.engine.response import ResponseEngine, load_default_playbooks, restore_playbooks
 from app.engine.rule_loader import RuleLoader
+from app.engine.silence import SilenceStore
 from app.intel.store import IntelStore
 from app.ops.store import OperationsStore
 from app.state import state
@@ -255,6 +257,9 @@ async def _maintenance_loop() -> None:
                 await state.storage.cleanup_old_indices()
                 # 审计留痕按保留期清理，避免审计表无限增长
                 await asyncio.to_thread(_prune_audit)
+                # 过期静默规则一并清理：避免「临时放行」退化成永久盲区
+                if state.silence is not None:
+                    state.silence.prune_expired()
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # 后台任务异常不应中断服务
@@ -341,6 +346,8 @@ async def lifespan(app: FastAPI):
     restored = restore_playbooks(responder, system.get_value("response_playbooks"))
     if restored == 0:
         load_default_playbooks(responder)
+    # 告警静默规则：命中时告警入库但不提醒，可在静默栏查看与解除
+    silence_store = SilenceStore(system)
     aggregator = AlertAggregator(
         cooldown=settings.alert_cooldown,
         whitelist=settings.whitelist_ips,
@@ -369,6 +376,7 @@ async def lifespan(app: FastAPI):
         intel=intel_store,
         notifier=notifier,
         responder=responder,
+        silence=silence_store,
     )
 
     state.system = system
@@ -389,6 +397,7 @@ async def lifespan(app: FastAPI):
     state.intel = intel_store
     state.notifier = notifier
     state.responder = responder
+    state.silence = silence_store
     # AI 分析配置常驻内存，后台保存时热更新；并发闸门限制同时请求的模型调用数
     state.ai = load_ai_config(system)
     state.ai_gate = AnalysisGate()
@@ -466,6 +475,7 @@ for module in (
         notify,
         reports,
         response,
+        silence,
     ):
         app.include_router(module.router, prefix=API_PREFIX)
 

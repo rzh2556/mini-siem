@@ -290,11 +290,17 @@ function ChannelEditor({
   // 编辑已存在的渠道时允许同名；新增时名称不能与已有渠道冲突
   const isNew = !existingNames.includes(channel.name);
 
+  // 类型必须用本地 state 驱动字段渲染：此前直接用 props 的 channel.type，
+  // 下拉框切换的只是表单内部值，props 不会更新，导致选中「邮件」也看不到
+  // SMTP 输入框（界面一直停留在「推送地址」）。初始值取该渠道的类型。
+  const [channelType, setChannelType] = useState<string>(channel.type);
+
   useEffect(() => {
     form.setFieldsValue(channel);
+    setChannelType(channel.type);
   }, [channel, form]);
 
-  const fields = CHANNEL_FIELDS[channel.type] ?? ['url'];
+  const fields = CHANNEL_FIELDS[channelType] ?? ['url'];
 
   const handleOk = async () => {
     const values = await form.validateFields();
@@ -325,9 +331,15 @@ function ChannelEditor({
               style={{ width: 160 }}
               options={channelTypes}
               onChange={(value) => {
+                // 同步到本地 state 以切换下方字段（SMTP / 推送地址 / 收件人）
                 form.setFieldValue('type', value);
-                // 切换类型后强制重渲染，以显示对应字段
-                form.setFieldsValue({ type: value });
+                setChannelType(value);
+                // 切换类型后清空另一类字段，避免把 A 类型的值残留在 B 类型里提交
+                if (value === 'email') {
+                  form.setFieldValue('url', undefined);
+                } else {
+                  form.setFieldsValue({ smtp_host: undefined, smtp_port: undefined, smtp_user: undefined, smtp_password: undefined, mail_to: undefined });
+                }
               }}
             />
           </Form.Item>
@@ -345,20 +357,52 @@ function ChannelEditor({
         ) : null}
 
         {fields.includes('smtp') ? (
-          <Space size={12} wrap align="start">
-            <Form.Item name="smtp_host" label="SMTP 服务器" rules={[{ required: true, message: '请填写 SMTP' }]}>
-              <Input style={{ width: 200 }} placeholder="smtp.example.com" />
-            </Form.Item>
-            <Form.Item name="smtp_port" label="端口">
-              <InputNumber style={{ width: 100 }} min={1} max={65535} />
-            </Form.Item>
-            <Form.Item name="smtp_user" label="账号">
-              <Input style={{ width: 200 }} />
-            </Form.Item>
-            <Form.Item name="smtp_password" label="密码" extra="显示为掩码表示未修改">
-              <Input.Password style={{ width: 180 }} />
-            </Form.Item>
-          </Space>
+          <>
+            <Space size={12} wrap align="start">
+              <Form.Item
+                name="smtp_host"
+                label="SMTP 服务器"
+                rules={[{ required: true, message: '请填写 SMTP' }]}
+                extra="如 smtp.163.com / smtp.qq.com"
+              >
+                <Input style={{ width: 200 }} placeholder="smtp.example.com" />
+              </Form.Item>
+              <Form.Item name="smtp_port" label="端口" extra="465 加密 / 587 或 25 STARTTLS">
+                <InputNumber style={{ width: 110 }} min={1} max={65535} placeholder="465" />
+              </Form.Item>
+              <Form.Item
+                name="smtp_user"
+                label="发件邮箱"
+                rules={[{ required: true, message: '请填写发件邮箱' }]}
+                extra="必须与登录账号一致，否则会被拒信"
+              >
+                <Input style={{ width: 220 }} placeholder="xxx@163.com" />
+              </Form.Item>
+              <Form.Item
+                name="smtp_password"
+                label="密码 / 授权码"
+                extra="163/QQ 等需用「授权码」，不是登录密码"
+              >
+                <Input.Password style={{ width: 180 }} placeholder="授权码" />
+              </Form.Item>
+              <Form.Item
+                name="use_ssl"
+                label="SSL 加密"
+                valuePropName="checked"
+                initialValue={true}
+                extra="465 端口勾选；587/25 取消"
+              >
+                <Switch />
+              </Form.Item>
+            </Space>
+            <Alert
+              type="info"
+              showIcon
+              style={{ marginBottom: 12 }}
+              message="163 / QQ 邮箱需要「授权码」，不能用登录密码"
+              description="登录邮箱网页版 → 设置 → 开启 SMTP 服务 → 生成授权码，把 16 位授权码填到上面「密码」栏。"
+            />
+          </>
         ) : null}
 
         {fields.includes('mail') ? (

@@ -181,8 +181,32 @@ export interface Alert {
   risk_level?: Severity | null;
   /** 计算风险分时用到的资产重要性，0 表示该主机未登记为资产 */
   asset_importance?: number | null;
+  /** 是否被静默规则标记：true 表示只进静默栏、不提醒 */
+  silenced?: boolean | null;
+  /** 命中的静默规则 ID */
+  silence_id?: string | null;
+  /** 静默原因（谁、为什么静默） */
+  silence_reason?: string | null;
   created_at?: string | null;
   updated_at?: string | null;
+}
+
+/** 告警静默规则 */
+export interface SilenceRule {
+  id: string;
+  rule_id: string;
+  /** 来源 IP；为空表示不限 */
+  src_ip?: string | null;
+  host?: string | null;
+  user?: string | null;
+  reason: string;
+  created_at: string;
+  created_by: string;
+  /** 过期时间；null 表示长期有效 */
+  expires_at?: string | null;
+  /** 累计命中次数 */
+  hit_count: number;
+  last_hit_at?: string | null;
 }
 
 /** 归一化日志事件 */
@@ -465,6 +489,11 @@ export interface AlertQuery {
   order?: 'asc' | 'desc';
   /** 只看风险分不低于该值的告警 */
   min_risk?: number;
+  /**
+   * 静默筛选：false（默认）只看正常告警，true 只看静默栏。
+   * 必须显式传 false，后端才能区分「不传」与「要正常告警」。
+   */
+  silenced?: boolean;
 }
 
 /** 日志文件上传后的解析结果预览条目 */

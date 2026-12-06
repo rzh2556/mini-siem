@@ -2,13 +2,16 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import {
+  Alert as AntdAlert,
   Button,
   Card,
   Col,
   Form,
   Input,
+  Modal,
   Popconfirm,
   Row,
+  Segmented,
   Select,
   Space,
   Table,
@@ -20,9 +23,9 @@ import {
 import type { TableProps } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
 import type { Key } from 'react';
-import { CheckCircleOutlined, CloseSquareOutlined, EyeOutlined } from '@ant-design/icons';
+import { CheckCircleOutlined, CloseSquareOutlined, EyeOutlined, StopOutlined } from '@ant-design/icons';
 import { SEVERITY_LABELS, SEVERITY_OPTIONS, TIME_RANGE_OPTIONS } from '../api/constants';
-import { bulkUpdateAlerts, fetchAlertDetail, fetchAlerts, updateAlert } from '../api/endpoints';
+import { bulkUpdateAlerts, fetchAlertDetail, fetchAlerts, silenceFromAlert, updateAlert } from '../api/endpoints';
 import type { Alert, AlertQuery, AlertSortField, Severity } from '../api/types';
 import AlertDetailDrawer, { STATUS_COLORS, STATUS_LABELS } from '../components/AlertDetailDrawer';
 import SeverityTag from '../components/SeverityTag';
@@ -54,6 +57,8 @@ export default function Alerts() {
     size: 20,
     sort: 'last_seen',
     order: 'desc',
+    // 默认只看正常告警；切到静默栏时改为 true
+    silenced: false,
   });
   const [items, setItems] = useState<Alert[]>([]);
   const [total, setTotal] = useState(0);
@@ -64,6 +69,9 @@ export default function Alerts() {
   const [detailLoading, setDetailLoading] = useState(false);
   // 详情请求序号：先点 A 再点 B 时，A 的迟到响应不允许覆盖 B 的内容
   const detailRequestSeq = useRef(0);
+  // 静默对话框：记录待静默的告警与用户填写的理由
+  const [silenceTarget, setSilenceTarget] = useState<Alert | null>(null);
+  const [silenceForm] = Form.useForm<{ reason?: string; duration?: string; user?: string }>();
 
   /** 按当前条件加载告警列表 */
   const load = useCallback(async () => {
@@ -97,7 +105,47 @@ export default function Alerts() {
   /** 重置筛选条件（排序也回到默认的「最近发现」倒序） */
   const handleReset = () => {
     form.resetFields();
-    setQuery({ page: 1, size: 20, sort: 'last_seen', order: 'desc' });
+    // 保留当前的静默栏视图：重置筛选不应把用户踢回正常列表
+    setQuery((prev) => ({
+      page: 1,
+      size: 20,
+      sort: 'last_seen',
+      order: 'desc',
+      silenced: prev.silenced ?? false,
+    }));
+  };
+
+  /** 切换「正常告警 / 静默栏」视图 */
+  const switchView = (silenced: boolean) => {
+    setQuery((prev) => ({ ...prev, page: 1, silenced }));
+    setSelectedKeys([]);
+  };
+
+  /** 打开静默对话框（默认按「规则 + 来源 IP」静默） */
+  const openSilence = (record: Alert) => {
+    setSilenceTarget(record);
+    silenceForm.setFieldsValue({ reason: '', duration: '7d', user: undefined });
+  };
+
+  /** 提交静默：之后的同类告警只进静默栏 */
+  const submitSilence = async () => {
+    if (!silenceTarget?.id) {
+      return;
+    }
+    const values = await silenceForm.validateFields();
+    try {
+      await silenceFromAlert({
+        alert_id: silenceTarget.id,
+        reason: values.reason,
+        duration: values.duration,
+        user: values.user || undefined,
+      });
+      message.success('已加入静默栏，之后的同类告警不再提醒');
+      setSilenceTarget(null);
+      load();
+    } catch {
+      // 错误提示由 axios 拦截器统一处理
+    }
   };
 
   /**
@@ -335,7 +383,7 @@ export default function Alerts() {
     {
       title: '操作',
       key: 'action',
-      width: 128,
+      width: 160,
       fixed: 'right',
       // 操作区不再用文字按钮：三个字挤在固定列里，一旦有浮层就会挡住点击
       render: (_value, record) => (
@@ -352,6 +400,20 @@ export default function Alerts() {
               }}
             />
           </Tooltip>
+          {query.silenced ? null : (
+            <Tooltip title="静默此类告警（之后不再提醒，可在静默栏查看）" placement="top">
+              <Button
+                type="text"
+                size="small"
+                aria-label="静默此类告警"
+                icon={<StopOutlined />}
+                onClick={(event) => {
+                  event.stopPropagation();
+                  openSilence(record);
+                }}
+              />
+            </Tooltip>
+          )}
           <Tooltip title="标记为已处理" placement="top">
             <Button
               type="text"
@@ -395,12 +457,30 @@ export default function Alerts() {
           <div className="page-subtitle">按规则、来源、时间等维度筛选并处理安全告警</div>
         </div>
         <div className="page-toolbar">
+          <Segmented
+            value={query.silenced ? 'silenced' : 'normal'}
+            onChange={(value) => switchView(value === 'silenced')}
+            options={[
+              { label: '正常告警', value: 'normal' },
+              { label: '静默栏', value: 'silenced' },
+            ]}
+          />
           <Button onClick={load}>刷新</Button>
           <Button type="primary" danger onClick={handleBulkClose}>
             批量关闭{selectedKeys.length > 0 ? `（${selectedKeys.length}）` : ''}
           </Button>
         </div>
       </div>
+
+      {query.silenced ? (
+        <AntdAlert
+          type="info"
+          showIcon
+          style={{ marginBottom: 12 }}
+          message="静默栏：这里是被静默规则过滤掉的告警"
+          description="它们仍然完整入库、可查可追溯，只是不再提醒。到「安全管理 → 告警静默」可以解除规则，解除后同类告警会恢复正常提醒。"
+        />
+      ) : null}
 
       <Card className="filter-bar">
         <Form<AlertQuery> form={form} layout="vertical" onFinish={handleSearch}>
@@ -508,6 +588,68 @@ export default function Alerts() {
         onClose={closeDetail}
         onUpdated={load}
       />
+
+      <Modal
+        open={Boolean(silenceTarget)}
+        title="静默此类告警"
+        okText="确认静默"
+        cancelText="取消"
+        onOk={submitSilence}
+        onCancel={() => setSilenceTarget(null)}
+        destroyOnClose
+      >
+        {silenceTarget ? (
+          <Space direction="vertical" size={12} style={{ width: '100%' }}>
+            <AntdAlert
+              type="info"
+              showIcon
+              message="只静默这个来源的该类告警"
+              description={
+                <span>
+                  规则「<strong>{silenceTarget.rule_name}</strong>」+ 来源{' '}
+                  <strong>{silenceTarget.src_ip || '（无 IP）'}</strong>
+                  {silenceTarget.host ? `，主机 ${silenceTarget.host}` : ''}
+                  。<br />
+                  同一条规则从**其它 IP** 发起的告警仍会正常提醒；被静默的告警会完整保存在静默栏，不会丢失。
+                </span>
+              }
+            />
+            <Form form={silenceForm} layout="vertical">
+              <Form.Item name="reason" label="静默原因">
+                <Input.TextArea
+                  rows={2}
+                  maxLength={500}
+                  placeholder="例如：2.2.2.2 是运维跳板机，root 登录属正常操作"
+                />
+              </Form.Item>
+              <Row gutter={12}>
+                <Col span={12}>
+                  <Form.Item name="duration" label="有效期">
+                    <Select
+                      options={[
+                        { value: '1h', label: '1 小时' },
+                        { value: '1d', label: '1 天' },
+                        { value: '7d', label: '7 天' },
+                        { value: '30d', label: '30 天' },
+                        { value: '', label: '永久' },
+                      ]}
+                    />
+                  </Form.Item>
+                </Col>
+                <Col span={12}>
+                  <Form.Item
+                    name="user"
+                    label="仅限该账号（可选）"
+                    tooltip="填写后只静默该账号，同 IP 的其它账号登录仍会告警"
+                  >
+                    <Input placeholder={silenceTarget.user || '不限定账号'} />
+                  </Form.Item>
+                </Col>
+              </Row>
+            </Form>
+          </Space>
+        ) : null}
+      </Modal>
     </div>
   );
 }

@@ -42,6 +42,7 @@ import {
   ScheduleOutlined,
   SettingOutlined,
   SlidersOutlined,
+  StopOutlined,
   ThunderboltOutlined,
   UserOutlined,
 } from '@ant-design/icons';
@@ -89,6 +90,7 @@ const NAV_GROUPS: Array<{ title: string; items: NavItem[] }> = [
     items: [
       { key: '/tickets', icon: <ScheduleOutlined />, label: '工单中心' },
       { key: '/response', icon: <ThunderboltOutlined />, label: '响应编排' },
+      { key: '/silence', icon: <StopOutlined />, label: '告警静默' },
       { key: '/intel', icon: <SafetyOutlined />, label: '威胁情报' },
       { key: '/compliance', icon: <AuditOutlined />, label: '配置合规' },
       { key: '/knowledge', icon: <BookOutlined />, label: '安全知识库' },
@@ -119,6 +121,7 @@ const PAGE_TITLES: Record<string, string> = {
   '/knowledge': '安全知识库',
   '/reports': '安全报表',
   '/response': '响应编排',
+  '/silence': '告警静默',
   '/rules': '规则管理',
   '/admin': '系统设置',
 };

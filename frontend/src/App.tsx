@@ -23,6 +23,7 @@ const Knowledge = lazy(() => import('./pages/Knowledge'));
 const Reports = lazy(() => import('./pages/Reports'));
 const Response = lazy(() => import('./pages/Response'));
 const Screen = lazy(() => import('./pages/Screen'));
+const Silence = lazy(() => import('./pages/Silence'));
 const AdminSettings = lazy(() => import('./pages/AdminSettings'));
 
 /** 分包加载期间的占位，避免整页空白 */
@@ -75,6 +76,7 @@ export default function App() {
                   <Route path="/knowledge" element={<Knowledge />} />
                   <Route path="/reports" element={<Reports />} />
                   <Route path="/response" element={<Response />} />
+                  <Route path="/silence" element={<Silence />} />
                   <Route path="/rules" element={<Rules />} />
                   <Route path="/admin" element={<AdminSettings />} />
                   <Route path="*" element={<Navigate to="/" replace />} />

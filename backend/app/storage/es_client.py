@@ -81,6 +81,10 @@ ALERT_MAPPING: dict[str, Any] = {
         "risk_score": {"type": "float"},
         "risk_level": {"type": "keyword"},
         "asset_importance": {"type": "integer"},
+        # 告警静默：boolean 便于 term 过滤（默认列表需要 must_not 排除静默告警）
+        "silenced": {"type": "boolean"},
+        "silence_id": {"type": "keyword"},
+        "silence_reason": {"type": "text"},
         "samples": {"type": "object", "enabled": False},
         "geo": {
             "properties": {

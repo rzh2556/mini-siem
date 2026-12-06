@@ -26,6 +26,7 @@ if TYPE_CHECKING:  # 仅用于类型标注：运行时避免与 app.assets 形�
     from app.assets.discovery import AssetDiscovery
     from app.engine.notify import Notifier
     from app.engine.response import ResponseEngine
+    from app.engine.silence import SilenceStore
     from app.intel.store import IntelStore
 
 logger = logging.getLogger(__name__)
@@ -59,6 +60,7 @@ class IngestPipeline:
         intel: "IntelStore | None" = None,
         notifier: "Notifier | None" = None,
         responder: "ResponseEngine | None" = None,
+        silence: "SilenceStore | None" = None,
     ) -> None:
         """注入各依赖组件。"""
         self.storage = storage
@@ -75,6 +77,8 @@ class IngestPipeline:
         self.notifier = notifier
         # 自动化响应编排：告警落库后按剧本条件触发，动作失败不影响告警本身
         self.responder = responder
+        # 告警静默规则：命中时告警入库但不提醒（可在静默栏查看与解除）
+        self.silence = silence
         self.counter = ThresholdCounter()
         # 封禁动作（可能包含外部命令）放到独立任务里执行，避免拖慢日志接收
         self._firewall_tasks: set[asyncio.Task[Any]] = set()
@@ -299,14 +303,36 @@ class IngestPipeline:
             observed_at=observed_at,
             intel_weight=(intel or {}).get("weight", 1.0),
         )
+
+        # 静默判定：命中时告警照常入库，但标记为 silenced 并跳过通知与响应编排。
+        # 与 suppression.ignore_ips 的区别是「不丢弃」——静默的告警可在静默栏查看与追溯。
+        silenced = None
+        if self.silence is not None:
+            silenced = self.silence.match(
+                rule_id=rule.id, src_ip=src_ip, host=event.host, user=user
+            )
+            if silenced is not None and is_new:
+                try:
+                    await self.storage.update_alert(
+                        alert_id,
+                        {
+                            "silenced": True,
+                            "silence_id": silenced["id"],
+                            "silence_reason": silenced.get("reason") or "",
+                        },
+                    )
+                except Exception as exc:  # noqa: BLE001 - 打标失败不影响主流程
+                    logger.warning("标记静默告警失败：%s", exc)
+                self.silence.record_hit(silenced["id"], observed_at)
         # 风险分由聚合器计算，这里取回最新的用于通知内容
         risk_score, risk_level = self.aggregator.last_risk(rule.id, group_key)
         if risk_score <= 0:
             risk_score, risk_level = risk_model.score(
                 self.aggregator.risk_params, rule.severity, 0, event.timestamp, 1
             )
-        if is_new and self.firewall is not None and realtime:
-            # 只有实时采集的新告警才触发封禁，且不阻塞日志接收
+        if is_new and silenced is None and self.firewall is not None and realtime:
+            # 只有实时采集的新告警才触发封禁，且不阻塞日志接收。
+            # 静默告警不封禁：用户已确认该来源无害，自动封禁会造成误伤。
             self._schedule_ban(
                 {
                     "id": alert_id,
@@ -316,7 +342,7 @@ class IngestPipeline:
                 rule.id,
                 rule.name,
             )
-        if is_new and (self.notifier is not None or self.responder is not None):
+        if is_new and silenced is None and (self.notifier is not None or self.responder is not None):
             # 通知与响应编排都需要同一份告警上下文，构造一次后复用
             alert_context = {
                 "id": alert_id,

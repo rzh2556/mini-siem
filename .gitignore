@@ -35,6 +35,12 @@ backups/
 backend/rules/custom_managed.yml
 geoip/*.mmdb
 agent/state/
+# Agent 实际配置含 AGENT_TOKEN，只提交 config.example.yml 模板
+agent/config.yml
+agent/config.yaml
+# 临时分析脚本（排查问题时创建，用完即删）
+backend/_tmp_*.py
+backend/_risk_tmp.py
 # 沙箱/审计工具留下的恢复目录与临时工作目录
 .acl-recovery/
 .audit-harness/

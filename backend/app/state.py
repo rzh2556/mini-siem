@@ -12,6 +12,7 @@ from app.engine.notify import Notifier
 from app.engine.pipeline import IngestPipeline
 from app.engine.response import ResponseEngine
 from app.engine.rule_loader import RuleLoader
+from app.engine.silence import SilenceStore
 from app.intel.store import IntelStore
 from app.ops.store import OperationsStore
 from app.storage import StorageBackend
@@ -49,6 +50,8 @@ class AppState:
     responder: ResponseEngine | None = None
     # 异常行为检测基线（启动后由维护任务异步建立）
     anomaly_baseline: dict | None = None
+    # 告警静默规则（规则常驻内存，持久化到系统库）
+    silence: SilenceStore | None = None
 
     @property
     def ready(self) -> bool:
