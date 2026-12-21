@@ -8,19 +8,20 @@ import os
 import tempfile
 import threading
 from pathlib import Path
-from typing import Any, get_args
+from typing import Any
 
 import yaml
 
 from app.models.schemas import Rule, RuleCondition, Severity, ThresholdConfig
+from app.models.constants import SEVERITY_SET
 
 logger = logging.getLogger(__name__)
 
 OVERRIDE_FILE = "_overrides.json"
 # 后台新增/编辑的自定义规则统一保存在该文件，与内置规则文件隔离
 MANAGED_FILE = "custom_managed.yml"
-# 合法等级集合（与模型 Literal 保持单一来源）
-SEVERITY_VALUES = set(get_args(Severity))
+# 合法等级集合（与模型 Literal 保持单一来源，见 app.models.constants）
+SEVERITY_VALUES = SEVERITY_SET
 
 
 def _atomic_write_text(path: Path, content: str) -> None:

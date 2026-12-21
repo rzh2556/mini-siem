@@ -15,13 +15,14 @@ from typing import Any
 
 from app.config import settings
 from app.engine import risk as risk_model
+from app.models.constants import SEVERITY_ORDER
 from app.models.schemas import Alert, AlertSample, Rule
 from app.storage import StorageBackend
 from app.utils.net import is_internal_ip
+from app.utils.side_channel import side_channel
 
 logger = logging.getLogger(__name__)
 
-SEVERITY_ORDER = {"low": 1, "medium": 2, "high": 3, "critical": 4}
 DEFAULT_GROUP_FIELDS = ["src_ip"]
 
 
@@ -142,6 +143,7 @@ class AlertAggregator:
         geo: dict[str, Any] | None,
         observed_at: datetime | None = None,
         intel_weight: float = 1.0,
+        intel: dict[str, Any] | None = None,
     ) -> tuple[str, bool]:
         """创建新告警或合并到冷却窗口内的已有告警，返回 (告警ID, 是否新建)。
 
@@ -160,14 +162,20 @@ class AlertAggregator:
         importance = self._asset_importance(fields.get("host"))
 
         if existing:
+            entry = self._active.get((rule.id, group_key)) or {"id": existing}
             await storage.increment_alert(
                 existing, count=1, last_seen=event_time, sample=sample.model_dump(mode="json")
             )
-            await self._refresh_risk(storage, existing, rule, importance, event_time, group_key)
-            self._active[(rule.id, group_key)] = {
-                "id": existing,
-                "expire": now + timedelta(seconds=cooldown),
-            }
+            # 情报加成在合并后也要保留：取历史与本次中较大的系数
+            weight = max(float(entry.get("intel_weight", 1.0)), float(intel_weight or 1.0))
+            await self._refresh_risk(
+                storage, existing, rule, importance, event_time, group_key, weight
+            )
+            # 保留 count / risk / intel_weight 等内存字段，只刷新 id 与过期时间
+            entry["id"] = existing
+            entry["expire"] = now + timedelta(seconds=cooldown)
+            entry["intel_weight"] = weight
+            self._active[(rule.id, group_key)] = entry
             return existing, False
 
         risk_score, risk_level = risk_model.score(
@@ -201,6 +209,7 @@ class AlertAggregator:
             risk_score=risk_score,
             risk_level=risk_level,  # type: ignore[arg-type]
             asset_importance=importance,
+            intel_hits=[intel] if intel else [],
         )
         alert_id = await storage.index_alert(alert.model_dump(mode="json", exclude={"id"}))
         self._active[(rule.id, group_key)] = {
@@ -208,6 +217,7 @@ class AlertAggregator:
             "expire": now + timedelta(seconds=cooldown),
             "risk": risk_score,
             "count": 1,
+            "intel_weight": intel_weight,
         }
         return alert_id, True
 
@@ -234,6 +244,7 @@ class AlertAggregator:
         importance: int,
         event_time: datetime,
         group_key: str,
+        intel_weight: float = 1.0,
     ) -> None:
         """告警合并后重算风险分并回写（次数增加会让分数上升）。
 
@@ -251,13 +262,15 @@ class AlertAggregator:
             event_time=event_time,
             count=count,
         )
+        # 与新建告警时口径一致：命中情报的告警风险分要乘上情报系数，合并重算不能把它丢掉
+        if intel_weight and intel_weight != 1.0:
+            value = round(value * float(intel_weight), 2)
+            level = risk_model.level_for(value)
         item["count"] = count
         if value > previous:
             # 分数没有上升就不写库：持续攻击且次数系数已封顶时，避免每批都产生一次写操作
-            try:
+            with side_channel("风险分回写", level=logging.DEBUG):
                 await storage.update_alert(alert_id, {"risk_score": value, "risk_level": level})
-            except Exception as exc:  # noqa: BLE001 - 评分回写失败不影响告警合并
-                logger.debug("风险分回写失败（%s）：%s", alert_id, exc)
             item["risk"] = value
         self._active[key] = item
 

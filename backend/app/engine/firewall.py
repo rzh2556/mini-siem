@@ -28,7 +28,7 @@ import time
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from app.engine.aggregator import SEVERITY_ORDER
+from app.models.constants import SEVERITY_ORDER
 from app.utils.net import is_internal_ip, is_valid_ip
 
 logger = logging.getLogger(__name__)
@@ -65,7 +65,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "max_bans_per_hour": 60,
 }
 
-SEVERITY_CHOICES = ("low", "medium", "high", "critical")
+# 可选的严重度门槛（由统一的 SEVERITY_ORDER 推导，避免再手抄一份）
+SEVERITY_CHOICES = tuple(SEVERITY_ORDER)
 
 
 class FirewallError(RuntimeError):
@@ -897,8 +898,14 @@ class FirewallManager:
 
     # ---------------- 与告警联动 ----------------
 
-    async def handle_alert(self, alert: dict[str, Any], rule_id: str, rule_name: str) -> None:
-        """实时采集产生新告警时调用：满足策略则封禁来源 IP。"""
+    async def auto_ban_on_alert(
+        self, alert: dict[str, Any], rule_id: str, rule_name: str
+    ) -> None:
+        """实时采集产生新告警时调用：满足策略则封禁来源 IP。
+
+        命名为 ``auto_ban_on_alert`` 而不是 ``handle_alert``：告警处理的入口是
+        ``IngestPipeline._handle_hit``，这里只是它派生出的一个动作，同名容易混淆。
+        """
         if not self.config.get("enabled"):
             return
         ip = str(alert.get("src_ip") or "").strip()

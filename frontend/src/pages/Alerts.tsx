@@ -294,8 +294,25 @@ export default function Alerts() {
       title: '告警名称',
       dataIndex: 'rule_name',
       key: 'rule_name',
-      width: 180,
+      width: 200,
       ellipsis: true,
+      render: (name: string, record: Alert) =>
+        record.intel_hits && record.intel_hits.length > 0 ? (
+          <Space size={6}>
+            <span>{name}</span>
+            <Tooltip
+              title={`命中威胁情报：${record.intel_hits
+                .map((hit) => `${hit.value}（${hit.threat}）`)
+                .join('、')}`}
+            >
+              <Tag color="volcano" style={{ marginInlineEnd: 0 }}>
+                情报
+              </Tag>
+            </Tooltip>
+          </Space>
+        ) : (
+          name
+        ),
     },
     {
       title: '描述',

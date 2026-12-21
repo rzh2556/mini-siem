@@ -27,6 +27,8 @@ build/
 data/
 # 备份包（install.sh 升级前会把 data/ 与 .env 打包到这里）
 backups/
+# 手动本地打包的整包备份，不入库
+mini-siem-backup-*.zip
 # SQLite 及 WAL/SHM 附属文件：即使不在 data/ 下也可能被生成
 *.db
 *.db-wal

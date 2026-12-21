@@ -21,6 +21,7 @@ from app.engine.rule_loader import RuleLoader
 from app.models.schemas import AlertSample, IngestEvent, IngestResponse, LogEvent, Rule
 from app.normalize.parsers import build_event
 from app.storage import StorageBackend
+from app.utils.side_channel import side_channel
 
 if TYPE_CHECKING:  # 仅用于类型标注：运行时避免与 app.assets 形成循环导入
     from app.assets.discovery import AssetDiscovery
@@ -91,6 +92,84 @@ class IngestPipeline:
 
     # ---------------- 主流程 ----------------
 
+    def _parse_events(
+        self,
+        host: str,
+        source_type: str,
+        events: list[IngestEvent],
+        batch_id: str | None,
+    ) -> tuple[list[LogEvent], int]:
+        """逐条解析原始事件为统一 LogEvent，处理时间戳钳制。
+
+        返回 (解析后事件列表, 被钳制条数)。
+        """
+        now = datetime.now(timezone.utc)
+        parsed: list[LogEvent] = []
+        clamped = 0
+
+        for item in events:
+            try:
+                event = build_event(host, source_type, item.raw, item.fields)
+            except Exception as exc:  # 单条解析异常不影响整批数据
+                logger.warning("事件归一化失败，已跳过: %s", exc)
+                continue
+            if item.timestamp:
+                ts = item.timestamp
+                event.timestamp = ts if ts.tzinfo else ts.replace(tzinfo=LOCAL_TZ)
+            if event.timestamp > now + MAX_FUTURE_SKEW:
+                event.timestamp = datetime.now(timezone.utc)
+                clamped += 1
+            event.batch_id = batch_id
+            parsed.append(event)
+
+        if clamped:
+            logger.warning(
+                "本批 %s 条事件的时间戳超前当前时间 5 分钟以上，已钳制为当前时间"
+                "（请检查采集主机时钟或日志时间格式）",
+                clamped,
+            )
+        return parsed, clamped
+
+    async def _run_detection_pipeline(
+        self,
+        parsed: list[LogEvent],
+        now: datetime,
+        realtime: bool,
+    ) -> tuple[int, dict[str, Any]]:
+        """对已解析的事件执行富化 + 规则匹配 + 写库，返回 (新告警数, GeoIP 缓存)。
+
+        GeoIP 缓存后续会在 `_handle_hit` 中按 src_ip 取值，避免重复解析。
+        """
+        alert_count = 0
+
+        # 资产自动发现：放在最前面，告警页反查资产时能立刻查到
+        if self.asset_discovery is not None:
+            await self.asset_discovery.observe([event.host for event in parsed], now)
+
+        geo_cache = await self._enrich_geo(parsed)
+        intel_hits = self._match_intel(parsed)
+        # 规则匹配是纯 CPU 计算，丢线程避免阻塞事件循环
+        hits_batch = await asyncio.to_thread(self._match_batch, parsed)
+
+        docs: list[tuple[str, dict[str, Any]]] = []
+        for index, (event, hits) in enumerate(zip(parsed, hits_batch)):
+            intel = intel_hits[index] if index < len(intel_hits) else None
+            if intel:
+                event.tags = sorted(set(event.tags) | {"threat_intel", intel["threat"]})
+            for hit in hits:
+                created = await self._handle_hit(hit, geo_cache, now, realtime, intel)
+                if created:
+                    alert_count += 1
+                event.matched_rules.append(hit.rule.id)
+                event.tags = sorted(set(event.tags) | set(hit.rule.tags))
+            docs.append((self.storage.log_index_for(event.timestamp), event.es_doc()))
+
+        # 分片写库，避免整批序列化抬高内存峰值
+        for start in range(0, len(docs), self.INDEX_CHUNK):
+            await self.storage.bulk_index_logs(docs[start : start + self.INDEX_CHUNK])
+
+        return alert_count, geo_cache
+
     async def process(
         self,
         host: str,
@@ -107,66 +186,17 @@ class IngestPipeline:
         ``realtime=True`` 表示这是 Agent 实时上报的数据，新告警会触发防火墙封禁；
         网页/API 上传的历史日志一律为 False——离线数据不代表正在发生的攻击。
         """
-        geo_cache: dict[str, Any] = {}
-        alert_count = 0
-        accepted = 0
         now = datetime.now(timezone.utc)
-        clamped = 0
-        parsed: list[LogEvent] = []
 
-        for item in events:
-            try:
-                event = build_event(host, source_type, item.raw, item.fields)
-            except Exception as exc:  # 单条解析异常不影响整批数据
-                logger.warning("事件归一化失败，已跳过: %s", exc)
-                continue
-            if item.timestamp:
-                # 采集方时间戳允许与本地时间存在偏差（跨时区/时钟不准），但无时区的
-                # 取值按其本地时区理解，避免同一批次内出现 ±8 小时偏斜。
-                ts = item.timestamp
-                event.timestamp = ts if ts.tzinfo else ts.replace(tzinfo=LOCAL_TZ)
-            if event.timestamp > now + MAX_FUTURE_SKEW:
-                # 未来时间戳一律钳制到当前时间，防止用日志内容操控冷却/时段判定
-                event.timestamp = datetime.now(timezone.utc)
-                clamped += 1
-            event.batch_id = batch_id
-            accepted += 1
-            parsed.append(event)
+        # 1. 解析原始事件
+        parsed, _clamped = self._parse_events(host, source_type, events, batch_id)
+        if not parsed:
+            return IngestResponse(accepted=0, alerts=0)
 
-        if parsed:
-            # 资产自动发现：只做内存判定 + 每批一次批量落库，放在最前面是为了
-            # 让后续告警页按 host 反查资产时能立刻查到。失败已在 observe() 内部吞掉。
-            if self.asset_discovery is not None:
-                await self.asset_discovery.observe([event.host for event in parsed], now)
-            geo_cache = await self._enrich_geo(parsed)
-            # 威胁情报匹配：命中 IOC 的事件打上标签，并把加成系数随命中结果传给告警聚合
-            intel_hits = self._match_intel(parsed)
-            # 规则匹配是纯 CPU 计算（正则 + 字段遍历），整批丢到线程里跑。
-            # 同步跑在事件循环上时，一批 2000 条日志会让健康检查、页面请求全部排队。
-            hits_batch = await asyncio.to_thread(self._match_batch, parsed)
-            docs: list[tuple[str, dict[str, Any]]] = []
-            for index, (event, hits) in enumerate(zip(parsed, hits_batch)):
-                intel = intel_hits[index] if index < len(intel_hits) else None
-                if intel:
-                    # 命中情报的事件打标签，便于日志检索页直接筛出来
-                    event.tags = sorted(set(event.tags) | {"threat_intel", intel["threat"]})
-                for hit in hits:
-                    created = await self._handle_hit(hit, geo_cache, now, realtime, intel)
-                    if created:
-                        alert_count += 1
-                    event.matched_rules.append(hit.rule.id)
-                    event.tags = sorted(set(event.tags) | set(hit.rule.tags))
-                docs.append((self.storage.log_index_for(event.timestamp), event.es_doc()))
-            # 分片写库：整批文档一次性序列化会在大批量上传时抬高内存峰值
-            for start in range(0, len(docs), self.INDEX_CHUNK):
-                await self.storage.bulk_index_logs(docs[start : start + self.INDEX_CHUNK])
-        if clamped:
-            logger.warning(
-                "本批 %s 条事件的时间戳超前当前时间 5 分钟以上，已钳制为当前时间"
-                "（请检查采集主机时钟或日志时间格式）",
-                clamped,
-            )
-        return IngestResponse(accepted=accepted, alerts=alert_count)
+        # 2. 富化 + 匹配 + 入库
+        alert_count, _geo_cache = await self._run_detection_pipeline(parsed, now, realtime)
+
+        return IngestResponse(accepted=len(parsed), alerts=alert_count)
 
     async def _enrich_geo(self, events: list[LogEvent]) -> dict[str, Any]:
         """为本批事件补齐 GeoIP，返回 ``src_ip -> GeoInfo`` 映射。
@@ -224,6 +254,107 @@ class IngestPipeline:
                 results.append([])
         return results
 
+    # ---------------- 命中处理：拆分后的子方法 ----------------
+
+    def _resolve_hit_context(self, hit: RuleHit) -> dict[str, Any]:
+        """从命中事件中提取告警所需的全部字段（源 IP / 目标 IP / 账号等）。
+
+        解析器可能未填部分字段，这里按优先级回退：event 字段 > 正则命名分组 >
+        groups 键值，保证告警上的源 IP、账号不缺。
+        """
+        event = hit.event
+        extracted = hit.extracted or {}
+        src_ip = event.src_ip or extracted.get("src_ip") or hit.groups.get("src_ip")
+        dst_ip = event.dst_ip or extracted.get("dst_ip")
+        user = event.user or extracted.get("user") or hit.groups.get("user")
+        return {
+            "src_ip": src_ip,
+            "dst_ip": dst_ip,
+            "host": event.host,
+            "user": user,
+            "sample": AlertSample(
+                timestamp=event.timestamp,
+                host=event.host,
+                src_ip=src_ip,
+                raw=(event.raw or event.message)[:1000],
+            ),
+            "group_key": hit.group_key,
+        }
+
+    async def _check_hit_thresholds(
+        self,
+        rule: Rule,
+        hit: RuleHit,
+        src_ip: str | None,
+        group_key: str,
+        observed_at: datetime,
+    ) -> tuple[str, int] | None:
+        """执行阈值/冷却/首次出现检查，返回 (描述文案, 观测次数)；不满足时返回 None。
+
+        步骤：抑制判定 → 冷却检查 → 阈值计数 → 首次出现 → 构造描述。
+        """
+        # 1. 抑制判定（白名单/内网/等级不足）
+        if self.aggregator.should_suppress(rule, src_ip):
+            return None
+
+        # 2. 冷却：同一分组仍在冷却窗口内 → 直接合并，不重新计数
+        in_cooldown = (
+            self.aggregator.active_alert_id(rule.id, group_key, observed_at) is not None
+        )
+
+        observed = 0
+        # 3. 阈值计数（仅 threshold 类型 + 不在冷却内）
+        if rule.type == "threshold" and rule.threshold and not in_cooldown:
+            observed = self.counter.add(rule.id, group_key, observed_at, rule.threshold.window)
+            if observed < rule.threshold.count:
+                return None
+            self.counter.reset(rule.id, group_key)
+
+        # 4. 首次出现检测（仅 first_seen 类型）
+        if rule.type == "first_seen" and not await self._is_first_seen(rule, hit):
+            return None
+
+        # 5. 构造描述文案
+        description = format_description(rule, hit)
+        if rule.type == "threshold" and rule.threshold:
+            description = (
+                f"{description}（{rule.threshold.window} 秒内累计 "
+                f"{observed or rule.threshold.count} 次，分组 {group_key}）"
+            )
+        return description, observed
+
+    async def _apply_silence(
+        self,
+        alert_id: str,
+        rule: Rule,
+        src_ip: str | None,
+        host: str | None,
+        user: str | None,
+        is_new: bool,
+        observed_at: datetime,
+    ) -> dict[str, Any] | None:
+        """命中静默规则时给告警打标；未命中或无静默规则时返回 None。
+
+        返回命中信息字典供后续绕过通知与封禁使用。
+        """
+        if self.silence is None:
+            return None
+        silenced = self.silence.match(
+            rule_id=rule.id, src_ip=src_ip, host=host, user=user,
+        )
+        if silenced is not None and is_new:
+            with side_channel("标记静默告警"):
+                await self.storage.update_alert(
+                    alert_id,
+                    {
+                        "silenced": True,
+                        "silence_id": silenced["id"],
+                        "silence_reason": silenced.get("reason") or "",
+                    },
+                )
+            self.silence.record_hit(silenced["id"], observed_at)
+        return silenced
+
     async def _handle_hit(
         self,
         hit: RuleHit,
@@ -232,190 +363,105 @@ class IngestPipeline:
         realtime: bool = False,
         intel: dict[str, Any] | None = None,
     ) -> bool:
-        """处理单次规则命中：阈值判断、首次出现判断、告警创建/合并。
+        """处理单次规则命中：阈值判断 → 告警创建/合并 → 旁路动作（静默/封禁/通知/编排）。
 
         ``observed_at`` 是本批的处理时刻（墙钟），只用于冷却与阈值窗口判定；
         事件时间 ``hit.event.timestamp`` 只用于展示与首次出现检测。
-
-        ``intel`` 是该事件命中威胁情报的结果，用于在告警上打标签并提升风险分。
         """
         rule = hit.rule
         event = hit.event
-        # 部分规则（如 syslog 里的 "Accepted ... from IP"）只在正则里抓到源 IP，
-        # 解析器不一定填了 event.src_ip；这里回退到正则/分组值，否则白名单与内网
-        # 抑制失效、告警丢源 IP，攻击面 / Top 攻击者 / 自动封禁全部跟着失效。
-        extracted = hit.extracted or {}
-        src_ip = event.src_ip or extracted.get("src_ip") or hit.groups.get("src_ip")
 
-        if self.aggregator.should_suppress(rule, src_ip):
+        # ---- 1. 字段提取 ----
+        ctx = self._resolve_hit_context(hit)
+        src_ip = ctx["src_ip"]
+        group_key = ctx["group_key"]
+
+        # ---- 2. 阈值/冷却/首次出现检查 ----
+        thresholds = await self._check_hit_thresholds(rule, hit, src_ip, group_key, observed_at)
+        if thresholds is None:
             return False
+        description, observed = thresholds
 
-        group_key = hit.group_key
-        # 若该分组已处于冷却窗口内（同一攻击仍在持续），直接合并进已有告警而不再计数，
-        # 避免持续攻击每隔 N 次就新产生一条重复告警。
-        in_cooldown = (
-            self.aggregator.active_alert_id(rule.id, group_key, observed_at) is not None
-        )
-
-        observed = 0
-        if rule.type == "threshold" and rule.threshold and not in_cooldown:
-            observed = self.counter.add(rule.id, group_key, observed_at, rule.threshold.window)
-            if observed < rule.threshold.count:
-                return False
-            self.counter.reset(rule.id, group_key)
-
-        if rule.type == "first_seen" and not await self._is_first_seen(rule, hit):
-            return False
-
-        description = format_description(rule, hit)
-        if rule.type == "threshold" and rule.threshold:
-            # 文案里写实际观测次数，而不是配置阈值（否则运维会把常量当成真实频率）
-            description = (
-                f"{description}（{rule.threshold.window} 秒内累计 "
-                f"{observed or rule.threshold.count} 次，分组 {group_key}）"
-            )
-
-        # 解析器没填的字段再回退到正则/分组，保证告警上的源 IP、账号不缺
-        dst_ip = event.dst_ip or extracted.get("dst_ip")
-        user = event.user or extracted.get("user") or hit.groups.get("user")
-        sample = AlertSample(
-            timestamp=event.timestamp,
-            host=event.host,
-            src_ip=src_ip,
-            raw=(event.raw or event.message)[:1000],
-        )
-        fields = {
-            "src_ip": src_ip,
-            "dst_ip": dst_ip,
-            "host": event.host,
-            "user": user,
-        }
+        # ---- 3. 告警创建或合并 ----
         geo = geo_cache.get(src_ip) if src_ip else None
         alert_id, is_new = await self.aggregator.open_or_update(
             storage=self.storage,
             rule=rule,
             group_key=group_key,
-            fields=fields,
+            fields={k: v for k, v in ctx.items() if k in ("src_ip", "dst_ip", "host", "user")},
             description=description,
-            sample=sample,
+            sample=ctx["sample"],
             timestamp=event.timestamp,
             geo=geo.model_dump() if geo else None,
             observed_at=observed_at,
             intel_weight=(intel or {}).get("weight", 1.0),
+            intel=intel,
         )
 
-        # 静默判定：命中时告警照常入库，但标记为 silenced 并跳过通知与响应编排。
-        # 与 suppression.ignore_ips 的区别是「不丢弃」——静默的告警可在静默栏查看与追溯。
-        silenced = None
-        if self.silence is not None:
-            silenced = self.silence.match(
-                rule_id=rule.id, src_ip=src_ip, host=event.host, user=user
-            )
-            if silenced is not None and is_new:
-                try:
-                    await self.storage.update_alert(
-                        alert_id,
-                        {
-                            "silenced": True,
-                            "silence_id": silenced["id"],
-                            "silence_reason": silenced.get("reason") or "",
-                        },
-                    )
-                except Exception as exc:  # noqa: BLE001 - 打标失败不影响主流程
-                    logger.warning("标记静默告警失败：%s", exc)
-                self.silence.record_hit(silenced["id"], observed_at)
-        # 风险分由聚合器计算，这里取回最新的用于通知内容
+        # ---- 4. 静默判定 ----
+        silenced = await self._apply_silence(
+            alert_id, rule, src_ip, ctx["host"], ctx["user"], is_new, observed_at,
+        )
+
+        # ---- 5. 风险评分 ----
         risk_score, risk_level = self.aggregator.last_risk(rule.id, group_key)
         if risk_score <= 0:
             risk_score, risk_level = risk_model.score(
-                self.aggregator.risk_params, rule.severity, 0, event.timestamp, 1
+                self.aggregator.risk_params, rule.severity, 0, event.timestamp, 1,
             )
-        if is_new and silenced is None and self.firewall is not None and realtime:
-            # 只有实时采集的新告警才触发封禁，且不阻塞日志接收。
-            # 静默告警不封禁：用户已确认该来源无害，自动封禁会造成误伤。
-            self._schedule_ban(
-                {
-                    "id": alert_id,
-                    "src_ip": src_ip,
-                    "severity": rule.severity,
-                },
-                rule.id,
-                rule.name,
-            )
-        if is_new and silenced is None and (self.notifier is not None or self.responder is not None):
-            # 通知与响应编排都需要同一份告警上下文，构造一次后复用
-            alert_context = {
-                "id": alert_id,
-                "rule_id": rule.id,
-                "rule_name": rule.name,
-                "severity": rule.severity,
-                "risk_score": risk_score,
-                "risk_level": risk_level,
-                "host": event.host,
-                "src_ip": src_ip,
-                "count": 1,
-                "last_seen": event.timestamp.isoformat(),
-                "description": description,
-            }
-            if self.notifier is not None:
-                # 预警通知走后台任务：发送失败只统计，不影响日志接收
-                self._schedule_notify(alert_context)
-            if self.responder is not None:
-                # 响应编排同样走后台任务：剧本里可能封禁 IP、建工单、调外部接口
-                self._schedule_respond(alert_context, realtime)
+
+        # ---- 6. 旁路动作（仅新告警 + 非静默） ----
+        if is_new and silenced is None:
+            # 封禁
+            if self.firewall is not None and realtime:
+                self._schedule_background(
+                    self.firewall.auto_ban_on_alert(
+                        {"id": alert_id, "src_ip": src_ip, "severity": rule.severity},
+                        rule.id, rule.name,
+                    ),
+                    error_msg=f"自动封禁执行异常（规则 {rule.id}）",
+                )
+            # 通知 + 响应编排（同一份上下文复用）
+            if self.notifier is not None or self.responder is not None:
+                alert_context = {
+                    "id": alert_id, "rule_id": rule.id, "rule_name": rule.name,
+                    "severity": rule.severity, "risk_score": risk_score, "risk_level": risk_level,
+                    "host": event.host, "src_ip": src_ip, "count": 1,
+                    "last_seen": event.timestamp.isoformat(), "description": description,
+                }
+                if self.notifier is not None:
+                    self._schedule_background(
+                        self.notifier.notify_alert(alert_context),
+                        error_msg="预警通知执行异常",
+                    )
+                if self.responder is not None:
+                    async def _respond_runner() -> None:
+                        runs = await self.responder.handle_alert(alert_context, realtime=realtime)
+                        for run in runs:
+                            logger.info(
+                                "响应剧本「%s」已执行（%s）：成功 %s / 失败 %s",
+                                run["playbook_name"], run["trigger_reason"],
+                                run["succeeded"], run["failed"],
+                            )
+                    self._schedule_background(_respond_runner(), error_msg="响应编排执行异常")
+
         return is_new
 
-    def _schedule_ban(self, alert: dict[str, Any], rule_id: str, rule_name: str) -> None:
-        """把封禁动作排到后台任务，失败只记日志。"""
-        if self.firewall is None:
-            return
-        firewall = self.firewall
+    def _schedule_background(self, coro: "asyncio.Future[Any] | Any", error_msg: str = "后台任务异常") -> None:
+        """把协程排到后台任务中执行，失败只记日志，绝不影响主流程。
 
+        用法示例::
+
+            self._schedule_background(
+                self.firewall.auto_ban_on_alert(alert, rule_id, rule_name),
+                error_msg=f"自动封禁执行异常（规则 {rule_id}）",
+            )
+        """
         async def runner() -> None:
             try:
-                await firewall.handle_alert(alert, rule_id, rule_name)
-            except Exception as exc:  # 封禁属于旁路能力，绝不能影响日志处理
-                logger.warning("自动封禁执行异常（规则 %s）：%s", rule_id, exc)
-
-        task = asyncio.create_task(runner())
-        self._firewall_tasks.add(task)
-        task.add_done_callback(self._firewall_tasks.discard)
-
-    def _schedule_notify(self, alert: dict[str, Any]) -> None:
-        """把通知发送排到后台任务，失败只记日志与统计。"""
-        if self.notifier is None:
-            return
-        notifier = self.notifier
-
-        async def runner() -> None:
-            try:
-                await notifier.notify_alert(alert)
-            except Exception as exc:  # noqa: BLE001 - 通知属于旁路能力
-                logger.warning("预警通知执行异常：%s", exc)
-
-        task = asyncio.create_task(runner())
-        self._firewall_tasks.add(task)
-        task.add_done_callback(self._firewall_tasks.discard)
-
-    def _schedule_respond(self, alert: dict[str, Any], realtime: bool) -> None:
-        """把响应剧本执行排到后台任务，失败只记日志。"""
-        if self.responder is None:
-            return
-        responder = self.responder
-
-        async def runner() -> None:
-            try:
-                runs = await responder.handle_alert(alert, realtime=realtime)
-                for run in runs:
-                    logger.info(
-                        "响应剧本「%s」已执行（%s）：成功 %s / 失败 %s",
-                        run["playbook_name"],
-                        run["trigger_reason"],
-                        run["succeeded"],
-                        run["failed"],
-                    )
-            except Exception as exc:  # noqa: BLE001 - 响应编排属于旁路能力
-                logger.warning("响应编排执行异常：%s", exc)
+                await coro
+            except Exception as exc:
+                logger.warning("%s：%s", error_msg, exc)
 
         task = asyncio.create_task(runner())
         self._firewall_tasks.add(task)
@@ -452,10 +498,11 @@ class IngestPipeline:
                 ]
             }
         }
-        try:
+        # 查询失败时保守处理：seen 保持 None，直接返回 False（宁可不告警，也不误报）
+        seen: int | None = None
+        with side_channel("首次出现检测查询"):
             seen = await self.storage.count(self.storage.log_index_pattern, query)
-        except Exception as exc:  # 查询失败时保守处理，不误报
-            logger.warning("首次出现检测查询失败: %s", exc)
+        if seen is None:
             return False
         return seen == 0
 

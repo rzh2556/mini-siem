@@ -11,6 +11,7 @@ from app.api.utils import require_admin, require_api_token
 from app.engine.response import ACTION_TYPES, TRIGGER_FIELDS, Playbook
 from app.models.schemas import PlaybookRunRequest, PlaybookSave
 from app.state import state
+from app.utils.side_channel import side_channel
 
 logger = logging.getLogger(__name__)
 
@@ -145,8 +146,6 @@ def _persist(engine) -> None:
     """把剧本持久化到系统库（失败只记日志，不影响内存态）。"""
     if state.system is None:
         return
-    try:
+    with side_channel("持久化响应剧本"):
         # 直接存剧本字典列表：set_value 内部会做 JSON 序列化
         state.system.set_value("response_playbooks", [item.to_dict() for item in engine.list()])
-    except Exception as exc:  # noqa: BLE001
-        logger.warning("持久化响应剧本失败：%s", exc)

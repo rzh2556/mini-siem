@@ -2,8 +2,7 @@
 from __future__ import annotations
 
 import hmac
-import re
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from typing import Any
 
 from fastapi import Header, HTTPException, status
@@ -11,23 +10,20 @@ from fastapi import Header, HTTPException, status
 from app.config import settings
 from app.state import state
 
-RELATIVE_RE = re.compile(r"^(?P<num>\d+)(?P<unit>[smhd])$")
-UNIT_SECONDS = {"s": 1, "m": 60, "h": 3600, "d": 86400}
+# parse_time 实现在 app.utils.time，这里保留同名导出：
+# 各 api 路由与测试仍使用 `from app.api.utils import parse_time`。
+from app.utils.time import parse_time
 
-
-def parse_time(value: str | None) -> datetime | None:
-    """解析时间参数，支持 ISO8601 与相对时间（如 30m、24h、7d）。"""
-    if not value:
-        return None
-    value = value.strip()
-    if match := RELATIVE_RE.match(value):
-        seconds = int(match.group("num")) * UNIT_SECONDS[match.group("unit")]
-        return datetime.now(timezone.utc) - timedelta(seconds=seconds)
-    try:
-        dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
-    except ValueError:
-        return None
-    return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+__all__ = [
+    "parse_page",
+    "parse_time",
+    "time_range_filter",
+    "require_agent_token",
+    "require_admin",
+    "require_api_token",
+    "require_login",
+    "AGENT_TOKEN_PLACEHOLDER",
+]
 
 
 def time_range_filter(field: str, start: datetime | None, end: datetime | None) -> dict[str, Any] | None:

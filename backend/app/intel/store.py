@@ -13,11 +13,17 @@
 from __future__ import annotations
 
 import logging
+import re
 import threading
 from datetime import datetime, timedelta, timezone
 from typing import Any
+from urllib.parse import urlsplit
 
 logger = logging.getLogger(__name__)
+
+# 从日志原文里提取域名 / 哈希候选，再拿去内存索引里精确比对（不是子串匹配）
+_DOMAIN_RE = re.compile(r"\b(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,24}\b")
+_HASH_RE = re.compile(r"\b[0-9a-fA-F]{32,64}\b")
 
 IOC_TYPES = ("ip", "domain", "url", "hash", "user_agent")
 # 威胁类型
@@ -101,17 +107,35 @@ class IntelStore:
         只比对最关键的几类实体：源/目的 IP、URL、User-Agent。
         用精确匹配而不是子串匹配：子串匹配在 URL 上误报率极高。
         """
-        if not any(self._index.values()):
-            self.refresh()
+        # 每次匹配前尝试刷新（refresh 内部有 60 秒节流）：否则过期 IOC 会一直留在内存索引里
+        self.refresh()
         candidates: list[tuple[str, str]] = []
         for ip in (getattr(event, "src_ip", None), getattr(event, "dst_ip", None)):
             if ip:
                 candidates.append(("ip", str(ip).lower()))
-        if getattr(event, "url", None):
-            candidates.append(("url", str(event.url).lower()))
+        url = getattr(event, "url", None)
+        if url:
+            candidates.append(("url", str(url).lower()))
+            try:
+                hostname = urlsplit(str(url)).hostname
+            except ValueError:
+                hostname = None
+            if hostname:
+                candidates.append(("domain", hostname.lower()))
         if getattr(event, "user_agent", None):
             # UA 取前 120 字符做归一化，避免长 UA 尾部差异导致漏匹配
             candidates.append(("user_agent", str(event.user_agent).lower()[:120]))
+
+        # 域名 / 哈希：日志事件没有独立字段，从原文里提取候选再精确比对
+        if self._index.get("domain") or self._index.get("hash"):
+            text = f"{getattr(event, 'message', None) or ''}\n{getattr(event, 'raw', None) or ''}"
+            if text:
+                if self._index.get("domain"):
+                    for domain in _DOMAIN_RE.findall(text.lower()):
+                        candidates.append(("domain", domain))
+                if self._index.get("hash"):
+                    for digest in _HASH_RE.findall(text):
+                        candidates.append(("hash", digest.lower()))
 
         for ioc_type, value in candidates:
             if value in self._index.get(ioc_type, ()):

@@ -5,7 +5,6 @@
 """
 from __future__ import annotations
 
-import asyncio
 import logging
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -16,6 +15,7 @@ from pydantic import BaseModel, Field
 from app.api.utils import require_admin, require_api_token
 from app.engine.silence import SilenceError, SilenceStore
 from app.state import state
+from app.utils.side_channel import side_channel
 
 logger = logging.getLogger(__name__)
 
@@ -145,7 +145,7 @@ async def _mark_existing(rule_id: str, src_ip: str, silence_id: str, reason: str
     """把已存在的同类告警补上静默标记（只影响展示，不改状态）。"""
     if state.storage is None:
         return
-    try:
+    with side_channel("补标记历史告警"):
         resp = await state.storage.search(
             index=state.storage.alert_index,
             query={
@@ -164,8 +164,6 @@ async def _mark_existing(rule_id: str, src_ip: str, silence_id: str, reason: str
                 hit["_id"],
                 {"silenced": True, "silence_id": silence_id, "silence_reason": reason},
             )
-    except Exception as exc:  # noqa: BLE001 - 补标失败不影响新建规则
-        logger.warning("补标记历史告警失败：%s", exc)
 
 
 @router.delete("/{silence_id}", summary="解除静默")
@@ -198,7 +196,7 @@ async def release_silence(
 
     restored = 0
     if state.storage is not None:
-        try:
+        with side_channel("恢复静默告警"):
             resp = await state.storage.search(
                 index=state.storage.alert_index,
                 query={"term": {"silence_id": silence_id}},
@@ -209,7 +207,5 @@ async def release_silence(
                     hit["_id"], {"silenced": False, "silence_id": None, "silence_reason": ""}
                 )
                 restored += 1
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("恢复静默告警失败：%s", exc)
     logger.info("管理员 %s 解除静默并对 %s 条历史告警恢复提醒", operator, restored)
     return {"deleted": True, "restored": restored}

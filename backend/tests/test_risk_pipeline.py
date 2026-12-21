@@ -159,6 +159,65 @@ def test_risk_sorting_in_storage(storage):
     assert resp["hits"]["hits"][0]["_source"]["rule_id"] == "crit-rule"
 
 
+def test_intel_hit_saved_and_weight_kept_after_merge(storage):
+    """情报命中要落进告警文档；合并重算风险分时不能把情报加成弄丢。"""
+    aggregator = _aggregator()
+    rule = Rule(id="intel-rule", name="intel-rule", severity="high")
+    intel = {"ioc_type": "ip", "value": "8.8.8.8", "threat": "c2", "weight": 1.6}
+    kwargs = dict(
+        storage=storage,
+        rule=rule,
+        description="情报命中",
+        sample=_sample(),
+        timestamp=datetime.now(UTC),
+        geo=None,
+    )
+    hit_id, _ = asyncio.run(
+        aggregator.open_or_update(
+            group_key="src_ip=8.8.8.8",
+            fields={"src_ip": "8.8.8.8", "host": "web-01"},
+            intel_weight=1.6,
+            intel=intel,
+            **kwargs,
+        )
+    )
+    doc = asyncio.run(storage.get_doc(storage.alert_index, hit_id))
+    assert doc["intel_hits"][0]["value"] == "8.8.8.8"
+    assert doc["intel_hits"][0]["weight"] == 1.6
+
+    # 对照组：同样的规则与次数，但没命中情报
+    control_id, _ = asyncio.run(
+        aggregator.open_or_update(
+            group_key="src_ip=9.9.9.9",
+            fields={"src_ip": "9.9.9.9", "host": "web-01"},
+            **kwargs,
+        )
+    )
+    # 两边各再合并 3 次；带情报的这次后续事件本身不再命中情报
+    for _ in range(3):
+        asyncio.run(
+            aggregator.open_or_update(
+                group_key="src_ip=8.8.8.8",
+                fields={"src_ip": "8.8.8.8", "host": "web-01"},
+                intel_weight=1.0,
+                **kwargs,
+            )
+        )
+        asyncio.run(
+            aggregator.open_or_update(
+                group_key="src_ip=9.9.9.9",
+                fields={"src_ip": "9.9.9.9", "host": "web-01"},
+                **kwargs,
+            )
+        )
+
+    hit_doc = asyncio.run(storage.get_doc(storage.alert_index, hit_id))
+    control_doc = asyncio.run(storage.get_doc(storage.alert_index, control_id))
+    assert hit_doc["count"] == control_doc["count"] == 4
+    assert hit_doc["risk_score"] > control_doc["risk_score"]
+    assert hit_doc["risk_score"] == pytest.approx(control_doc["risk_score"] * 1.6, rel=0.02)
+
+
 def test_migration_adds_risk_columns(tmp_path):
     """老库（无 risk_score 列）启动时会自动补列并建索引。"""
     import sqlite3

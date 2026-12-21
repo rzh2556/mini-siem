@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from typing import Any
 
 from fastapi import APIRouter, Depends, Query
@@ -12,14 +12,13 @@ from app.config import settings
 from app.engine import forecast as forecast_engine
 from app.engine import risk as risk_model
 from app.engine.risk import RiskParams
+from app.models.constants import SEVERITY_ORDER
 from app.state import state
+from app.utils.time import UNIT_SECONDS
 
 router = APIRouter(prefix="/stats", tags=["统计"], dependencies=[Depends(require_api_token)])
 
-SEVERITY_ORDER = {"critical": 4, "high": 3, "medium": 2, "low": 1}
 ALLOWED_INTERVALS = {"10m", "30m", "1h", "3h", "6h", "12h", "1d"}
-# 分桶间隔单位 -> 秒，用于预测未来时间轴
-UNIT_SECONDS = {"s": 1, "m": 60, "h": 3600, "d": 86400}
 
 
 @router.get("/overview", summary="总览指标")

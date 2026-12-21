@@ -99,6 +99,16 @@ class AlertSample(BaseModel):
     raw: str = ""
 
 
+class IntelHitInfo(BaseModel):
+    """告警创建时命中的一条威胁情报（落库保存，便于在告警中心展示）。"""
+
+    ioc_type: str
+    value: str
+    threat: str = "unknown"
+    # 命中时使用的风险分系数（c2 1.6 / malware 1.5 …）
+    weight: float = 1.0
+
+
 class Alert(BaseModel):
     """检测规则命中后生成的告警（同规则同分组会在冷却窗口内聚合成一条）。"""
 
@@ -130,6 +140,8 @@ class Alert(BaseModel):
     risk_level: Literal["low", "medium", "high", "critical"] = "low"
     # 计算时使用的资产重要性（0 表示该主机尚未登记为资产）
     asset_importance: int = 0
+    # 威胁情报命中记录（未命中时为空列表）
+    intel_hits: list[IntelHitInfo] = Field(default_factory=list)
 
     created_at: datetime = Field(default_factory=utcnow)
     updated_at: datetime = Field(default_factory=utcnow)

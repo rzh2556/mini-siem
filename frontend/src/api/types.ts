@@ -187,8 +187,18 @@ export interface Alert {
   silence_id?: string | null;
   /** 静默原因（谁、为什么静默） */
   silence_reason?: string | null;
+  /** 威胁情报命中记录（告警创建时命中的 IOC） */
+  intel_hits?: IntelHitInfo[] | null;
   created_at?: string | null;
   updated_at?: string | null;
+}
+
+/** 告警上记录的威胁情报命中 */
+export interface IntelHitInfo {
+  ioc_type: string;
+  value: string;
+  threat: string;
+  weight: number;
 }
 
 /** 告警静默规则 */

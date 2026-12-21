@@ -133,3 +133,30 @@ def test_list_filters(store):
 def test_empty_index_returns_none(store):
     """没有任何 IOC 时匹配直接返回 None，不应报错。"""
     assert store.match(_event(src_ip="1.1.1.1")) is None
+
+
+def test_match_domain_from_url_and_raw(store):
+    """域名 IOC：URL 主机名与日志原文里提取的域名都能命中。"""
+    store.add("domain", "evil.example.com", threat="c2")
+    assert store.match(_event(url="http://evil.example.com/x"))["threat"] == "c2"
+    assert store.match(_event(message="dns query evil.example.com A"))["threat"] == "c2"
+    assert store.match(_event(message="good.example.com")) is None
+
+
+def test_match_hash_in_raw(store):
+    """哈希 IOC：日志原文里出现完整哈希（32~64 位十六进制）才能命中。"""
+    digest = "a" * 64
+    store.add("hash", digest, threat="malware")
+    assert store.match(_event(raw=f"sha256={digest} file.exe"))["threat"] == "malware"
+    assert store.match(_event(raw="b" * 64)) is None
+
+
+def test_expired_ioc_dropped_by_ttl_refresh(store):
+    """不再显式 refresh 时，匹配前的节流刷新也能把过期 IOC 清出内存索引。"""
+    row = store.add("ip", "5.6.7.8", ttl_days=1)
+    store._conn.execute(
+        "UPDATE iocs SET expires_at = ? WHERE id = ?", ("2000-01-01T00:00:00Z", row["id"])
+    )
+    store._conn.commit()
+    store._loaded_at = None  # 强制 refresh 视为已过 60 秒节流窗口
+    assert store.match(_event(src_ip="5.6.7.8")) is None

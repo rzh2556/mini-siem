@@ -6,30 +6,16 @@ import re
 from dataclasses import dataclass, field
 from datetime import datetime, time, timedelta, timezone
 from typing import Any
-from zoneinfo import ZoneInfo
-
 from app.config import settings
 from app.engine.aggregator import DEFAULT_GROUP_FIELDS
 from app.models.schemas import LogEvent, Rule, RuleCondition
+from app.utils.time import resolve_local_tz
 
 logger = logging.getLogger(__name__)
 
-
-def _resolve_local_tz(*tz_names: str):
-    """获取本地时区对象，系统缺少时区数据库时退化为固定 UTC+8。"""
-    for tz_name in tz_names:
-        if not tz_name:
-            continue
-        try:
-            return ZoneInfo(tz_name)
-        except Exception:  # noqa: BLE001 - 精简镜像/Windows 可能缺少 tzdata
-            logger.warning("时区 %s 不可用，尝试下一个候选时区", tz_name)
-    return timezone(timedelta(hours=8))
-
-
 # 事件时间窗与 naive 时间戳统一使用该时区（可用 LOCAL_TIMEZONE 覆盖），
 # 避免“解析按 UTC、时段判断按上海”造成的时段规则反转。
-LOCAL_TZ = _resolve_local_tz(getattr(settings, "local_timezone", ""), "Asia/Shanghai")
+LOCAL_TZ = resolve_local_tz(getattr(settings, "local_timezone", ""), "Asia/Shanghai")
 
 
 @dataclass
@@ -286,16 +272,16 @@ def format_description(rule: Rule, hit: RuleHit) -> str:
     模板吐给用户，这里一并修掉。
     """
     values: _PlaceholderValues = _PlaceholderValues()
-    for field in _DESCRIPTION_FIELDS:
-        value = getattr(hit.event, field, None)
+    for name in _DESCRIPTION_FIELDS:
+        value = getattr(hit.event, name, None)
         if value not in (None, ""):
-            values[field] = value
+            values[name] = value
     geo = hit.event.geo
     if geo is not None:
-        for field in ("country", "city"):
-            value = getattr(geo, field, None)
+        for name in ("country", "city"):
+            value = getattr(geo, name, None)
             if value:
-                values[field] = value
+                values[name] = value
     values.update({key: value for key, value in hit.groups.items() if value not in (None, "")})
     values.update(
         {key: value for key, value in hit.extracted.items() if value not in (None, "")}

@@ -29,6 +29,7 @@ from typing import Any
 import yaml
 
 from app.models.schemas import Rule, RuleCondition
+from app.models.constants import SIGMA_LEVEL_MAP
 
 logger = logging.getLogger(__name__)
 
@@ -97,18 +98,6 @@ SIGMA_FIELD_MAP: dict[str, str] = {
     "http_user_agent": "user_agent",
     "c-useragent": "user_agent",
     "cs-user-agent": "user_agent",
-}
-
-# Sigma level -> 内部 severity
-SIGMA_LEVEL_MAP = {
-    "critical": "critical",
-    "high": "high",
-    "medium": "medium",
-    "noteworthy": "medium",
-    "warning": "medium",
-    "low": "low",
-    "informational": "low",
-    "info": "low",
 }
 
 # 可识别的修饰符（其中 utf16/wide/ascii 仅作降级提示）
@@ -209,64 +198,80 @@ def _stringify(value: Any) -> str:
 # 单个字段条件转换
 # ---------------------------------------------------------------------------
 
-def _convert_field(
-    key: str,
-    value: Any,
-    negated: bool,
-    warnings: list[str],
-) -> tuple[list[RuleCondition], list[str]]:
-    """转换 detection 块中的一个键值对，返回 (条件列表, 错误列表)。
+# 编码类修饰符：只能近似为明文匹配，需要提示
+_ENCODING_MODIFIERS = frozenset({"utf16le", "utf16be", "utf16", "wide", "ascii"})
+# 走“正则模式”的修饰符（会把值转成 regex 片段）
+_REGEX_PATTERN_MODIFIERS = frozenset({"re", "startswith", "endswith", "base64", "base64offset"})
+# 需要拆成多条 contains 的 AND 语义修饰符
+_NUMERIC_MODIFIERS = frozenset({"gt", "gte", "lt", "lte"})
 
-    块内多个键为 AND；单个键的列表值默认 OR（contains|all 时为 AND）。
-    """
+
+def _parse_field_spec(key: str) -> tuple[str, set[str]]:
+    """把 ``字段|修饰符|修饰符`` 拆成 (原始字段名, 修饰符集合)。"""
     raw_field, *modifier_list = key.split("|")
-    mods = {m.strip().lower() for m in modifier_list if m.strip()}
-    field_name, warn = _map_field(raw_field)
-    if warn:
-        warnings.append(warn)
+    return raw_field, {m.strip().lower() for m in modifier_list if m.strip()}
 
+
+def _validate_modifiers(raw_field: str, mods: set[str], warnings: list[str]) -> list[str]:
+    """校验修饰符是否受支持，返回错误说明列表（空列表表示通过）。"""
     unsupported = mods & _UNSUPPORTED_MODIFIERS
     if unsupported:
-        return [], [f"字段「{raw_field}」使用了暂不支持的修饰符：{', '.join(sorted(unsupported))}"]
+        return [f"字段「{raw_field}」使用了暂不支持的修饰符：{', '.join(sorted(unsupported))}"]
     unknown = mods - _KNOWN_MODIFIERS
     if unknown:
-        return [], [f"字段「{raw_field}」使用了未知修饰符：{', '.join(sorted(unknown))}"]
-    if mods & {"utf16le", "utf16be", "utf16", "wide", "ascii"}:
+        return [f"字段「{raw_field}」使用了未知修饰符：{', '.join(sorted(unknown))}"]
+    if mods & _ENCODING_MODIFIERS:
         warnings.append(f"字段「{raw_field}」的编码修饰符已按明文匹配近似处理")
+    return []
 
-    values = _as_list(value)
 
-    # 1) 数值比较
-    if mods & {"gt", "gte", "lt", "lte"}:
-        conditions: list[RuleCondition] = []
-        for item in values:
-            try:
-                num = float(item)
-            except (TypeError, ValueError):
-                return [], [f"字段「{raw_field}」的数值比较值非法：{item}"]
-            if mods & {"gt", "gte"}:
-                conditions.append(RuleCondition(field=field_name, gt=num))
-            else:
-                conditions.append(RuleCondition(field=field_name, lt=num))
-        return conditions, []
+def _numeric_conditions(
+    field_name: str, raw_field: str, values: list[Any], mods: set[str]
+) -> tuple[list[RuleCondition], list[str]]:
+    """数值比较修饰符（gt/gte/lt/lte）→ 条件列表。
 
-    is_regex_kind = bool(mods & {"re", "startswith", "endswith", "base64", "base64offset"})
+    注：``gte`` 目前与 ``gt`` 同为严格大于，``lte`` 与 ``lt`` 同理（沿用既有口径）。
+    """
+    conditions: list[RuleCondition] = []
+    for item in values:
+        try:
+            num = float(item)
+        except (TypeError, ValueError):
+            return [], [f"字段「{raw_field}」的数值比较值非法：{item}"]
+        if mods & {"gt", "gte"}:
+            conditions.append(RuleCondition(field=field_name, gt=num))
+        else:
+            conditions.append(RuleCondition(field=field_name, lt=num))
+    return conditions, []
+
+
+def _equality_conditions(
+    field_name: str, values: list[Any], negated: bool
+) -> list[RuleCondition]:
+    """裸等值（无匹配类修饰符）：单值 equals、多值 in、取反 not_in。"""
+    if negated:
+        return [RuleCondition(field=field_name, not_in=list(values))]
+    if len(values) == 1:
+        return [RuleCondition(field=field_name, equals=values[0])]
+    return [RuleCondition(field=field_name, **{"in": list(values)})]
+
+
+def _is_bare_equality(mods: set[str]) -> bool:
+    """判断该键是否走裸等值路径（无任何匹配类修饰符，且不含单独的 windash）。"""
+    is_regex_kind = bool(mods & _REGEX_PATTERN_MODIFIERS)
     is_contains = "contains" in mods or "base64" in mods or "base64offset" in mods
-    all_required = "all" in mods
+    return not is_regex_kind and not is_contains and "windash" not in mods
 
-    # 2) 裸等值（无任何匹配类修饰符；单独 windash 按正则处理）
-    if not is_regex_kind and not is_contains and "windash" not in mods:
-        if negated:
-            return [RuleCondition(field=field_name, not_in=list(values))], []
-        if len(values) == 1:
-            return [RuleCondition(field=field_name, equals=values[0])], []
-        return [RuleCondition(field=field_name, **{"in": list(values)})], []
 
-    # 3) 匹配类：先收集“子串模式”，OR 合并为单条 regex；AND 语义拆成多条 contains
+def _classify_values(
+    values: list[Any], mods: set[str], raw_field: str, warnings: list[str]
+) -> tuple[list[str], list[str], list[str]]:
+    """按修饰符把每个值归类，返回 (regex 模式, AND 语义子串, 普通子串)。"""
     regex_patterns: list[str] = []
     and_contains: list[str] = []
-    # 普通 contains（不带 windash/re 等）子串：单值优先用 contains 算子，便于在界面阅读
     plain_contains: list[str] = []
+    all_required = "all" in mods
+
     for item in values:
         text_value = _stringify(item)
         if "re" in mods:
@@ -278,13 +283,66 @@ def _convert_field(
         elif "base64" in mods or "base64offset" in mods:
             regex_patterns.extend(re.escape(v) for v in _b64_variants(text_value))
             if "base64offset" not in mods:
-                warnings.append(f"字段「{raw_field}」的 base64 匹配已按 UTF-8/UTF-16LE 三偏移展开")
+                warnings.append(
+                    f"字段「{raw_field}」的 base64 匹配已按 UTF-8/UTF-16LE 三偏移展开"
+                )
         elif "windash" in mods:
             regex_patterns.append(_windash_pattern(text_value))
         elif all_required:
             and_contains.append(text_value)
         else:
             plain_contains.append(text_value)
+
+    return regex_patterns, and_contains, plain_contains
+
+
+def _negated_regex_conditions(
+    field_name: str, raw_field: str, regex_patterns: list[str], warnings: list[str]
+) -> list[RuleCondition]:
+    """否定正则：拆成对每个去锚转子串的 not_contains（近似）。"""
+    warnings.append(f"字段「{raw_field}」的否定正则已近似为多个“不包含”条件")
+    conditions: list[RuleCondition] = []
+    for pattern in regex_patterns:
+        plain = re.sub(r"\\(.)", r"\1", pattern).lstrip("^").rstrip("$")
+        if plain and not plain.startswith("(?:"):
+            conditions.append(RuleCondition(field=field_name, not_contains=plain))
+    return conditions
+
+
+def _and_contains_conditions(
+    field_name: str,
+    raw_field: str,
+    and_contains: list[str],
+    negated: bool,
+    warnings: list[str],
+) -> list[RuleCondition]:
+    """contains|all 的 AND 语义条件；取反时保守地排除第一个子串。"""
+    conditions: list[RuleCondition] = []
+    for text_value in and_contains:
+        if negated:
+            # NOT(全部包含) 无法用 AND 条件精确表达，保守地排除第一个子串
+            warnings.append(f"字段「{raw_field}」的否定 contains|all 已近似为排除第一个子串")
+            conditions.append(RuleCondition(field=field_name, not_contains=text_value))
+        else:
+            conditions.append(RuleCondition(field=field_name, contains=text_value))
+    return conditions
+
+
+def _assemble_pattern_conditions(
+    field_name: str,
+    raw_field: str,
+    negated: bool,
+    regex_patterns: list[str],
+    and_contains: list[str],
+    plain_contains: list[str],
+    warnings: list[str],
+) -> list[RuleCondition]:
+    """把归类好的模式片段组装成最终条件列表。
+
+    单个普通子串优先用 contains 算子（界面上更易读），多值时并入 regex 做 OR；
+    AND 语义（contains|all）拆成多条 contains。
+    """
+    result: list[RuleCondition] = []
 
     # 单个普通 contains 子串直接保留为 contains 算子；多个值（OR 语义）合并进 regex
     if len(plain_contains) == 1 and not regex_patterns:
@@ -294,32 +352,69 @@ def _convert_field(
         if plain_contains:
             regex_patterns.extend(re.escape(text_value) for text_value in plain_contains)
 
-    result: list[RuleCondition] = []
     if single_contains is not None:
-        if negated:
-            result.append(RuleCondition(field=field_name, not_contains=single_contains))
-        else:
-            result.append(RuleCondition(field=field_name, contains=single_contains))
+        result.append(
+            RuleCondition(field=field_name, not_contains=single_contains)
+            if negated
+            else RuleCondition(field=field_name, contains=single_contains)
+        )
     elif regex_patterns:
         if negated:
-            # 否定正则：拆成对每个去锚转子串的 not_contains（近似）
-            warnings.append(f"字段「{raw_field}」的否定正则已近似为多个“不包含”条件")
-            for pattern in regex_patterns:
-                plain = re.sub(r"\\(.)", r"\1", pattern).lstrip("^").rstrip("$")
-                if plain and not plain.startswith("(?:"):
-                    result.append(RuleCondition(field=field_name, not_contains=plain))
+            result.extend(
+                _negated_regex_conditions(field_name, raw_field, regex_patterns, warnings)
+            )
         else:
             result.append(RuleCondition(field=field_name, regex=_join_regex(regex_patterns)))
 
-    for text_value in and_contains:
-        if negated:
-            # NOT(全部包含) 无法用 AND 条件精确表达，保守地排除第一个子串
-            warnings.append(f"字段「{raw_field}」的否定 contains|all 已近似为排除第一个子串")
-            result.append(RuleCondition(field=field_name, not_contains=text_value))
-        else:
-            result.append(RuleCondition(field=field_name, contains=text_value))
+    result.extend(
+        _and_contains_conditions(field_name, raw_field, and_contains, negated, warnings)
+    )
 
-    return result, []
+    return result
+
+
+def _convert_field(
+    key: str,
+    value: Any,
+    negated: bool,
+    warnings: list[str],
+) -> tuple[list[RuleCondition], list[str]]:
+    """转换 detection 块中的一个键值对，返回 (条件列表, 错误列表)。
+
+    块内多个键为 AND；单个键的列表值默认 OR（contains|all 时为 AND）。
+    具体分支委托给 ``_numeric_conditions`` / ``_equality_conditions`` /
+    ``_classify_values`` + ``_assemble_pattern_conditions``。
+    """
+    raw_field, mods = _parse_field_spec(key)
+    field_name, warn = _map_field(raw_field)
+    if warn:
+        warnings.append(warn)
+
+    errors = _validate_modifiers(raw_field, mods, warnings)
+    if errors:
+        return [], errors
+
+    values = _as_list(value)
+
+    # 1) 数值比较
+    if mods & _NUMERIC_MODIFIERS:
+        return _numeric_conditions(field_name, raw_field, values, mods)
+
+    # 2) 裸等值
+    if _is_bare_equality(mods):
+        return _equality_conditions(field_name, values, negated), []
+
+    # 3) 匹配类：归类后组装
+    regex_patterns, and_contains, plain_contains = _classify_values(
+        values, mods, raw_field, warnings
+    )
+    return (
+        _assemble_pattern_conditions(
+            field_name, raw_field, negated,
+            regex_patterns, and_contains, plain_contains, warnings,
+        ),
+        [],
+    )
 
 
 # ---------------------------------------------------------------------------

@@ -16,6 +16,7 @@ from app.system.audit import (
     domain_of,
     safe_path,
 )
+from app.utils.side_channel import side_channel
 
 logger = logging.getLogger(__name__)
 
@@ -75,10 +76,8 @@ class AuditMiddleware:
 
         await self.app(scope, wrapped_receive, wrapped_send)
 
-        try:
+        with side_channel("审计记录写入"):
             _record(scope, method, path, b"".join(chunks), status_code)
-        except Exception as exc:  # noqa: BLE001 - 审计失败绝不影响业务响应
-            logger.warning("审计记录写入失败：%s", exc)
 
 
 def _header(scope, name: str) -> str:

@@ -17,6 +17,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from app.utils.side_channel import side_channel
+
 logger = logging.getLogger(__name__)
 
 # 自动发现资产的固定初值：只登记、不猜测
@@ -689,7 +691,7 @@ class AssetStore:
         user_agent: str | None = None,
     ) -> None:
         """写入一条审计记录（失败只记日志，不能影响业务响应）。"""
-        try:
+        with side_channel("写入审计日志"):
             with self._lock:
                 self._conn.execute(
                     "INSERT INTO audit_logs "
@@ -709,8 +711,6 @@ class AssetStore:
                     ),
                 )
                 self._conn.commit()
-        except Exception as exc:  # noqa: BLE001 - 审计失败不能中断业务
-            logger.warning("写入审计日志失败：%s", exc)
 
     def query_audit(
         self,

@@ -28,6 +28,8 @@ import uuid
 from datetime import datetime, timezone
 from typing import Any
 
+from app.utils.side_channel import side_channel
+
 logger = logging.getLogger(__name__)
 
 # 静默规则的存储键（系统库 kv）
@@ -103,10 +105,8 @@ class SilenceStore:
         """把规则写回系统库（失败只记日志，内存态仍然有效）。"""
         if self.system is None:
             return
-        try:
+        with side_channel("持久化静默规则"):
             self.system.set_value(SILENCE_KV_KEY, list(self._rules.values()))
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("持久化静默规则失败：%s", exc)
 
     # ---------------- CRUD ----------------
 

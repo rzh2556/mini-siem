@@ -8,27 +8,26 @@
 from __future__ import annotations
 
 import re
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from typing import Any
 from urllib.parse import unquote, urlsplit
-from zoneinfo import ZoneInfo
 
 from app.config import settings
+from app.models.constants import (
+    LEVEL_BY_DEVICE_SEVERITY,
+    LEVEL_NUM_MAP,
+    NGINX_LEVEL_MAP,
+    WINDOWS_LEVEL_MAP,
+)
 from app.models.schemas import LogEvent
 from app.utils.net import extract_ips, is_valid_ip
-
-
-def _resolve_local_tz():
-    """解析日志本地时区，缺少时区数据库时退化为固定 UTC+8。"""
-    try:
-        return ZoneInfo(settings.local_timezone)
-    except Exception:  # noqa: BLE001 - 精简镜像/Windows 可能缺少 tzdata
-        return timezone(timedelta(hours=8))
+from app.utils.time import resolve_local_tz
+from app.utils.helpers import safe_ip, merge_parsed, coerce_ports
 
 
 # 无时区信息的日志时间按该时区解释（配置项 LOCAL_TIMEZONE，默认 Asia/Shanghai）。
 # 之前直接按 UTC 打标、又按上海时区判断时段，会把非工作时间登录规则整体反转。
-LOCAL_TZ = _resolve_local_tz()
+LOCAL_TZ = resolve_local_tz(settings.local_timezone, "Asia/Shanghai")
 
 # 单条日志参与正则解析的最大字符数。正常日志远小于此值；超过说明是异常/恶意超长行，
 # 截断后再解析可以避免个别正则（如 PAM 失败行）在超长输入上退化成 O(n²) 拖垮摄入。
@@ -99,23 +98,6 @@ SYSLOG_RFC3164_RE = re.compile(
 SYSLOG_RFC5424_RE = re.compile(
     r"^<(?P<pri>\d+)>(?P<ver>\d) (?P<ts>\S+) (?P<host>\S+) (?P<app>\S+) (?P<procid>\S+) (?P<msgid>\S+) ?(?:- |(?P<structured>\[.*?\]))?(?P<message>.*)$"
 )
-
-LEVEL_NUM_MAP = {
-    "0": "critical", "1": "critical", "2": "error", "3": "warning",
-    "4": "info", "5": "info", "6": "info", "7": "info",
-}
-
-WINDOWS_LEVEL_MAP = {
-    1: "critical", 2: "error", 3: "warning", 4: "info", 5: "info",
-    "critical": "critical", "error": "error", "warning": "warning", "information": "info",
-    "info": "info", "verbose": "info",
-}
-
-NGINX_LEVEL_MAP = {
-    "emerg": "critical", "alert": "critical", "crit": "critical",
-    "error": "error", "warn": "warning", "notice": "info", "info": "info", "debug": "info",
-}
-
 
 def parse_ts(value: str) -> datetime:
     """解析多种日志时间格式，失败时回退为当前 UTC 时间。"""
@@ -213,8 +195,7 @@ def parse_access_log(line: str) -> dict[str, Any]:
         "level": level,
         "message": line.strip(),
     }
-    if not is_valid_ip(fields["src_ip"]):
-        fields["src_ip"] = None
+    fields["src_ip"] = safe_ip(fields["src_ip"])
     return fields
 
 
@@ -278,13 +259,127 @@ def parse_apache_error(line: str) -> dict[str, Any]:
     }
 
 
+# syslog 前缀（时间 + 主机 + 进程[pid]），SSH/认证日志共用
+SSH_HEADER_RE = re.compile(
+    r"^(?P<ts>\w{3}\s+\d{1,2} \d{2}:\d{2}:\d{2}) (?P<host>\S+) "
+    r"(?P<proc>[\w\-/\.]+)(?:\[(?P<pid>\d+)\])?: ?(?P<body>.*)$"
+)
+
+
+def _ssh_header(line: str) -> tuple[datetime, str | None, str, str]:
+    """解析认证日志的 syslog 前缀，返回 (时间, 主机, 进程名, 正文)。
+
+    无法匹配前缀时按“整行都是正文”处理，进程名默认 sshd。
+    """
+    match = SSH_HEADER_RE.match(line)
+    if not match:
+        return datetime.now(timezone.utc), None, "sshd", line
+    return (
+        parse_ts(match.group("ts")),
+        match.group("host"),
+        match.group("proc"),
+        match.group("body"),
+    )
+
+
+# ---- 单个 SSH 事件类型的字段提取器：命中返回字段字典，未命中返回 {} ----
+
+
+def _ssh_failed(body: str) -> dict[str, Any]:
+    """SSH 登录失败。"""
+    match = SSH_FAILED_RE.search(body)
+    if not match:
+        return {}
+    return {
+        "src_ip": match.group("src_ip"),
+        "user": match.group("user"),
+        "src_port": safe_int(match.group("port")),
+        "level": "warning",
+        "tags": ["auth.failed"],
+    }
+
+
+def _ssh_accepted(body: str) -> dict[str, Any]:
+    """SSH 登录成功。"""
+    match = SSH_ACCEPTED_RE.search(body)
+    if not match:
+        return {}
+    return {
+        "src_ip": match.group("src_ip"),
+        "user": match.group("user"),
+        "src_port": safe_int(match.group("port")),
+        "tags": ["auth.success"],
+    }
+
+
+def _ssh_invalid_user(body: str) -> dict[str, Any]:
+    """SSH 无效用户名（账号枚举特征）。"""
+    match = SSH_INVALID_USER_RE.search(body)
+    if not match:
+        return {}
+    return {
+        "src_ip": match.group("src_ip"),
+        "user": match.group("user"),
+        "src_port": safe_int(match.group("port")),
+        "level": "warning",
+        "tags": ["auth.invalid_user"],
+    }
+
+
+def _ssh_sudo(body: str) -> dict[str, Any]:
+    """sudo 提权记录。"""
+    match = SUDO_RE.search(body)
+    if not match:
+        return {}
+    return {
+        "user": match.group("user"),
+        "command": match.group("command"),
+        "tags": ["sudo"],
+        "level": "warning" if "authentication failure" in body.lower() else "info",
+    }
+
+
+def _ssh_pam_failure(body: str) -> dict[str, Any]:
+    """pam_unix 认证失败（含 rhost / user 独立提取，避免超长行正则退化）。"""
+    if not SSH_PAM_FAIL_RE.search(body):
+        return {}
+    fields: dict[str, Any] = {"level": "warning", "tags": ["auth.failed"]}
+    rhost = SSH_PAM_RHOST_RE.search(body)
+    pam_user = SSH_PAM_USER_RE.search(body)
+    # rhost= 后面可能为空（本地登录），此时不写入 src_ip，交给后续 IP 校验兜底
+    if rhost:
+        fields["src_ip"] = rhost.group(1)
+    if pam_user:
+        fields["user"] = pam_user.group(1)
+    return fields
+
+
+def _ssh_disconnect(body: str) -> dict[str, Any]:
+    """连接断开 / 被切断。"""
+    match = SSH_DISCONNECT_RE.search(body)
+    if not match:
+        return {}
+    return {
+        "src_ip": match.group("src_ip"),
+        "src_port": safe_int(match.group("port")),
+        "user": match.group("user"),
+    }
+
+
+# 按优先级依次尝试：先判“更具体”的事件，命中即停止
+SSH_EVENT_HANDLERS = (
+    _ssh_failed,
+    _ssh_accepted,
+    _ssh_invalid_user,
+    _ssh_sudo,
+    _ssh_pam_failure,
+    _ssh_disconnect,
+)
+
+
 def parse_ssh(line: str) -> dict[str, Any]:
     """解析 Linux 认证日志（/var/log/secure、auth.log 中的 sshd/sudo/systemd-logind）。"""
-    ts_match = re.match(r"^(?P<ts>\w{3}\s+\d{1,2} \d{2}:\d{2}:\d{2}) (?P<host>\S+) (?P<proc>[\w\-/\.]+)(?:\[(?P<pid>\d+)\])?: ?(?P<body>.*)$", line)
-    ts = parse_ts(ts_match.group("ts")) if ts_match else datetime.now(timezone.utc)
-    body = ts_match.group("body") if ts_match else line
-    process = ts_match.group("proc") if ts_match else "sshd"
-
+    ts, host, process, body = _ssh_header(line)
     result: dict[str, Any] = {
         "timestamp": ts,
         "process": process,
@@ -292,54 +387,16 @@ def parse_ssh(line: str) -> dict[str, Any]:
         "level": "info",
     }
 
-    if match := SSH_FAILED_RE.search(body):
-        result.update(
-            src_ip=match.group("src_ip"),
-            user=match.group("user"),
-            src_port=safe_int(match.group("port")),
-            level="warning",
-            tags=["auth.failed"],
-        )
-    elif match := SSH_ACCEPTED_RE.search(body):
-        result.update(
-            src_ip=match.group("src_ip"),
-            user=match.group("user"),
-            src_port=safe_int(match.group("port")),
-            tags=["auth.success"],
-        )
-    elif match := SSH_INVALID_USER_RE.search(body):
-        result.update(
-            src_ip=match.group("src_ip"),
-            user=match.group("user"),
-            src_port=safe_int(match.group("port")),
-            level="warning",
-            tags=["auth.invalid_user"],
-        )
-    elif SUDO_RE.search(body):
-        match = SUDO_RE.search(body)
-        result.update(
-            user=match.group("user"),
-            command=match.group("command"),
-            tags=["sudo"],
-            level="warning" if "authentication failure" in body.lower() else "info",
-        )
-    elif SSH_PAM_FAIL_RE.search(body):
-        rhost = SSH_PAM_RHOST_RE.search(body)
-        pam_user = SSH_PAM_USER_RE.search(body)
-        # rhost= 后面可能为空（本地登录），此时不写入 src_ip，交给后续 IP 校验兜底
-        if rhost:
-            result["src_ip"] = rhost.group(1)
-        if pam_user:
-            result["user"] = pam_user.group(1)
-        result["level"] = "warning"
-        result["tags"] = ["auth.failed"]
-    elif match := SSH_DISCONNECT_RE.search(body):
-        result.update(src_ip=match.group("src_ip"), src_port=safe_int(match.group("port")), user=match.group("user"))
+    for handler in SSH_EVENT_HANDLERS:
+        fields = handler(body)
+        if fields:
+            result.update(fields)
+            break
 
-    if result.get("src_ip") and not is_valid_ip(result["src_ip"]):
-        result["src_ip"] = None
-    if result.get("host") is None and ts_match:
-        result["host"] = ts_match.group("host")
+    if result.get("src_ip"):
+        result["src_ip"] = safe_ip(result["src_ip"])
+    if result.get("host") is None and host:
+        result["host"] = host
     return result
 
 
@@ -506,17 +563,6 @@ AUDITD_RE = re.compile(
     r"type=(?P<type>\w+)\s+msg=audit\((?P<ts>[\d.]+):(?P<seq>\d+)\)"
 )
 
-# 严重度映射：设备侧的 0-10 分或 high/medium/low 文本 -> 本项目的 level
-LEVEL_BY_DEVICE_SEVERITY = {
-    "0": "info", "1": "info", "2": "info", "3": "low",
-    "4": "low", "5": "medium", "6": "medium", "7": "high",
-    "8": "high", "9": "critical", "10": "critical",
-    "unknown": "medium",
-    "informational": "info", "info": "info", "low": "low", "medium": "medium",
-    "high": "high", "critical": "critical", "very-high": "critical",
-}
-
-
 def parse_cef(line: str) -> dict[str, Any]:
     """解析 ArcSight CEF 格式（多数商业安全设备都支持导出）。"""
     match = CEF_RE.match(line.strip())
@@ -553,12 +599,7 @@ def parse_cef(line: str) -> dict[str, Any]:
     if ext.get("msg"):
         fields["message"] = ext["msg"]
     # 端口转成整数（字段类型不匹配会导致 LogEvent 校验失败）
-    for port_key in ("src_port", "dst_port"):
-        if fields.get(port_key):
-            try:
-                fields[port_key] = int(fields[port_key])
-            except (TypeError, ValueError):
-                fields.pop(port_key, None)
+    coerce_ports(fields, "src_port", "dst_port")
     if fields.get("src_ip") and not is_valid_ip(str(fields["src_ip"])):
         fields.pop("src_ip", None)
     if fields.get("dst_ip") and not is_valid_ip(str(fields["dst_ip"])):
@@ -591,12 +632,7 @@ def parse_leef(line: str) -> dict[str, Any]:
     ):
         if pairs.get(source_key):
             fields[target] = pairs[source_key]
-    for port_key in ("src_port", "dst_port"):
-        if fields.get(port_key):
-            try:
-                fields[port_key] = int(fields[port_key])
-            except (TypeError, ValueError):
-                fields.pop(port_key, None)
+    coerce_ports(fields, "src_port", "dst_port")
     if fields.get("src_ip") and not is_valid_ip(str(fields["src_ip"])):
         fields.pop("src_ip", None)
     return fields
@@ -655,10 +691,12 @@ def parse_firewall(line: str) -> dict[str, Any]:
             value = iptables_match.group(key)
             if value and is_valid_ip(value):
                 fields[target] = value
+        # 端口先按正则分组取值，再统一转 int（转换失败会被移除）
         for port_key in ("src_port", "dst_port"):
             value = iptables_match.group(port_key)
             if value:
-                fields[port_key] = int(value)
+                fields[port_key] = value
+        coerce_ports(fields, "src_port", "dst_port")
         if iptables_match.group("proto"):
             fields["channel"] = iptables_match.group("proto")
     if "[UFW " in line and "message" not in fields:
@@ -728,23 +766,23 @@ def build_event(host: str, source_type: str, raw: str, fields: dict[str, Any] | 
     line = raw[:MAX_PARSE_CHARS]
 
     if source_type == "windows":
-        parsed = {**parse_windows(parsed, line), **{k: v for k, v in parsed.items() if v not in (None, "")}}
+        parsed = merge_parsed(parse_windows(parsed, line), parsed)
     elif source_type in ("nginx", "apache"):
         text_parsed = parse_access_log(line) or (
             parse_nginx_error(line) if source_type == "nginx" else parse_apache_error(line)
         ) or parse_syslog(line)
-        parsed = {**text_parsed, **{k: v for k, v in parsed.items() if v not in (None, "")}}
+        parsed = merge_parsed(text_parsed, parsed)
     elif source_type == "ssh":
-        parsed = {**parse_ssh(line), **{k: v for k, v in parsed.items() if v not in (None, "")}}
+        parsed = merge_parsed(parse_ssh(line), parsed)
     elif source_type == "linux":
-        parsed = {**parse_ssh(line), **{k: v for k, v in parsed.items() if v not in (None, "")}}
+        parsed = merge_parsed(parse_ssh(line), parsed)
     elif source_type in ("firewall", "ids", "waf", "vpn", "cef", "leef"):
         # 安全设备日志：先按设备格式解析，失败再退回通用 syslog
         device_parsed = parse_security_device(line) or parse_syslog(line)
-        parsed = {**device_parsed, **{k: v for k, v in parsed.items() if v not in (None, "")}}
+        parsed = merge_parsed(device_parsed, parsed)
     else:  # syslog / unknown 走通用解析
         text_parsed = parse_access_log(line) or parse_security_device(line) or parse_syslog(line)
-        parsed = {**text_parsed, **{k: v for k, v in parsed.items() if v not in (None, "")}}
+        parsed = merge_parsed(text_parsed, parsed)
 
     parsed.setdefault("timestamp", datetime.now(timezone.utc))
     parsed["host"] = parsed.get("host") or host

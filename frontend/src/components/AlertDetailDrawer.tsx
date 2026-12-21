@@ -20,8 +20,11 @@ import { BulbOutlined, RobotOutlined, SafetyCertificateOutlined } from '@ant-des
 import {
   analyzeAlert,
   banAlertSource,
+  createTicket,
   fetchAlertAnalysis,
   fetchAlertFirewall,
+  fetchTicketByAlert,
+  fetchVulns,
   unbanAlertSource,
   updateAlert,
 } from '../api/endpoints';
@@ -30,8 +33,11 @@ import type {
   Alert,
   AlertFirewallState,
   AlertStatus,
+  Ticket,
+  Vulnerability,
 } from '../api/types';
 import { formatTime } from '../utils/format';
+import { IOC_TYPE_LABELS, THREAT_LABELS } from '../api/constants';
 import SeverityTag from './SeverityTag';
 
 /** 告警状态 -> 中文文案 */
@@ -46,6 +52,14 @@ export const STATUS_COLORS: Record<AlertStatus, string> = {
   open: 'red',
   acknowledged: 'gold',
   closed: 'default',
+};
+
+/** 工单状态中文（仅用于告警详情里的只读展示） */
+const TICKET_STATUS_TEXT: Record<string, string> = {
+  open: '待处理',
+  in_progress: '处理中',
+  review: '待复核',
+  closed: '已关闭',
 };
 
 /** 封禁时长预设（与后端 ban_seconds 的 60~2592000 约束一致） */
@@ -89,6 +103,94 @@ export default function AlertDetailDrawer({
   const [firewallState, setFirewallState] = useState<AlertFirewallState | null>(null);
   const [banLoading, setBanLoading] = useState(false);
   const [banSeconds, setBanSeconds] = useState(3600);
+  // ---- 关联工单 ----
+  const [ticket, setTicket] = useState<Ticket | null>(null);
+  const [ticketLoading, setTicketLoading] = useState(false);
+  const [ticketCreating, setTicketCreating] = useState(false);
+  // ---- 主机关联漏洞 ----
+  const [vulns, setVulns] = useState<Vulnerability[]>([]);
+  const [vulnTotal, setVulnTotal] = useState(0);
+  const [vulnLoading, setVulnLoading] = useState(false);
+
+  /** 打开抽屉时按 host 查该主机在漏洞库里的记录 */
+  useEffect(() => {
+    if (!open || !alert?.host) {
+      setVulns([]);
+      setVulnTotal(0);
+      return;
+    }
+    let cancelled = false;
+    setVulnLoading(true);
+    fetchVulns({ hostname: alert.host, size: 5 })
+      .then((data) => {
+        if (!cancelled) {
+          setVulns(data.items);
+          setVulnTotal(data.total);
+        }
+      })
+      .catch(() => undefined)
+      .finally(() => {
+        if (!cancelled) {
+          setVulnLoading(false);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [open, alert?.host]);
+
+  /** 打开抽屉时查该告警是否已有关联的未关闭工单 */
+  useEffect(() => {
+    if (!open || !alert?.id) {
+      setTicket(null);
+      return;
+    }
+    let cancelled = false;
+    setTicketLoading(true);
+    fetchTicketByAlert(alert.id)
+      .then((data) => {
+        if (!cancelled) {
+          setTicket(data.ticket);
+        }
+      })
+      .catch(() => undefined)
+      .finally(() => {
+        if (!cancelled) {
+          setTicketLoading(false);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [open, alert?.id]);
+
+  /** 从当前告警创建工单（后端会按 alert_id 自动补齐上下文） */
+  const handleCreateTicket = async () => {
+    if (!alert?.id) {
+      return;
+    }
+    setTicketCreating(true);
+    try {
+      const created = await createTicket({
+        alert_id: alert.id,
+        title: `${alert.rule_name || '安全告警'} · ${alert.host || alert.src_ip || ''}`.trim(),
+        description: alert.description || undefined,
+        host: alert.host || undefined,
+        src_ip: alert.src_ip || undefined,
+        severity: alert.severity,
+        risk_score: alert.risk_score ?? undefined,
+        priority: (alert.severity === 'critical' || alert.severity === 'high'
+          ? alert.severity
+          : 'medium') as Ticket['priority'],
+      });
+      setTicket(created);
+      message.success(`已创建工单 #${created.id}`);
+    } catch {
+      // 错误提示由 axios 拦截器统一处理
+    } finally {
+      setTicketCreating(false);
+    }
+  };
 
   /** 打开抽屉时读取该告警源 IP 的封禁状态 */
   useEffect(() => {
@@ -298,6 +400,80 @@ export default function AlertDetailDrawer({
             ))
           ) : (
             <Typography.Text type="secondary">无标签</Typography.Text>
+          )}
+
+          <Divider orientation="left">威胁情报命中</Divider>
+          {alert.intel_hits && alert.intel_hits.length > 0 ? (
+            <Space direction="vertical" size={6} style={{ width: '100%' }}>
+              {alert.intel_hits.map((hit) => (
+                <Space key={`${hit.ioc_type}-${hit.value}`} wrap size={6}>
+                  <Tag color="volcano">{THREAT_LABELS[hit.threat] ?? hit.threat}</Tag>
+                  <Tag>{IOC_TYPE_LABELS[hit.ioc_type] ?? hit.ioc_type}</Tag>
+                  <Typography.Text code copyable>
+                    {hit.value}
+                  </Typography.Text>
+                  <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                    风险分 ×{hit.weight}
+                  </Typography.Text>
+                </Space>
+              ))}
+            </Space>
+          ) : (
+            <Typography.Text type="secondary">该告警创建时未命中威胁情报库</Typography.Text>
+          )}
+
+          <Divider orientation="left">关联工单</Divider>
+          {ticketLoading ? (
+            <Spin size="small" />
+          ) : ticket ? (
+            <Space wrap size={6}>
+              <Tag color="blue">#{ticket.id}</Tag>
+              <Typography.Text>{ticket.title}</Typography.Text>
+              <Tag>{TICKET_STATUS_TEXT[ticket.status] ?? ticket.status}</Tag>
+              <Tag color="gold">{ticket.priority}</Tag>
+            </Space>
+          ) : (
+            <Space wrap>
+              <Typography.Text type="secondary">还没有关联工单</Typography.Text>
+              <Button size="small" loading={ticketCreating} onClick={handleCreateTicket}>
+                从这条告警创建工单
+              </Button>
+            </Space>
+          )}
+
+          <Divider orientation="left">主机关联漏洞</Divider>
+          {vulnLoading ? (
+            <Spin size="small" />
+          ) : vulnTotal === 0 ? (
+            <Typography.Text type="secondary">
+              {alert.host
+                ? `主机 ${alert.host} 在漏洞库中没有记录`
+                : '该告警没有关联主机'}
+            </Typography.Text>
+          ) : (
+            <>
+              <Typography.Paragraph style={{ marginBottom: 8 }}>
+                主机 <Typography.Text code>{alert.host}</Typography.Text> 在漏洞库中有{' '}
+                <b>{vulnTotal}</b> 条记录
+                {vulnTotal > vulns.length ? `（仅显示前 ${vulns.length} 条）` : ''}：
+              </Typography.Paragraph>
+              <List
+                size="small"
+                dataSource={vulns}
+                renderItem={(vuln) => (
+                  <List.Item>
+                    <Space size={6} wrap>
+                      <SeverityTag severity={vuln.severity} />
+                      {vuln.cve_id ? <Typography.Text code>{vuln.cve_id}</Typography.Text> : null}
+                      <span>{vuln.title}</span>
+                      <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                        CVSS {vuln.cvss}
+                      </Typography.Text>
+                    </Space>
+                  </List.Item>
+                )}
+              />
+            </>
           )}
 
           <Divider orientation="left">处置 · 封禁源 IP</Divider>

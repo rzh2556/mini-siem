@@ -273,6 +273,36 @@ def test_alert_update_merges_document(storage):
     assert asyncio.run(storage.update_alert("missing", {"status": "closed"})) is False
 
 
+def test_field_names_map_back_to_document_shape(storage):
+    """列名与文档字段名的差异必须只在存储层内部体现。
+
+    SQLite 物理列名是 ``user_name`` / ``ts`` / ``query_str``，而对外文档结构与
+    前端一律使用 ``user`` / ``@timestamp`` / ``query``。这里锁住往返一致性，
+    避免以后改动 FIELD_MAP / row_to_log 时把列名泄漏到上层。
+    """
+    doc = {
+        "@timestamp": "2026-12-15T10:00:00+00:00",
+        "host": "web01",
+        "user": "alice",
+        "query": "/a?b=1",
+        "message": "hello",
+    }
+    asyncio.run(storage.bulk_index_logs([("siem-logs-2026.12.15", doc)]))
+
+    hit = asyncio.run(
+        storage.search(storage.log_index_pattern, {"term": {"user": "alice"}})
+    )["hits"]["hits"][0]["_source"]
+
+    assert hit["user"] == "alice"
+    assert hit["query"] == "/a?b=1"
+    assert hit["@timestamp"] == "2026-12-15T10:00:00+00:00"
+    # 物理列名不应出现在对外的文档结构里
+    assert "user_name" not in hit
+    assert "query_str" not in hit
+    assert "ts" not in hit
+    assert "timestamp" not in hit
+
+
 def test_alert_increment_count_and_samples(storage):
     alert_id = asyncio.run(storage.index_alert(ALERT_DOC))
     last_seen = datetime(2024, 10, 10, 2, 0, tzinfo=UTC)
