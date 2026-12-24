@@ -40,12 +40,11 @@ def test_set_host_owner_binds_and_moves(system):
     assert system.user_hosts("alice") == []
     assert system.user_hosts("bob") == ["web-01"]
 
-    # 非系统账号（普通姓名文本）或空：清除该主机绑定
+    # 非系统账号（普通姓名文本）或空：不触碰已绑定的手工分配（保持归属不变）
     assert system.set_host_owner("web-01", "张三") is None
-    assert system.user_hosts("bob") == []
-    system.set_host_owner("web-01", "bob")
+    assert system.user_hosts("bob") == ["web-01"]
     assert system.set_host_owner("web-01", "") is None
-    assert system.user_hosts("bob") == []
+    assert system.user_hosts("bob") == ["web-01"]
 
 
 def test_host_owners_and_email_for_host(system):
@@ -99,6 +98,59 @@ def test_compliance_scoped(ops):
 
 
 # ---------------- 邮件按主机路由 ----------------
+
+
+def test_asset_stats_scoped(tmp_path):
+    """资产统计必须按可见主机过滤，不能泄露全量。"""
+    assets = AssetStore(str(tmp_path / "ops.db"))
+    try:
+        assets.create({"hostname": "web-01", "asset_type": "web", "importance": 4})
+        assets.create({"hostname": "db-01", "asset_type": "database", "importance": 5})
+        all_stats = assets.stats()
+        assert all_stats["total"] == 2
+        scoped = assets.stats(["web-01"])
+        assert scoped["total"] == 1
+        assert scoped["by_type"].get("web") == 1
+        assert "database" not in scoped["by_type"]
+        empty = assets.stats([])
+        assert empty["total"] == 0 and empty["by_type"] == {}
+    finally:
+        assets.close()
+
+
+def test_ticket_stats_scoped(tmp_path):
+    from app.tickets.store import TicketStore
+
+    assets = AssetStore(str(tmp_path / "ops.db"))
+    try:
+        tickets = TicketStore(assets.connection, assets.lock)
+        tickets.create(title="web ticket", host="web-01", severity="high")
+        tickets.create(title="db ticket", host="db-01", severity="high")
+        assert tickets.stats()["total"] == 2
+        scoped = tickets.stats(["web-01"])
+        assert scoped["total"] == 1
+        assert sum(scoped["by_status"].values()) == 1
+        assert tickets.stats([])["total"] == 0
+    finally:
+        assets.close()
+
+
+def test_upload_batches_scoped(tmp_path):
+    from app.storage.sqlite_client import SQLiteStorage
+
+    storage = SQLiteStorage(str(tmp_path / "siem.db"))
+    try:
+        asyncio.run(storage.record_upload_batch({"batch_id": "b1", "host": "web-01", "source_type": "ssh", "filename": "a.log"}))
+        asyncio.run(storage.record_upload_batch({"batch_id": "b2", "host": "db-01", "source_type": "ssh", "filename": "b.log"}))
+        all_batches = asyncio.run(storage.list_upload_batches(page=1, size=20))
+        assert all_batches["total"] == 2
+        scoped = asyncio.run(storage.list_upload_batches(page=1, size=20, hostnames=["web-01"]))
+        assert scoped["total"] == 1
+        assert scoped["items"][0]["host"] == "web-01"
+        empty = asyncio.run(storage.list_upload_batches(page=1, size=20, hostnames=[]))
+        assert empty["total"] == 0 and empty["items"] == []
+    finally:
+        asyncio.run(storage.close())
 
 
 def test_email_recipients_include_host_owner(system):

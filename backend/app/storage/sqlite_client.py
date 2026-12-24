@@ -151,14 +151,29 @@ class SQLiteStorage:
         self._conn.commit()
         return batch_id
 
-    async def list_upload_batches(self, page: int = 1, size: int = 20) -> dict[str, Any]:
-        return await self._run_in_thread(self._list_upload_batches_sync, page, size)
+    async def list_upload_batches(
+        self, page: int = 1, size: int = 20, hostnames: list[str] | None = None
+    ) -> dict[str, Any]:
+        return await self._run_in_thread(self._list_upload_batches_sync, page, size, hostnames)
 
-    def _list_upload_batches_sync(self, page: int, size: int) -> dict[str, Any]:
-        total = int(self._conn.execute("SELECT COUNT(*) FROM upload_batches").fetchone()[0])
+    def _list_upload_batches_sync(
+        self, page: int, size: int, hostnames: list[str] | None = None
+    ) -> dict[str, Any]:
+        scope_sql = ""
+        scope_params: list[Any] = []
+        if hostnames is not None:
+            if not hostnames:
+                scope_sql = " WHERE 1=0"
+            else:
+                scope_sql = f" WHERE host IN ({','.join('?' * len(hostnames))})"
+                scope_params = list(hostnames)
+        total = int(
+            self._conn.execute("SELECT COUNT(*) FROM upload_batches" + scope_sql, scope_params).fetchone()[0]
+        )
         rows = self._conn.execute(
-            "SELECT * FROM upload_batches ORDER BY created_at_epoch DESC LIMIT ? OFFSET ?",
-            [size, max(0, (page - 1) * size)],
+            "SELECT * FROM upload_batches" + scope_sql +
+            " ORDER BY created_at_epoch DESC LIMIT ? OFFSET ?",
+            [*scope_params, size, max(0, (page - 1) * size)],
         ).fetchall()
         items: list[dict[str, Any]] = []
         for row in rows:

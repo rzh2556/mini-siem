@@ -18,6 +18,7 @@ from fastapi.staticfiles import StaticFiles
 from app.api import (
     admin,
     agent,
+    ai_user,
     alerts,
     assets,
     auth,
@@ -478,6 +479,7 @@ API_PREFIX = "/api/v1"
 for module in (
         auth,
         agent,
+        ai_user,
         ingest,
         logs,
         alerts,

@@ -494,31 +494,52 @@ class AssetStore:
                 clauses.append("(" + " OR ".join(conds) + ")")
         return (" AND ".join(clauses) if clauses else "1=1"), params
 
-    def stats(self) -> dict[str, Any]:
-        """资产统计：总数、来源构成、待标注数量与各维度分布。"""
+    def stats(self, hostnames: list[str] | None = None) -> dict[str, Any]:
+        """资产统计：总数、来源构成、待标注数量与各维度分布。
+
+        hostnames 非 None 时只统计这些主机（空列表表示无可见数据）。
+        """
+        scope_sql = ""
+        scope_params: list[Any] = []
+        if hostnames is not None:
+            if not hostnames:
+                scope_sql = " WHERE 1=0"
+            else:
+                scope_sql = f" WHERE hostname IN ({','.join('?' * len(hostnames))})"
+                scope_params = list(hostnames)
         with self._lock:
-            total = int(self._conn.execute("SELECT COUNT(*) FROM assets").fetchone()[0])
+            total = int(
+                self._conn.execute("SELECT COUNT(*) FROM assets" + scope_sql, scope_params).fetchone()[0]
+            )
             by_source = {
                 row["source"]: int(row["c"])
                 for row in self._conn.execute(
-                    "SELECT source, COUNT(*) c FROM assets GROUP BY source"
+                    "SELECT source, COUNT(*) c FROM assets" + scope_sql + " GROUP BY source",
+                    scope_params,
                 )
             }
             # 待标注：自动发现且重要性仍是默认值、类型仍是 unknown 的资产
+            unannotated_sql = (
+                "SELECT COUNT(*) FROM assets WHERE source = 'auto' AND importance = ? AND asset_type = ?"
+            )
+            unannotated_params = [DEFAULT_IMPORTANCE, DEFAULT_ASSET_TYPE]
+            if hostnames is not None:
+                if not hostnames:
+                    unannotated_sql += " AND 1=0"
+                else:
+                    unannotated_sql += f" AND hostname IN ({','.join('?' * len(hostnames))})"
+                    unannotated_params.extend(hostnames)
             unannotated = int(
-                self._conn.execute(
-                    "SELECT COUNT(*) FROM assets WHERE source = 'auto' "
-                    "AND importance = ? AND asset_type = ?",
-                    (DEFAULT_IMPORTANCE, DEFAULT_ASSET_TYPE),
-                ).fetchone()[0]
+                self._conn.execute(unannotated_sql, unannotated_params).fetchone()[0]
             )
 
             def group(column: str) -> dict[str, int]:
                 return {
                     str(row["k"]): int(row["c"])
                     for row in self._conn.execute(
-                        f"SELECT {column} k, COUNT(*) c FROM assets "
-                        f"GROUP BY {column} ORDER BY c DESC"
+                        f"SELECT {column} k, COUNT(*) c FROM assets" + scope_sql +
+                        f" GROUP BY {column} ORDER BY c DESC",
+                        scope_params,
                     )
                 }
 

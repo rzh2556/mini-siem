@@ -271,6 +271,11 @@ async def analyze_alert(
     require_host_access(operator, alert.get("host"))
 
     assert state.system is not None
+    role = state.system.role_of(operator) or "operator"
+    try:
+        user_config, config_source = ai.resolve_for_user(state.system, config, operator, role)
+    except ai.AIError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
     if not force:
         cached = state.system.latest_analysis(alert_id)
         if cached:
@@ -278,21 +283,33 @@ async def analyze_alert(
                 created = datetime.fromisoformat(cached["created_at"])
             except (TypeError, ValueError):
                 created = None
-            if created and datetime.now(timezone.utc) - created < timedelta(seconds=ANALYSIS_CACHE_SECONDS):
+            same_source = (cached.get("config_source") or "admin") == config_source
+            same_actor = cached.get("operator") == operator
+            if (
+                created
+                and same_source
+                and same_actor
+                and datetime.now(timezone.utc) - created < timedelta(seconds=ANALYSIS_CACHE_SECONDS)
+            ):
                 return {**cached, "alert_id": alert_id, "cached": True}
 
-    prompt = ai.build_prompt(alert, config)
+    prompt = ai.build_prompt(alert, user_config)
     gate = state.ai_gate or ai.AnalysisGate()
     state.ai_gate = gate
     try:
         async with gate:
-            content = await ai.complete(config, prompt)
+            content = await ai.complete(user_config, prompt)
     except ai.AIError as exc:
         logger.warning("AI 分析告警 %s 失败：%s", alert_id, exc)
         raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
 
-    saved = state.system.store_analysis(alert_id, config.effective_model, operator, content)
-    logger.info("AI 分析完成：告警=%s 模型=%s", alert_id, config.effective_model)
+    saved = state.system.store_analysis(
+        alert_id, user_config.effective_model, operator, content, config_source=config_source
+    )
+    logger.info(
+        "AI 分析完成：告警=%s 模型=%s 操作人=%s 配置来源=%s",
+        alert_id, user_config.effective_model, operator, config_source,
+    )
     return {**saved, "alert_id": alert_id, "cached": False}
 
 

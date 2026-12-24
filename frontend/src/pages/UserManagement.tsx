@@ -58,6 +58,7 @@ interface UserFormValues {
   role: UserRole;
   display_name?: string;
   email?: string;
+  admin_ai?: boolean;
   enabled?: boolean;
   must_change_password?: boolean;
   hosts?: string[];
@@ -77,6 +78,7 @@ export default function UserManagement() {
     display_name: '',
     email: '',
     password: '',
+    admin_ai: false,
     enabled: true,
     must_change_password: true,
     hosts: [],
@@ -119,6 +121,7 @@ export default function UserManagement() {
       role: 'operator',
       display_name: '',
       email: '',
+      admin_ai: false,
       enabled: true,
       must_change_password: true,
       hosts: [],
@@ -135,6 +138,7 @@ export default function UserManagement() {
       role: user.role,
       display_name: user.display_name ?? '',
       email: user.email ?? '',
+      admin_ai: Boolean(user.admin_ai),
       enabled: user.enabled,
       must_change_password: user.must_change_password,
       hosts: user.hosts ?? [],
@@ -164,6 +168,7 @@ export default function UserManagement() {
           role: form.role,
           display_name: form.display_name || null,
           email: (form.email || '').trim() || null,
+          admin_ai: Boolean(form.admin_ai),
           enabled: form.enabled,
           hosts: form.hosts ?? [],
           ...(form.password ? { password: form.password } : {}),
@@ -176,6 +181,7 @@ export default function UserManagement() {
           role: form.role,
           display_name: form.display_name || null,
           email: (form.email || '').trim() || null,
+          admin_ai: Boolean(form.admin_ai),
           must_change_password: Boolean(form.must_change_password),
           hosts: form.hosts ?? [],
         });
@@ -418,6 +424,21 @@ export default function UserManagement() {
             <div style={{ marginTop: 4 }}>
               <Typography.Text type="secondary" style={{ fontSize: 12 }}>
                 告警邮件渠道会额外抄送该主机负责账号的邮箱（与渠道里配置的收件人合并）。
+              </Typography.Text>
+            </div>
+          </div>
+          <div>
+            <Space size={8}>
+              <Typography.Text>可使用管理员 AI</Typography.Text>
+              <Switch
+                checked={Boolean(form.admin_ai)}
+                onChange={(checked) => setForm({ ...form, admin_ai: checked })}
+              />
+            </Space>
+            <div style={{ marginTop: 4 }}>
+              <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                开启后该账号在未配置个人 API 时，可以使用管理员在「系统设置 → AI 分析」配置的 API；
+                关闭则只能用自己「我的 AI 配置」里的 API。
               </Typography.Text>
             </div>
           </div>

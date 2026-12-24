@@ -29,6 +29,7 @@ export * from './correlation';
 export * from './intel';
 export * from './ops';
 export * from './notify';
+export * from './my';
 
 // 供不便引用 helpers 的调用方复用
 export { cleanParams } from './helpers';

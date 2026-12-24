@@ -198,30 +198,44 @@ class TicketStore:
             items.append(item)
         return total, items
 
-    def stats(self) -> dict[str, Any]:
-        """工单统计：各状态数量、超期数、按处理人分布。"""
+    def stats(self, hostnames: list[str] | None = None) -> dict[str, Any]:
+        """工单统计：各状态数量、超期数、按处理人分布；hostnames 非 None 时只统计这些主机。"""
+        scope_sql = ""
+        scope_params: list[Any] = []
+        if hostnames is not None:
+            if not hostnames:
+                scope_sql = " AND 1=0"
+            else:
+                scope_sql = f" AND host IN ({','.join('?' * len(hostnames))})"
+                scope_params = list(hostnames)
         with self._lock:
             by_status = {
                 row["status"]: int(row["c"])
                 for row in self._conn.execute(
-                    "SELECT status, COUNT(*) c FROM tickets GROUP BY status"
+                    "SELECT status, COUNT(*) c FROM tickets WHERE 1=1" + scope_sql + " GROUP BY status",
+                    scope_params,
                 )
             }
             by_assignee = {
                 str(row["k"] or "未指派"): int(row["c"])
                 for row in self._conn.execute(
                     "SELECT assignee k, COUNT(*) c FROM tickets "
-                    "WHERE status != 'closed' GROUP BY assignee ORDER BY c DESC"
+                    "WHERE status != 'closed'" + scope_sql + " GROUP BY assignee ORDER BY c DESC",
+                    scope_params,
                 )
             }
             overdue = int(
                 self._conn.execute(
                     "SELECT COUNT(*) FROM tickets WHERE sla_deadline IS NOT NULL "
-                    "AND sla_deadline < ? AND status != 'closed'",
-                    (now_iso(),),
+                    "AND sla_deadline < ? AND status != 'closed'" + scope_sql,
+                    (now_iso(), *scope_params),
                 ).fetchone()[0]
             )
-            total = int(self._conn.execute("SELECT COUNT(*) FROM tickets").fetchone()[0])
+            total = int(
+                self._conn.execute(
+                    "SELECT COUNT(*) FROM tickets WHERE 1=1" + scope_sql, scope_params
+                ).fetchone()[0]
+            )
         return {
             "total": total,
             "by_status": {status: by_status.get(status, 0) for status in TICKET_STATUSES},

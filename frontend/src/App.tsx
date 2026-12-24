@@ -26,6 +26,7 @@ const Screen = lazy(() => import('./pages/Screen'));
 const Silence = lazy(() => import('./pages/Silence'));
 const AdminSettings = lazy(() => import('./pages/AdminSettings'));
 const UserManagement = lazy(() => import('./pages/UserManagement'));
+const MyAISettings = lazy(() => import('./pages/MyAISettings'));
 
 /** 分包加载期间的占位，避免整页空白 */
 function PageFallback() {
@@ -81,6 +82,7 @@ export default function App() {
                   <Route path="/rules" element={<AdminOnly><Rules /></AdminOnly>} />
                   <Route path="/admin" element={<AdminOnly><AdminSettings /></AdminOnly>} />
                   <Route path="/users" element={<AdminOnly><UserManagement /></AdminOnly>} />
+                  <Route path="/my-ai" element={<MyAISettings />} />
                   <Route path="*" element={<Navigate to="/" replace />} />
                 </Routes>
               </Suspense>

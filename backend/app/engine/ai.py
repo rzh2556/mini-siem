@@ -166,6 +166,61 @@ def save_config(system: Any, config: AIConfig) -> None:
     system.set_value(AI_CONFIG_KEY, payload)
 
 
+# ---------------- 每个账号自己的 AI 配置 ----------------
+
+
+def get_user_config(system: Any, username: str) -> AIConfig:
+    """读取某账号的个人 AI 配置（不存在返回未启用的默认配置）。"""
+    try:
+        raw = system.get_user_ai_config(username)
+    except Exception as exc:  # noqa: BLE001 - 读取失败按未配置处理
+        logger.warning("读取账号 %s 的个人 AI 配置失败：%s", username, exc)
+        return AIConfig()
+    return config_from_dict(raw if isinstance(raw, dict) else None)
+
+
+def save_user_config(system: Any, username: str, config: AIConfig) -> None:
+    """保存某账号的个人 AI 配置。"""
+    payload = asdict(config)
+    payload.pop("extra", None)
+    system.save_user_ai_config(username, payload)
+
+
+def resolve_for_user(
+    system: Any, admin_config: AIConfig, username: str, role: str = "operator"
+) -> tuple[AIConfig, str]:
+    """决定某账号做 AI 研判时使用哪一套配置，返回 (配置, 来源)。
+
+    优先级：
+    1. 账号自己的个人 API（个人设置里启用且完整）→ 来源 personal；
+    2. 管理员 API：仅当账号是管理员，或被管理员在「用户管理」里授权
+       （users.admin_ai=1）时可用 → 来源 admin；
+    3. 都没有则抛 AIError(400) 提示去「个人设置」配置自己的 API。
+    """
+    personal = get_user_config(system, username)
+    if personal.is_ready():
+        return personal, "personal"
+    allowed = role == "admin"
+    if not allowed:
+        try:
+            user = system.get_user(username) or {}
+            allowed = bool(user.get("admin_ai"))
+        except Exception:  # noqa: BLE001
+            allowed = False
+    if allowed and admin_config.is_ready():
+        return admin_config, "admin"
+    if personal.enabled:
+        raise AIError(
+            "你的个人 AI 配置不完整：请到「个人设置 → AI 配置」填写接口地址、模型与 API Key",
+            status_code=400,
+        )
+    raise AIError(
+        "尚未配置可用的 AI 接口：请到「个人设置 → AI 配置」填写自己的 API；"
+        "或联系管理员在用户管理中授权使用管理员 API",
+        status_code=400,
+    )
+
+
 def apply_update(config: AIConfig, changes: dict[str, Any]) -> AIConfig:
     """把管理接口传来的增量字段合并进现有配置。
 

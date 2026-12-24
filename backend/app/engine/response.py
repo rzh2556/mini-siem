@@ -299,11 +299,14 @@ class ResponseEngine:
         """最近的执行记录。"""
         return self.runs[:limit]
 
-    def stats(self) -> dict[str, Any]:
-        """执行统计：剧本数、今日触发次数、成功率。"""
-        total = len(self.runs)
-        succeeded = sum(1 for run in self.runs if run["failed"] == 0)
-        failed = sum(1 for run in self.runs if run["failed"] > 0)
+    def stats(self, hostnames: list[str] | None = None) -> dict[str, Any]:
+        """执行统计：剧本数、今日触发次数、成功率。hostnames 非 None 时只统计这些主机的运行。"""
+        runs = self.runs if hostnames is None else [
+            run for run in self.runs if str(run.get("host") or "") in hostnames
+        ]
+        total = len(runs)
+        succeeded = sum(1 for run in runs if run["failed"] == 0)
+        failed = sum(1 for run in runs if run["failed"] > 0)
         return {
             "playbooks": len(self.playbooks),
             "enabled": sum(1 for item in self.playbooks.values() if item.enabled),

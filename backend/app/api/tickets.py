@@ -34,9 +34,9 @@ def _conflict(exc: TicketError) -> HTTPException:
 
 
 @router.get("/stats", response_model=TicketStats, summary="工单统计")
-async def ticket_stats() -> dict[str, Any]:
-    """各状态数量、超期数量与处理人分布。"""
-    return await asyncio.to_thread(_store().stats)
+async def ticket_stats(operator: str = Depends(require_api_token)) -> dict[str, Any]:
+    """各状态数量、超期数量与处理人分布（按账号可见主机统计）。"""
+    return await asyncio.to_thread(_store().stats, visible_hosts(operator))
 
 
 @router.get("", response_model=TicketList, summary="工单列表")
@@ -66,9 +66,20 @@ async def list_tickets(
 
 
 @router.get("/by-alert/{alert_id}", summary="按告警查工单")
-async def ticket_by_alert(alert_id: str) -> dict[str, Any]:
-    """返回该告警关联的未关闭工单（没有则为 null），用于告警详情页展示按钮状态。"""
-    return {"ticket": await asyncio.to_thread(_store().find_by_alert, alert_id)}
+async def ticket_by_alert(alert_id: str, operator: str = Depends(require_api_token)) -> dict[str, Any]:
+    """返回该告警关联的未关闭工单（没有则为 null）；非管理员只能查自己负责主机的告警。"""
+    ticket = await asyncio.to_thread(_store().find_by_alert, alert_id)
+    if ticket is not None and not can_access_host(operator, ticket.get("host")):
+        raise HTTPException(status_code=403, detail="无权访问该告警的工单")
+    if ticket is None and state.storage is not None:
+        # 没有工单时也校验告警是否存在及其主机归属，避免通过 404/空结果探测别的主机告警
+        try:
+            alert = await state.storage.get_doc(state.storage.alert_index, alert_id)
+        except Exception:  # noqa: BLE001
+            alert = None
+        if alert is not None and not can_access_host(operator, alert.get("host")):
+            raise HTTPException(status_code=403, detail="无权访问该告警的工单")
+    return {"ticket": ticket}
 
 
 @router.post("", status_code=201, summary="创建工单")

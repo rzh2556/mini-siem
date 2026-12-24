@@ -298,10 +298,19 @@ class ESStorage:
         )
         return meta["batch_id"]
 
-    async def list_upload_batches(self, page: int = 1, size: int = 20) -> dict[str, Any]:
+    async def list_upload_batches(
+        self, page: int = 1, size: int = 20, hostnames: list[str] | None = None
+    ) -> dict[str, Any]:
         """分页列出上传批次（按上传时间倒序），并附带当前实际留存的日志条数。"""
+        query: dict[str, Any] = {"match_all": {}}
+        if hostnames is not None:
+            query = {
+                "terms": {
+                    "host": list(hostnames) if hostnames else ["__no_visible_host__"]
+                }
+            }
         body: dict[str, Any] = {
-            "query": {"match_all": {}},
+            "query": query,
             "from": max(0, (page - 1) * size),
             "size": size,
             "sort": [{"created_at_epoch": {"order": "desc"}}],

@@ -619,6 +619,7 @@ def _user_info(row: dict[str, Any], hosts: list[str]) -> UserInfo:
         role=row.get("role") or "operator",
         display_name=row.get("display_name"),
         email=row.get("email"),
+        admin_ai=bool(row.get("admin_ai", 0)),
         enabled=bool(row.get("enabled", 1)),
         must_change_password=bool(row.get("must_change", 0)),
         created_at=row.get("created_at") or "",
@@ -646,6 +647,7 @@ async def create_user(payload: UserCreate) -> dict[str, Any]:
             display_name=payload.display_name,
             must_change=payload.must_change_password,
             email=(payload.email or "").strip() or None,
+            admin_ai=payload.admin_ai,
         )
     except ValueError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
@@ -670,6 +672,7 @@ async def update_user(username: str, payload: UserUpdate) -> dict[str, Any]:
         display_name=payload.display_name,
         enabled=payload.enabled,
         email=(payload.email or "").strip() or None if payload.email is not None else None,
+        admin_ai=payload.admin_ai,
     )
     if updated is None:
         raise HTTPException(status_code=404, detail="账号不存在")

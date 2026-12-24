@@ -6,7 +6,7 @@ from typing import Any
 from fastapi import APIRouter, Depends, HTTPException, Query
 
 from app.api.utils import parse_page, parse_time, require_admin, require_api_token, time_range_filter
-from app.api.scope import host_filter, require_host_access
+from app.api.scope import host_filter, require_host_access, visible_hosts
 from app.models.schemas import BulkLogDelete, DeleteResult, SearchResult, UploadBatchList
 from app.state import state
 
@@ -125,9 +125,12 @@ async def log_filters(
 async def list_upload_batches(
     page: int = Query(default=1, ge=1),
     size: int = Query(default=20, ge=1, le=100),
+    operator: str = Depends(require_api_token),
 ) -> dict[str, Any]:
-    """返回历史日志文件上传记录，供按批次整体删除某次上传的日志。"""
-    return await state.storage.list_upload_batches(page=page, size=size)
+    """返回历史日志文件上传记录（非管理员只看自己负责主机的上传批次）。"""
+    return await state.storage.list_upload_batches(
+        page=page, size=size, hostnames=visible_hosts(operator)
+    )
 
 
 @router.delete("/uploads/{batch_id}", response_model=DeleteResult, summary="删除整批上传日志")

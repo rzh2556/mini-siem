@@ -62,21 +62,28 @@ CREATE TABLE IF NOT EXISTS users (
     role          TEXT NOT NULL DEFAULT 'admin',
     display_name  TEXT,
     enabled       INTEGER NOT NULL DEFAULT 1,
-    email         TEXT
+    email         TEXT,
+    admin_ai      INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS kv (
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS ai_analyses (
-    id         INTEGER PRIMARY KEY AUTOINCREMENT,
-    alert_id   TEXT NOT NULL,
-    created_at TEXT NOT NULL,
-    model      TEXT NOT NULL,
-    operator   TEXT NOT NULL,
-    content    TEXT NOT NULL
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    alert_id      TEXT NOT NULL,
+    created_at    TEXT NOT NULL,
+    model         TEXT NOT NULL,
+    operator      TEXT NOT NULL,
+    content       TEXT NOT NULL,
+    config_source TEXT NOT NULL DEFAULT 'admin'
 );
 CREATE INDEX IF NOT EXISTS idx_ai_analyses_alert ON ai_analyses (alert_id, id DESC);
+CREATE TABLE IF NOT EXISTS user_ai_configs (
+    username      TEXT PRIMARY KEY,
+    config        TEXT NOT NULL DEFAULT '{}',
+    updated_at    TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS firewall_bans (
     id            INTEGER PRIMARY KEY AUTOINCREMENT,
     ip            TEXT NOT NULL,
@@ -214,6 +221,7 @@ class SystemStore:
             ("display_name", "ALTER TABLE users ADD COLUMN display_name TEXT"),
             ("enabled", "ALTER TABLE users ADD COLUMN enabled INTEGER NOT NULL DEFAULT 1"),
             ("email", "ALTER TABLE users ADD COLUMN email TEXT"),
+            ("admin_ai", "ALTER TABLE users ADD COLUMN admin_ai INTEGER NOT NULL DEFAULT 0"),
         ):
             if name not in columns:
                 self._conn.execute(ddl)
@@ -242,6 +250,15 @@ class SystemStore:
             if name not in agent_columns:
                 self._conn.execute(ddl)
                 logger.info("系统库迁移：agents 表新增 %s 列", name)
+        # AI 研判：每人可配置自己的模型 API；分析记录带配置来源
+        analysis_columns = {
+            row["name"] for row in self._conn.execute("PRAGMA table_info(ai_analyses)").fetchall()
+        }
+        if "config_source" not in analysis_columns:
+            self._conn.execute(
+                "ALTER TABLE ai_analyses ADD COLUMN config_source TEXT NOT NULL DEFAULT 'admin'"
+            )
+            logger.info("系统库迁移：ai_analyses 表新增 config_source 列")
         self._conn.commit()
 
     def close(self) -> None:
@@ -252,15 +269,19 @@ class SystemStore:
     # ---------------- AI 分析结果 ----------------
 
     def store_analysis(
-        self, alert_id: str, model: str, operator: str, content: str, keep: int = 5
+        self, alert_id: str, model: str, operator: str, content: str, keep: int = 5,
+        config_source: str = "admin",
     ) -> dict[str, Any]:
-        """保存一次 AI 分析结果，每条告警只保留最近 ``keep`` 条历史。"""
+        """保存一次 AI 分析结果，每条告警只保留最近 ``keep`` 条历史。
+
+        config_source 记录本次用的是个人 API（personal）还是管理员 API（admin）。
+        """
         created_at = datetime.now(timezone.utc).isoformat()
         with self._lock:
             self._conn.execute(
-                "INSERT INTO ai_analyses (alert_id, created_at, model, operator, content) "
-                "VALUES (?, ?, ?, ?, ?)",
-                (alert_id, created_at, model, operator, content),
+                "INSERT INTO ai_analyses (alert_id, created_at, model, operator, content, config_source) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (alert_id, created_at, model, operator, content, config_source),
             )
             self._conn.execute(
                 "DELETE FROM ai_analyses WHERE alert_id = ? AND id NOT IN ("
@@ -269,13 +290,16 @@ class SystemStore:
                 (alert_id, alert_id, keep),
             )
             self._conn.commit()
-        return {"model": model, "operator": operator, "content": content, "created_at": created_at}
+        return {
+            "model": model, "operator": operator, "content": content,
+            "created_at": created_at, "config_source": config_source,
+        }
 
     def latest_analysis(self, alert_id: str) -> dict[str, Any] | None:
         """读取某条告警最近一次的分析结果，没有则返回 None。"""
         with self._lock:
             row = self._conn.execute(
-                "SELECT created_at, model, operator, content FROM ai_analyses "
+                "SELECT created_at, model, operator, content, config_source FROM ai_analyses "
                 "WHERE alert_id = ? ORDER BY id DESC LIMIT 1",
                 (alert_id,),
             ).fetchone()
@@ -285,7 +309,7 @@ class SystemStore:
         """读取某条告警的历史分析（从新到旧）。"""
         with self._lock:
             rows = self._conn.execute(
-                "SELECT created_at, model, operator, content FROM ai_analyses "
+                "SELECT created_at, model, operator, content, config_source FROM ai_analyses "
                 "WHERE alert_id = ? ORDER BY id DESC LIMIT ?",
                 (alert_id, limit),
             ).fetchall()
@@ -363,7 +387,7 @@ class SystemStore:
         """列出全部账号（不含密码哈希），按创建时间排序。"""
         with self._lock:
             rows = self._conn.execute(
-                "SELECT username, role, display_name, enabled, must_change, created_at, email "
+                "SELECT username, role, display_name, enabled, must_change, created_at, email, admin_ai "
                 "FROM users ORDER BY created_at ASC"
             ).fetchall()
         return [dict(row) for row in rows]
@@ -372,7 +396,7 @@ class SystemStore:
         """读取单个账号信息（不含密码哈希）。"""
         with self._lock:
             row = self._conn.execute(
-                "SELECT username, role, display_name, enabled, must_change, created_at, email "
+                "SELECT username, role, display_name, enabled, must_change, created_at, email, admin_ai "
                 "FROM users WHERE username = ?",
                 (username,),
             ).fetchone()
@@ -387,6 +411,7 @@ class SystemStore:
         display_name: str | None = None,
         must_change: bool = True,
         email: str | None = None,
+        admin_ai: bool = False,
     ) -> dict[str, Any]:
         """管理员创建新账号；返回账号信息。用户名重复时抛 ValueError。"""
         with self._lock:
@@ -395,8 +420,8 @@ class SystemStore:
             ).fetchone():
                 raise ValueError(f"账号 {username} 已存在")
             self._conn.execute(
-                "INSERT INTO users (username, password_hash, must_change, created_at, role, display_name, enabled, email) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                "INSERT INTO users (username, password_hash, must_change, created_at, role, display_name, enabled, email, admin_ai) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     username,
                     hash_password(password),
@@ -406,6 +431,7 @@ class SystemStore:
                     display_name,
                     1,
                     email,
+                    1 if admin_ai else 0,
                 ),
             )
             self._conn.commit()
@@ -420,8 +446,9 @@ class SystemStore:
         display_name: str | None = None,
         enabled: bool | None = None,
         email: str | None = None,
+        admin_ai: bool | None = None,
     ) -> dict[str, Any] | None:
-        """更新账号角色 / 显示名 / 启用状态 / 邮箱；返回更新后的账号，不存在返回 None。"""
+        """更新账号角色 / 显示名 / 启用状态 / 邮箱 / 可使用管理员 AI；返回更新后的账号。"""
         fields: dict[str, Any] = {}
         if role is not None:
             fields["role"] = role
@@ -431,6 +458,8 @@ class SystemStore:
             fields["enabled"] = 1 if enabled else 0
         if email is not None:
             fields["email"] = email
+        if admin_ai is not None:
+            fields["admin_ai"] = 1 if admin_ai else 0
         if not fields:
             return self.get_user(username)
         assignments = ", ".join(f"{column} = ?" for column in fields)
@@ -445,12 +474,45 @@ class SystemStore:
         return self.get_user(username)
 
     def delete_user(self, username: str) -> bool:
-        """删除账号并同时清理其主机归属绑定；管理员账号不可删除（由调用方校验）。"""
+        """删除账号并同时清理其主机归属绑定与个人 AI 配置；管理员账号不可删除（由调用方校验）。"""
         with self._lock:
             cursor = self._conn.execute("DELETE FROM users WHERE username = ?", (username,))
             self._conn.execute("DELETE FROM user_hosts WHERE username = ?", (username,))
+            self._conn.execute("DELETE FROM user_ai_configs WHERE username = ?", (username,))
             self._conn.commit()
         return cursor.rowcount > 0
+
+    # ---------------- 每个账号自己的 AI 配置 ----------------
+
+    def get_user_ai_config(self, username: str) -> dict[str, Any]:
+        """读取某账号的个人 AI 配置（JSON 字典；无配置返回 {}）。"""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT config FROM user_ai_configs WHERE username = ?", (username,)
+            ).fetchone()
+        if not row:
+            return {}
+        try:
+            data = json.loads(row["config"] or "{}")
+            return data if isinstance(data, dict) else {}
+        except (TypeError, ValueError):
+            return {}
+
+    def save_user_ai_config(self, username: str, config: dict[str, Any]) -> None:
+        """保存某账号的个人 AI 配置（完整替换）。"""
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO user_ai_configs (username, config, updated_at) VALUES (?, ?, ?) "
+                "ON CONFLICT(username) DO UPDATE SET config = excluded.config, updated_at = excluded.updated_at",
+                (username, json.dumps(config or {}, ensure_ascii=False), datetime.now(timezone.utc).isoformat()),
+            )
+            self._conn.commit()
+
+    def delete_user_ai_config(self, username: str) -> None:
+        """清除某账号的个人 AI 配置。"""
+        with self._lock:
+            self._conn.execute("DELETE FROM user_ai_configs WHERE username = ?", (username,))
+            self._conn.commit()
 
     def user_hosts(self, username: str) -> list[str]:
         """读取分配给某个账号的主机名列表（用于限定其数据可见范围）。"""
@@ -1002,8 +1064,8 @@ class SystemStore:
     def set_host_owner(self, hostname: str, owner: str | None) -> str | None:
         """把某主机的责任人同步到「用户-主机」归属表。
 
-        `owner` 若是系统账号的用户名，则该主机归属转到该账号名下；
-        若是普通文本（非系统账号）或为空，则清除该主机的账号绑定（避免旧负责人仍可见/可处置）。
+        `owner` 若是系统账号的用户名，则该主机的账号绑定会切换到该账号名下（旧绑定被替换）；
+        若是普通文本（非系统账号）或为空，则保持现有的手工分配不变（不清空）。
         返回实际绑定的用户名（未绑定返回 None）。
         """
         host = str(hostname or "").strip()
@@ -1018,13 +1080,14 @@ class SystemStore:
                 ).fetchone()
             if row:
                 bound = row["username"]
+        if not bound:
+            return None
         with self._lock:
             self._conn.execute("DELETE FROM user_hosts WHERE hostname = ?", (host,))
-            if bound:
-                self._conn.execute(
-                    "INSERT INTO user_hosts (username, hostname, created_at) VALUES (?, ?, ?)",
-                    (bound, host, datetime.now(timezone.utc).isoformat()),
-                )
+            self._conn.execute(
+                "INSERT INTO user_hosts (username, hostname, created_at) VALUES (?, ?, ?)",
+                (bound, host, datetime.now(timezone.utc).isoformat()),
+            )
             self._conn.commit()
         return bound
 

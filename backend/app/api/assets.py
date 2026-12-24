@@ -60,9 +60,9 @@ async def _run(func, *args, **kwargs):
 
 
 @router.get("/stats", response_model=AssetStats, summary="资产统计")
-async def asset_stats() -> dict[str, Any]:
-    """返回资产总数、来源构成、待标注数量与各维度分布。"""
-    return await _run(_store().stats)
+async def asset_stats(operator: str = Depends(require_api_token)) -> dict[str, Any]:
+    """返回资产总数、来源构成、待标注数量与各维度分布（按账号可见主机统计）。"""
+    return await _run(_store().stats, visible_hosts(operator))
 
 
 @router.get("", response_model=AssetList, summary="资产列表")
@@ -108,9 +108,13 @@ async def list_assets(
 
 
 @router.get("/ignored", response_model=list[IgnoredHost], summary="永久忽略的主机名")
-async def list_ignored() -> list[dict[str, Any]]:
-    """列出全部不再自动发现的主机名。"""
-    return await _run(_store().list_ignored)
+async def list_ignored(operator: str = Depends(require_api_token)) -> list[dict[str, Any]]:
+    """列出不再自动发现的主机名（非管理员只看自己负责的主机）。"""
+    items = await _run(_store().list_ignored)
+    hosts = visible_hosts(operator)
+    if hosts is not None:
+        items = [item for item in items if str(item.get("hostname") or "") in hosts]
+    return items
 
 
 @router.post("/ignored", response_model=list[IgnoredHost], summary="新增忽略项")
@@ -320,7 +324,9 @@ async def create_asset(
     if discovery:
         # 标记为已知，避免下一批日志又触发一次「自动发现」
         discovery.refresh_hostname(asset["hostname"])
-    _sync_host_owner(asset.get("hostname"), asset.get("owner"))
+    # 仅当显式填写了责任人时才同步归属（空责任人不清除手工分配的主机范围）
+    if str(asset.get("owner") or "").strip():
+        _sync_host_owner(asset.get("hostname"), asset.get("owner"))
     logger.info("管理员 %s 新建资产 %s", operator, asset["hostname"])
     return asset
 

@@ -975,6 +975,8 @@ class UserCreate(BaseModel):
     display_name: str | None = Field(default=None, max_length=64)
     # 邮箱：主机负责账号的邮箱会收到该主机的告警邮件（按负责主机路由）
     email: str | None = Field(default=None, max_length=128)
+    # 是否允许该账号使用管理员配置的 AI API（仅管理员在用户管理中可设置）
+    admin_ai: bool = False
     # 创建后是否要求首次登录改密（管理员下发初始密码时默认要求）
     must_change_password: bool = True
     # 分配给该账号负责的主机名（决定其数据可见范围；管理员不受此限制）
@@ -987,6 +989,7 @@ class UserUpdate(BaseModel):
     role: UserRole | None = None
     display_name: str | None = Field(default=None, max_length=64)
     email: str | None = Field(default=None, max_length=128)
+    admin_ai: bool | None = None
     enabled: bool | None = None
     # 重置密码（可选）；填写后该账号原有令牌立即失效
     password: str | None = Field(default=None, min_length=8, max_length=128)
@@ -1000,6 +1003,7 @@ class UserInfo(BaseModel):
     role: UserRole
     display_name: str | None = None
     email: str | None = None
+    admin_ai: bool = False
     enabled: bool = True
     must_change_password: bool = False
     created_at: str = ""

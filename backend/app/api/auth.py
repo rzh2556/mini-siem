@@ -118,11 +118,15 @@ async def me(username: str = Depends(require_login)) -> dict[str, object]:
     assert state.system is not None
     from app.api.scope import visible_hosts
 
+    row = state.system.get_user(username) or {}
+    role = state.system.role_of(username) or "operator"
     return {
         "username": username,
         "must_change_password": state.system.must_change_password(username),
-        "role": state.system.role_of(username) or "operator",
-        "display_name": (state.system.get_user(username) or {}).get("display_name"),
+        "role": role,
+        "display_name": row.get("display_name"),
+        # 是否被管理员授权可使用管理员配置的 AI API（管理员始终可用）
+        "can_use_admin_ai": bool(role == "admin" or row.get("admin_ai")),
         # 管理员返回 None（不限主机）；受限账号返回其负责的主机列表
         "hosts": visible_hosts(username),
     }

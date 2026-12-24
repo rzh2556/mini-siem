@@ -367,6 +367,8 @@ export interface AdminUserInfo {
   display_name?: string | null;
   /** 邮箱：负责主机的告警邮件会发给该账号 */
   email?: string | null;
+  /** 是否允许该账号使用管理员配置的 AI API（仅管理员在用户管理中可设置） */
+  admin_ai?: boolean;
   enabled: boolean;
   must_change_password: boolean;
   created_at: string;
@@ -380,6 +382,7 @@ export interface UserCreatePayload {
   role: UserRole;
   display_name?: string | null;
   email?: string | null;
+  admin_ai?: boolean;
   must_change_password?: boolean;
   hosts?: string[];
 }
@@ -389,6 +392,7 @@ export interface UserUpdatePayload {
   role?: UserRole;
   display_name?: string | null;
   email?: string | null;
+  admin_ai?: boolean;
   enabled?: boolean;
   password?: string;
   hosts?: string[];
@@ -684,6 +688,21 @@ export interface AIConfigResponse {
 export interface AIConfigSaveResponse {
   message: string;
   config: AIConfig;
+}
+
+/** 个人 AI 配置响应（/my/ai） */
+export interface MyAIConfigResponse {
+  config: AIConfig;
+  /** 是否被管理员授权可使用管理员配置的 AI API（管理员恒为 true） */
+  can_use_admin_ai: boolean;
+  providers: AIProvider[];
+}
+
+/** 个人 AI 配置保存响应 */
+export interface MyAIConfigSaveResponse {
+  message: string;
+  config: AIConfig;
+  can_use_admin_ai: boolean;
 }
 
 /** 连通性测试结果 */

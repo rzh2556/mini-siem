@@ -32,6 +32,7 @@ import {
   FileSearchOutlined,
   GlobalOutlined,
   KeyOutlined,
+  RobotOutlined,
   LogoutOutlined,
   MenuFoldOutlined,
   MenuOutlined,
@@ -99,6 +100,10 @@ const NAV_GROUPS: Array<{ title: string; adminOnly?: boolean; items: NavItem[] }
     ],
   },
   {
+    title: '个人',
+    items: [{ key: '/my-ai', icon: <RobotOutlined />, label: '我的 AI 配置' }],
+  },
+  {
     title: '配置',
     adminOnly: true,
     items: [
@@ -128,6 +133,7 @@ const PAGE_TITLES: Record<string, string> = {
   '/rules': '规则管理',
   '/admin': '系统设置',
   '/users': '用户与权限',
+  '/my-ai': '我的 AI 配置',
   '/screen': '态势大屏',
 };
 

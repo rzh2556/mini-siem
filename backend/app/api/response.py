@@ -39,9 +39,9 @@ async def response_meta() -> dict[str, Any]:
 
 
 @router.get("/stats", summary="响应编排统计")
-async def response_stats() -> dict[str, Any]:
-    """剧本数、执行次数与成功率。"""
-    return _engine().stats()
+async def response_stats(operator: str = Depends(require_api_token)) -> dict[str, Any]:
+    """剧本数、执行次数与成功率（非管理员只统计自己负责主机的运行）。"""
+    return _engine().stats(visible_hosts(operator))
 
 
 @router.get("/playbooks", summary="剧本列表")
