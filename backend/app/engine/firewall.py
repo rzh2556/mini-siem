@@ -36,7 +36,13 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "max_active_bans": 500,
     "max_bans_per_hour": 60,
     "dry_run": True,
+    # 防火墙实现：auto 表示由 Agent 自行选择第一个可用的实现；
+    # 也可指定 nftables / iptables / firewalld / ufw / windows（下发给目标主机的 Agent 执行）
+    "provider": "auto",
 }
+
+# 可选的防火墙实现（与 Agent 端 FirewallExecutor 的 name 对应）
+PROVIDER_CHOICES: tuple[str, ...] = ("auto", "nftables", "iptables", "firewalld", "ufw", "windows")
 
 SEVERITY_CHOICES = tuple(SEVERITY_ORDER)
 
@@ -140,12 +146,21 @@ class FirewallManager:
     def save_config(self, changes: dict[str, Any]) -> dict[str, Any]:
         """增量保存配置并落库。只保留已知字段，避免写入任意键。"""
         allowed = set(DEFAULT_CONFIG)
+        if "provider" in changes and changes["provider"] not in PROVIDER_CHOICES:
+            raise FirewallError(
+                f"不支持的防火墙实现：{changes['provider']}（可选：{' / '.join(PROVIDER_CHOICES)}）"
+            )
         for key, value in changes.items():
             if key in allowed and value is not None:
                 self.config[key] = value
         if self.system is not None:
             self.system.set_value(FIREWALL_CONFIG_KEY, dict(self.config))
         return dict(self.config)
+
+    def provider_param(self) -> dict[str, Any]:
+        """当前选择下发给 Agent 的防火墙实现参数（auto 表示不限制，由 Agent 自选）。"""
+        provider = str(self.config.get("provider") or "auto")
+        return {"provider": provider} if provider and provider != "auto" else {}
 
     # ---------------- 状态 ----------------
 
@@ -251,7 +266,13 @@ class FirewallManager:
                 agent["agent_id"],
                 host,
                 "firewall_ban",
-                {"ip": ip, "seconds": ttl, "reason": reason or "防火墙封禁", "alert_id": alert_id},
+                {
+                    "ip": ip,
+                    "seconds": ttl,
+                    "reason": reason or "防火墙封禁",
+                    "alert_id": alert_id,
+                    **self.provider_param(),
+                },
                 operator,
             )
             return {
@@ -303,7 +324,8 @@ class FirewallManager:
             raise FirewallError(f"不是合法的 IP 地址：{ip or '(空)'}")
         agent = self._target_agent(host)
         command = self.system.enqueue_agent_command(
-            agent["agent_id"], host, "firewall_unban", {"ip": ip, "reason": reason}, operator
+            agent["agent_id"], host, "firewall_unban",
+            {"ip": ip, "reason": reason, **self.provider_param()}, operator,
         )
         return {
             "mode": "agent",

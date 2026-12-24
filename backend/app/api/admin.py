@@ -366,14 +366,19 @@ async def update_firewall(payload: FirewallConfigUpdate) -> dict[str, Any]:
     """增量保存封禁策略（默认关闭；封禁动作由 Agent 执行，服务端不再有演练模式）。"""
     manager = _require_firewall()
     changes = payload.model_dump(exclude_none=True)
-    config = manager.save_config(changes)
+    try:
+        config = manager.save_config(changes)
+    except FirewallError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    hints: list[str] = ["封禁策略已保存"]
     if config["enabled"]:
         logger.warning("防火墙自动封禁已启用，最低等级=%s", config["min_severity"])
-    hints = ["封禁策略已保存"]
     if not config["enabled"]:
         hints.append("当前为关闭状态，不会封禁任何 IP")
     elif config.get("dry_run"):
         hints.append("当前为只记录模式（演练）：只写记录，不向 Agent 下发")
+    if config.get("provider") and config["provider"] != "auto":
+        hints.append(f"防火墙实现：{config['provider']}")
     return {"message": "，".join(hints), "config": config}
 
 

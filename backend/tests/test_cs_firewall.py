@@ -163,3 +163,44 @@ def test_sweep_enqueues_expiry_unban(system, manager):
     asyncio.run(manager.sweep())
     commands = system.pending_agent_commands("agent-1")
     assert any(c["action"] == "firewall_unban" and c["params"]["ip"] == "8.8.8.8" for c in commands)
+
+
+def test_provider_selected_forwarded_to_agent(system, manager):
+    """管理员在防火墙配置里选了防火墙实现后，封禁/解封指令的 params 带上该实现。"""
+    _register(system)
+    config = manager.save_config({"provider": "iptables"})
+    assert config["provider"] == "iptables"
+    asyncio.run(manager.request_ban("web-01", "8.8.8.8"))
+    commands = system.pending_agent_commands("agent-1")
+    assert commands[0]["params"].get("provider") == "iptables"
+    asyncio.run(manager.request_unban("web-01", "8.8.8.8"))
+    commands = system.pending_agent_commands("agent-1")
+    assert any(c["action"] == "firewall_unban" and c["params"].get("provider") == "iptables" for c in commands)
+
+
+def test_provider_auto_means_no_provider_param(system, manager):
+    _register(system)
+    manager.save_config({"provider": "auto"})
+    asyncio.run(manager.request_ban("web-01", "8.8.8.8"))
+    commands = system.pending_agent_commands("agent-1")
+    assert "provider" not in commands[0]["params"]
+
+
+def test_provider_invalid_rejected(manager):
+    with pytest.raises(FirewallError):
+        manager.save_config({"provider": "nope"})
+
+
+def test_agent_execute_respects_provider_choice():
+    import sys
+    from pathlib import Path
+
+    agent_dir = Path(__file__).resolve().parents[2] / "agent"
+    if str(agent_dir) not in sys.path:
+        sys.path.insert(0, str(agent_dir))
+    import agent_control
+
+    ok, result = agent_control.execute_command(
+        {"action": "firewall_ban", "params": {"ip": "8.8.8.8", "provider": "nope"}}, None
+    )
+    assert not ok and "不支持" in result["error"]

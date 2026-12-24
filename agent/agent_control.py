@@ -249,8 +249,35 @@ def available_firewalls() -> tuple[list[str], Any]:
     return names, chosen
 
 
+def select_executor(preferred: str | None = None) -> tuple[Any, str]:
+    """按指定实现选择本机执行器；preferred 为空/auto 时取第一个可用实现。
+
+    返回 (执行器或 None, 错误信息)。
+    """
+    firewalls, chosen = available_firewalls()
+    wanted = str(preferred or "").strip().lower()
+    if wanted and wanted != "auto":
+        for cls in EXECUTORS:
+            if cls.name != wanted:
+                continue
+            try:
+                executor = cls()
+                if executor.probe():
+                    return executor, ""
+                return None, f"本机未安装或无法使用指定的防火墙实现：{wanted}"
+            except Exception as exc:  # noqa: BLE001
+                return None, f"探测指定的防火墙实现 {wanted} 失败：{exc}"
+        return None, f"不支持的防火墙实现：{wanted}"
+    if chosen is None:
+        return None, "本机没有可用的防火墙（nftables/iptables/firewalld/ufw/Windows 防火墙）"
+    return chosen, ""
+
+
 def execute_command(command: dict[str, Any], chosen: Any) -> tuple[bool, dict[str, Any]]:
-    """执行一条指令，返回 (是否成功, 结果字典)。"""
+    """执行一条指令，返回 (是否成功, 结果字典)。
+
+    若指令 params 里带 provider（且非 auto），按指定实现执行；chosen 仅为默认执行器。
+    """
     action = str(command.get("action") or "")
     params = command.get("params") or {}
     ip = str(params.get("ip") or "").strip()
@@ -258,6 +285,11 @@ def execute_command(command: dict[str, Any], chosen: Any) -> tuple[bool, dict[st
         return False, {"ok": False, "error": f"不支持的动作：{action}"}
     if not ip:
         return False, {"ok": False, "error": "缺少 ip 参数"}
+    preferred = str(params.get("provider") or "").strip()
+    if preferred and preferred != "auto":
+        chosen, error = select_executor(preferred)
+        if chosen is None:
+            return False, {"ok": False, "ip": ip, "error": error}
     if chosen is None:
         return False, {"ok": False, "error": "本机没有可用的防火墙（nftables/iptables/firewalld/ufw/Windows 防火墙）"}
     if not _is_root():

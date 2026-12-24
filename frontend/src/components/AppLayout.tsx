@@ -101,7 +101,10 @@ const NAV_GROUPS: Array<{ title: string; adminOnly?: boolean; items: NavItem[] }
   },
   {
     title: '个人',
-    items: [{ key: '/my-ai', icon: <RobotOutlined />, label: '我的 AI 配置' }],
+    items: [
+      { key: '/my-ai', icon: <RobotOutlined />, label: '我的 AI 配置' },
+      { key: '/firewall', icon: <SafetyCertificateOutlined />, label: '我的主机防火墙' },
+    ],
   },
   {
     title: '配置',
@@ -134,6 +137,7 @@ const PAGE_TITLES: Record<string, string> = {
   '/admin': '系统设置',
   '/users': '用户与权限',
   '/my-ai': '我的 AI 配置',
+  '/firewall': '我的主机防火墙',
   '/screen': '态势大屏',
 };
 

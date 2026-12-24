@@ -62,6 +62,8 @@ const BAN_SECONDS_PRESETS = [
 interface FirewallFormValues {
   enabled: boolean;
   dry_run: boolean;
+  /** 防火墙实现：auto 由 Agent 自选；也可指定 nftables/iptables/firewalld/ufw/windows */
+  provider: string;
   min_severity: Severity;
   ban_seconds: number;
   max_active_bans: number;
@@ -69,6 +71,15 @@ interface FirewallFormValues {
   trigger_rules: string[];
   ignore_ips: string;
 }
+
+const PROVIDER_OPTIONS = [
+  { value: 'auto', label: '自动（由各主机 Agent 自选第一个可用实现）' },
+  { value: 'nftables', label: 'nftables' },
+  { value: 'iptables', label: 'iptables' },
+  { value: 'firewalld', label: 'firewalld' },
+  { value: 'ufw', label: 'ufw' },
+  { value: 'windows', label: 'Windows 防火墙（netsh）' },
+];
 
 /** 渲染防火墙联动设置卡片。 */
 export default function FirewallSettingsCard() {
@@ -98,6 +109,7 @@ export default function FirewallSettingsCard() {
       form.setFieldsValue({
         enabled: config.enabled,
         dry_run: config.dry_run,
+        provider: config.provider || 'auto',
         min_severity: config.min_severity,
         ban_seconds: config.ban_seconds,
         max_active_bans: config.max_active_bans,
@@ -147,6 +159,7 @@ export default function FirewallSettingsCard() {
       const result = await saveFirewall({
         enabled: values.enabled,
         dry_run: values.dry_run,
+        provider: values.provider || 'auto',
         min_severity: values.min_severity,
         ban_seconds: values.ban_seconds,
         max_active_bans: values.max_active_bans,
@@ -427,13 +440,22 @@ export default function FirewallSettingsCard() {
             </Form.Item>
           </Col>
           <Col xs={24} md={8}>
-            <Form.Item name="min_severity" label="触发的最低告警等级" extra="等级低于该值的告警不封禁">
-              <Select options={SEVERITY_OPTIONS} />
+            <Form.Item
+              name="provider"
+              label="防火墙实现"
+              extra="下发指令时告诉目标主机 Agent 用哪种实现执行；auto 由 Agent 自选第一个可用的"
+            >
+              <Select options={PROVIDER_OPTIONS} />
             </Form.Item>
           </Col>
         </Row>
 
         <Row gutter={16}>
+          <Col xs={24} md={8}>
+            <Form.Item name="min_severity" label="触发的最低告警等级" extra="等级低于该值的告警不封禁">
+              <Select options={SEVERITY_OPTIONS} />
+            </Form.Item>
+          </Col>
           <Col xs={24} md={8}>
             <Form.Item name="ban_seconds" label="封禁时长">
               <Select options={BAN_SECONDS_PRESETS} />
