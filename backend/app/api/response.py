@@ -7,7 +7,8 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 
-from app.api.utils import require_admin, require_api_token
+from app.api.utils import require_admin, require_api_token, require_operator
+from app.api.scope import require_host_access, visible_hosts
 from app.engine.response import ACTION_TYPES, TRIGGER_FIELDS, Playbook
 from app.models.schemas import PlaybookRunRequest, PlaybookSave
 from app.state import state
@@ -117,9 +118,9 @@ async def delete_playbook(playbook_id: str, operator: str = Depends(require_admi
 
 @router.post("/playbooks/{playbook_id}/run", summary="手动执行剧本")
 async def run_playbook(
-    playbook_id: str, payload: PlaybookRunRequest, operator: str = Depends(require_admin)
+    playbook_id: str, payload: PlaybookRunRequest, operator: str = Depends(require_operator)
 ) -> dict[str, Any]:
-    """对指定告警手动执行一次剧本（常用于演练与补救）。"""
+    """对指定告警手动执行一次剧本（常用于演练与补救）；operator 仅限自己负责主机的告警。"""
     engine = _engine()
     playbook = engine.get(playbook_id)
     if not playbook:
@@ -130,15 +131,21 @@ async def run_playbook(
     alert = await state.storage.get_doc(state.storage.alert_index, payload.alert_id)
     if not alert:
         raise HTTPException(status_code=404, detail="告警不存在")
+    require_host_access(operator, alert.get("host"))
     alert["id"] = payload.alert_id
     record = await engine.execute(playbook, alert, trigger_reason=f"手动执行（{operator}）")
     return record
 
 
 @router.get("/runs", summary="执行记录")
-async def list_runs(limit: int = Query(default=50, ge=1, le=200)) -> dict[str, Any]:
-    """最近的剧本执行记录（最新在前）。"""
+async def list_runs(
+    limit: int = Query(default=50, ge=1, le=200), operator: str = Depends(require_api_token)
+) -> dict[str, Any]:
+    """最近的剧本执行记录（最新在前）；非管理员只看自己负责主机的执行记录。"""
     items = _engine().recent_runs(limit)
+    hosts = visible_hosts(operator)
+    if hosts is not None:
+        items = [item for item in items if str(item.get("host") or "") in hosts]
     return {"total": len(items), "items": items}
 
 

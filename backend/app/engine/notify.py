@@ -86,6 +86,40 @@ class Notifier:
         self._last_sent: dict[tuple[str, str], datetime] = {}
         # 运行统计，便于在设置页显示「最近发了几条、失败几次」
         self.stats = {"sent": 0, "failed": 0, "skipped": 0, "last_error": None, "last_sent_at": None}
+        # 系统库（可选）：用于按「主机负责账号」把告警邮件额外发给负责人
+        self.system: Any = None
+
+    def set_system(self, system: Any) -> None:
+        """注入系统库，用于按主机归属解析负责人邮箱。"""
+        self.system = system
+
+    def _owner_emails(self, host: str | None) -> list[str]:
+        """返回某主机负责账号（启用且有邮箱）的邮箱列表。"""
+        if self.system is None or not host:
+            return []
+        try:
+            return list(self.system.email_for_host(host))
+        except Exception:  # noqa: BLE001 - 查询失败不影响正常通知
+            return []
+
+    @staticmethod
+    def _channel_for_alert(channel: dict[str, Any], owner_emails: list[str]) -> dict[str, Any]:
+        """邮件渠道附带主机负责人的邮箱（与渠道配置里的 mail_to 合并去重）。"""
+        if channel.get("type") != "email" or not owner_emails:
+            return channel
+        configured = [
+            addr.strip()
+            for addr in str(channel.get("mail_to") or "").split(",")
+            if addr.strip()
+        ]
+        seen: set[str] = set()
+        merged: list[str] = []
+        for addr in [*configured, *owner_emails]:
+            lowered = addr.lower()
+            if lowered not in seen:
+                seen.add(lowered)
+                merged.append(addr)
+        return {**channel, "mail_to": ", ".join(merged)}
 
     def update_config(self, config: NotifyConfig) -> None:
         """热更新配置（后台保存设置时调用）。"""
@@ -125,11 +159,13 @@ class Notifier:
             return 0
         subject, content = build_message(alert)
         sent = 0
+        owner_emails = self._owner_emails(str(alert.get("host") or ""))
         for channel in self.config.channels:
             if not channel.get("enabled", True):
                 continue
             try:
-                await send_to_channel(channel, subject, content, alert)
+                target = self._channel_for_alert(channel, owner_emails)
+                await send_to_channel(target, subject, content, alert)
                 sent += 1
             except Exception as exc:  # noqa: BLE001 - 单个渠道失败不影响其它渠道
                 self.stats["failed"] += 1

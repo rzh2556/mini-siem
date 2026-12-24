@@ -356,6 +356,8 @@ async def lifespan(app: FastAPI):
     ops_store = OperationsStore(asset_store.connection, asset_store.lock)
     ticket_store = TicketStore(asset_store.connection, asset_store.lock)
     notifier = Notifier(load_notify_config(system))
+    # 按主机负责账号路由告警邮件：通知器需要查「用户-主机」归属
+    notifier.set_system(system)
     # 响应编排：先注册动作处理器，再恢复已保存的剧本（无保存则装入内置默认剧本）
     responder = ResponseEngine()
     _register_response_actions(responder)

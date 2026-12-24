@@ -8,6 +8,7 @@ from typing import Any
 from fastapi import APIRouter, Depends, HTTPException
 
 from app.api.utils import require_admin, require_api_token
+from app.api.scope import visible_hosts
 from app.models.schemas import ComplianceRun
 from app.ops.compliance import BASELINES, baseline_by_key, collect_features, run_baselines
 from app.state import state
@@ -81,13 +82,15 @@ async def run_check(
 
 
 @router.get("/results", summary="合规检查结果")
-async def compliance_results(baseline: str | None = None) -> dict[str, Any]:
-    """返回最近一次检查的明细结果。"""
-    items = await asyncio.to_thread(_store().list_compliance, baseline)
+async def compliance_results(
+    baseline: str | None = None, operator: str = Depends(require_api_token)
+) -> dict[str, Any]:
+    """返回最近一次检查的明细结果（非管理员只看自己负责主机）。"""
+    items = await asyncio.to_thread(_store().list_compliance, baseline, visible_hosts(operator))
     return {"total": len(items), "items": items}
 
 
 @router.get("/stats", summary="合规统计")
-async def compliance_stats() -> dict[str, Any]:
-    """整体通过率与各检查项的通过情况。"""
-    return await asyncio.to_thread(_store().compliance_stats)
+async def compliance_stats(operator: str = Depends(require_api_token)) -> dict[str, Any]:
+    """整体通过率与各检查项的通过情况（按账号可见主机统计）。"""
+    return await asyncio.to_thread(_store().compliance_stats, visible_hosts(operator))

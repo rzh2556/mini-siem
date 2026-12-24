@@ -36,13 +36,23 @@ async def build_report(
     log_pattern: str,
     risk_params: Any = None,
     ops: Any = None,
+    hostnames: list[str] | None = None,
 ) -> dict[str, Any]:
-    """生成一份报表：覆盖指标、TOP 排行、风险与处置情况。"""
+    """生成一份报表：覆盖指标、TOP 排行、风险与处置情况。
+
+    hostnames 为 None 表示全量（管理员）；给列表时只统计这些主机（空列表 = 无数据）。
+    """
     from app.engine import risk as risk_model
 
     label, start, end = period_range(period)
     window = {"range": {"first_seen": {"gte": start.isoformat(), "lte": end.isoformat()}}}
     log_window = {"range": {"@timestamp": {"gte": start.isoformat(), "lte": end.isoformat()}}}
+    if hostnames is not None:
+        host_scope = {
+            "terms": {"host": list(hostnames) if hostnames else ["__no_visible_host__"]}
+        }
+        window = {"bool": {"filter": [window, host_scope]}}
+        log_window = {"bool": {"filter": [log_window, host_scope]}}
 
     alerts_resp, logs_resp = await asyncio.gather(
         search(
@@ -114,23 +124,59 @@ async def build_report(
     # 工单与漏洞属于可选的运营数据，未启用时不影响报表生成
     if ops is not None:
         try:
-            report["tickets"] = ops_tickets_summary()
+            report["tickets"] = ops_tickets_summary(hostnames)
         except Exception as exc:  # noqa: BLE001 - 报表缺一块不应整体失败
             logger.debug("报表汇总工单失败：%s", exc)
         try:
-            report["vulnerabilities"] = await asyncio.to_thread(ops.vuln_stats)
+            if hostnames is None:
+                report["vulnerabilities"] = await asyncio.to_thread(ops.vuln_stats)
+            else:
+                report["vulnerabilities"] = await asyncio.to_thread(ops.vuln_stats, hostnames)
         except Exception as exc:  # noqa: BLE001
             logger.debug("报表汇总漏洞失败：%s", exc)
     return report
 
 
-def ops_tickets_summary() -> dict[str, Any]:
-    """工单汇总（从全局状态取，避免在 build_report 里传参）。"""
+def _ticket_summary(tickets: list[dict[str, Any]]) -> dict[str, Any]:
+    """在已过滤的工单列表上汇总（供受限账号使用）。"""
+    statuses = ("open", "in_progress", "resolved", "closed")
+    by_status = {status: 0 for status in statuses}
+    by_assignee: dict[str, int] = {}
+    overdue = 0
+    now = _now_iso()
+    for ticket in tickets:
+        status = str(ticket.get("status") or "")
+        by_status[status] = by_status.get(status, 0) + 1
+        if status != "closed":
+            assignee = str(ticket.get("assignee") or "未指派")
+            by_assignee[assignee] = by_assignee.get(assignee, 0) + 1
+            deadline = ticket.get("sla_deadline")
+            if deadline and str(deadline) < now:
+                overdue += 1
+    return {
+        "total": len(tickets),
+        "by_status": by_status,
+        "overdue": overdue,
+        "by_assignee": by_assignee,
+    }
+
+
+def ops_tickets_summary(hostnames: list[str] | None = None) -> dict[str, Any]:
+    """工单汇总；给 hostnames 时只统计这些主机的工单。"""
     from app.state import state
 
     if state.tickets is None:
         return {}
-    return state.tickets.stats()
+    if hostnames is None:
+        return state.tickets.stats()
+    _total, items = state.tickets.list(page=1, size=200, hostnames=hostnames)
+    return _ticket_summary(items)
+
+
+def _now_iso() -> str:
+    from datetime import datetime, timezone
+
+    return datetime.now(timezone.utc).isoformat()
 
 
 def to_csv(report: dict[str, Any]) -> str:

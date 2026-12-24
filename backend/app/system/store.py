@@ -61,7 +61,8 @@ CREATE TABLE IF NOT EXISTS users (
     created_at    TEXT NOT NULL,
     role          TEXT NOT NULL DEFAULT 'admin',
     display_name  TEXT,
-    enabled       INTEGER NOT NULL DEFAULT 1
+    enabled       INTEGER NOT NULL DEFAULT 1,
+    email         TEXT
 );
 CREATE TABLE IF NOT EXISTS kv (
     key   TEXT PRIMARY KEY,
@@ -209,6 +210,7 @@ class SystemStore:
             ("role", "ALTER TABLE users ADD COLUMN role TEXT NOT NULL DEFAULT 'admin'"),
             ("display_name", "ALTER TABLE users ADD COLUMN display_name TEXT"),
             ("enabled", "ALTER TABLE users ADD COLUMN enabled INTEGER NOT NULL DEFAULT 1"),
+            ("email", "ALTER TABLE users ADD COLUMN email TEXT"),
         ):
             if name not in columns:
                 self._conn.execute(ddl)
@@ -323,7 +325,7 @@ class SystemStore:
         """
         with self._lock:
             row = self._conn.execute(
-                "SELECT username, password_hash, must_change, role, display_name, enabled "
+                "SELECT username, password_hash, must_change, role, display_name, enabled, email "
                 "FROM users WHERE username = ?",
                 (username,),
             ).fetchone()
@@ -339,13 +341,14 @@ class SystemStore:
             "must_change": bool(row["must_change"]),
             "role": row["role"] or "operator",
             "display_name": row["display_name"],
+            "email": row["email"],
         }
 
     def list_users(self) -> list[dict[str, Any]]:
         """列出全部账号（不含密码哈希），按创建时间排序。"""
         with self._lock:
             rows = self._conn.execute(
-                "SELECT username, role, display_name, enabled, must_change, created_at "
+                "SELECT username, role, display_name, enabled, must_change, created_at, email "
                 "FROM users ORDER BY created_at ASC"
             ).fetchall()
         return [dict(row) for row in rows]
@@ -354,7 +357,7 @@ class SystemStore:
         """读取单个账号信息（不含密码哈希）。"""
         with self._lock:
             row = self._conn.execute(
-                "SELECT username, role, display_name, enabled, must_change, created_at "
+                "SELECT username, role, display_name, enabled, must_change, created_at, email "
                 "FROM users WHERE username = ?",
                 (username,),
             ).fetchone()
@@ -368,6 +371,7 @@ class SystemStore:
         role: str = "operator",
         display_name: str | None = None,
         must_change: bool = True,
+        email: str | None = None,
     ) -> dict[str, Any]:
         """管理员创建新账号；返回账号信息。用户名重复时抛 ValueError。"""
         with self._lock:
@@ -376,8 +380,8 @@ class SystemStore:
             ).fetchone():
                 raise ValueError(f"账号 {username} 已存在")
             self._conn.execute(
-                "INSERT INTO users (username, password_hash, must_change, created_at, role, display_name, enabled) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                "INSERT INTO users (username, password_hash, must_change, created_at, role, display_name, enabled, email) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     username,
                     hash_password(password),
@@ -386,6 +390,7 @@ class SystemStore:
                     role,
                     display_name,
                     1,
+                    email,
                 ),
             )
             self._conn.commit()
@@ -399,8 +404,9 @@ class SystemStore:
         role: str | None = None,
         display_name: str | None = None,
         enabled: bool | None = None,
+        email: str | None = None,
     ) -> dict[str, Any] | None:
-        """更新账号角色 / 显示名 / 启用状态；返回更新后的账号，不存在返回 None。"""
+        """更新账号角色 / 显示名 / 启用状态 / 邮箱；返回更新后的账号，不存在返回 None。"""
         fields: dict[str, Any] = {}
         if role is not None:
             fields["role"] = role
@@ -408,6 +414,8 @@ class SystemStore:
             fields["display_name"] = display_name
         if enabled is not None:
             fields["enabled"] = 1 if enabled else 0
+        if email is not None:
+            fields["email"] = email
         if not fields:
             return self.get_user(username)
         assignments = ", ".join(f"{column} = ?" for column in fields)
@@ -933,6 +941,58 @@ class SystemStore:
                     "SELECT * FROM agent_commands ORDER BY issued_at DESC LIMIT ?", (limit,)
                 ).fetchall()
         return [self._command_view(row) for row in rows]
+
+    # ---------------- 资产责任人 ↔ 用户绑定 ----------------
+
+    def set_host_owner(self, hostname: str, owner: str | None) -> str | None:
+        """把某主机的责任人同步到「用户-主机」归属表。
+
+        `owner` 若是系统账号的用户名，则该主机归属转到该账号名下；
+        若是普通文本（非系统账号）或为空，则清除该主机的账号绑定（避免旧负责人仍可见/可处置）。
+        返回实际绑定的用户名（未绑定返回 None）。
+        """
+        host = str(hostname or "").strip()
+        if not host:
+            return None
+        name = str(owner or "").strip()
+        bound: str | None = None
+        if name:
+            with self._lock:
+                row = self._conn.execute(
+                    "SELECT username FROM users WHERE username = ?", (name,)
+                ).fetchone()
+            if row:
+                bound = row["username"]
+        with self._lock:
+            self._conn.execute("DELETE FROM user_hosts WHERE hostname = ?", (host,))
+            if bound:
+                self._conn.execute(
+                    "INSERT INTO user_hosts (username, hostname, created_at) VALUES (?, ?, ?)",
+                    (bound, host, datetime.now(timezone.utc).isoformat()),
+                )
+            self._conn.commit()
+        return bound
+
+    def host_owners(self) -> dict[str, str]:
+        """返回 hostname -> 绑定用户名 的映射（user_hosts 反查）。"""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT hostname, username FROM user_hosts ORDER BY hostname"
+            ).fetchall()
+        return {row["hostname"]: row["username"] for row in rows}
+
+    def email_for_host(self, hostname: str) -> list[str]:
+        """返回某主机负责账号（启用且配置了邮箱）的邮箱列表（用于按主机路由告警邮件）。"""
+        name = str(hostname or "").strip()
+        if not name:
+            return []
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT u.email FROM user_hosts h JOIN users u ON u.username = h.username "
+                "WHERE h.hostname = ? AND u.enabled = 1 AND IFNULL(u.email, '') != ''",
+                (name,),
+            ).fetchall()
+        return [str(row["email"]).strip() for row in rows if str(row["email"] or "").strip()]
 
     def get_settings_overrides(self) -> dict[str, Any]:
         """读取全部受管理的运行参数覆盖值（自动忽略白名单之外的脏数据）。"""

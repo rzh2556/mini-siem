@@ -4,10 +4,10 @@
  * 自动发现的资产通常只有主机名一个字段，所以这里把所有属性都做成可选，
  * 并给出「重要性」「类型」「状态」的快捷选项，避免手打。
  */
-import { useEffect } from 'react';
-import { Form, Input, InputNumber, Modal, Select, message } from 'antd';
-import { createAsset, updateAsset } from '../api/endpoints';
-import type { Asset, AssetCreatePayload, AssetUpdatePayload } from '../api/types';
+import { useEffect, useState } from 'react';
+import { AutoComplete, Form, Input, InputNumber, Modal, Select, message } from 'antd';
+import { createAsset, fetchUsers, updateAsset } from '../api/endpoints';
+import type { AdminUserInfo, Asset, AssetCreatePayload, AssetUpdatePayload } from '../api/types';
 import { ASSET_TYPE_OPTIONS, ASSET_STATUS_OPTIONS } from '../api/constants';
 
 /** 弹窗属性 */
@@ -25,7 +25,16 @@ type FormValues = Partial<AssetCreatePayload> & { hostname: string };
 /** 渲染资产编辑弹窗。 */
 export default function AssetEditModal({ open, initial, onClose, onSaved }: AssetEditModalProps) {
   const [form] = Form.useForm<FormValues>();
+  const [users, setUsers] = useState<AdminUserInfo[]>([]);
   const isEdit = Boolean(initial);
+
+  // 责任人下拉：从系统账号里选（选中用户名后自动绑定该主机的可见范围），也允许手填普通文本
+  useEffect(() => {
+    if (!open) return;
+    fetchUsers()
+      .then((data) => setUsers(data.items))
+      .catch(() => undefined);
+  }, [open]);
 
   // 每次打开时重置表单：编辑用现有值，新建用默认值
   useEffect(() => {
@@ -120,8 +129,27 @@ export default function AssetEditModal({ open, initial, onClose, onSaved }: Asse
           <InputNumber min={1} max={5} style={{ width: '100%' }} />
         </Form.Item>
 
-        <Form.Item name="owner" label="责任人">
-          <Input placeholder="如 张三" maxLength={128} />
+        <Form.Item
+          name="owner"
+          label="责任人"
+          extra="可从系统账号选择（选中后该主机会自动绑定到该账号的负责主机范围）；也可以手填姓名"
+        >
+          <AutoComplete
+            placeholder="选择系统账号，或如 张三"
+            allowClear
+            maxLength={128}
+            options={[
+              ...users.map((u) => ({
+                value: u.username,
+                label: `${u.display_name || u.username}（${u.username} · ${u.role}` +
+                  `）`,
+              })),
+            ]}
+            filterOption={(input, option) =>
+              String(option?.label ?? '').toLowerCase().includes(input.toLowerCase()) ||
+              String(option?.value ?? '').toLowerCase().includes(input.toLowerCase())
+            }
+          />
         </Form.Item>
 
         <Form.Item name="department" label="所属部门">

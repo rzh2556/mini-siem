@@ -131,14 +131,21 @@ class OperationsStore:
         severity: str | None = None,
         hostname: str | None = None,
         keyword: str | None = None,
+        hostnames: list[str] | None = None,
     ) -> tuple[int, list[dict[str, Any]]]:
-        """分页查询漏洞。"""
+        """分页查询漏洞；hostnames 非 None 时只返回这些主机（空列表表示无可见数据）。"""
         clauses: list[str] = []
         params: list[Any] = []
         for column, value in (("status", status), ("severity", severity), ("hostname", hostname)):
             if value:
                 clauses.append(f"{column} = ?")
                 params.append(value)
+        if hostnames is not None:
+            if not hostnames:
+                clauses.append("1=0")
+            else:
+                clauses.append(f"hostname IN ({','.join('?' * len(hostnames))})")
+                params.extend(hostnames)
         if keyword:
             pattern = f"%{keyword.strip()}%"
             clauses.append("(title LIKE ? OR IFNULL(cve_id, '') LIKE ? OR IFNULL(hostname, '') LIKE ?)")
@@ -198,38 +205,56 @@ class OperationsStore:
             self._conn.commit()
         return cursor.rowcount > 0
 
-    def vuln_stats(self) -> dict[str, Any]:
-        """漏洞统计：状态 / 严重性 / 主机分布与逾期未修数量。"""
+    def vuln_stats(self, hostnames: list[str] | None = None) -> dict[str, Any]:
+        """漏洞统计：状态 / 严重性 / 主机分布与逾期未修数量。
+
+        hostnames 非 None 时只统计这些主机（空列表表示无可见数据）。
+        """
+        scope_sql = ""
+        scope_params: list[Any] = []
+        if hostnames is not None:
+            if not hostnames:
+                scope_sql = " AND 1=0"
+            else:
+                scope_sql = f" AND hostname IN ({','.join('?' * len(hostnames))})"
+                scope_params = list(hostnames)
         with self._lock:
             by_status = {
                 row["status"]: int(row["c"])
                 for row in self._conn.execute(
-                    "SELECT status, COUNT(*) c FROM vulnerabilities GROUP BY status"
+                    "SELECT status, COUNT(*) c FROM vulnerabilities WHERE 1=1" + scope_sql + " GROUP BY status",
+                    scope_params,
                 )
             }
             by_severity = {
                 row["severity"]: int(row["c"])
                 for row in self._conn.execute(
-                    "SELECT severity, COUNT(*) c FROM vulnerabilities GROUP BY severity"
+                    "SELECT severity, COUNT(*) c FROM vulnerabilities WHERE 1=1" + scope_sql + " GROUP BY severity",
+                    scope_params,
                 )
             }
             by_host = [
                 {"hostname": row["k"] or "未指定", "count": int(row["c"])}
                 for row in self._conn.execute(
                     "SELECT hostname k, COUNT(*) c FROM vulnerabilities "
-                    "WHERE status NOT IN ('verified','ignored') "
-                    "GROUP BY hostname ORDER BY c DESC LIMIT 20"
+                    "WHERE status NOT IN ('verified','ignored')" + scope_sql +
+                    " GROUP BY hostname ORDER BY c DESC LIMIT 20",
+                    scope_params,
                 )
             ]
-            total = int(self._conn.execute("SELECT COUNT(*) FROM vulnerabilities").fetchone()[0])
+            total = int(
+                self._conn.execute(
+                    "SELECT COUNT(*) FROM vulnerabilities WHERE 1=1" + scope_sql, scope_params
+                ).fetchone()[0]
+            )
             # 逾期未修：高危以上、发现超过 30 天仍未修复
             overdue_days = 30
             cutoff = (datetime.now(timezone.utc) - timedelta(days=overdue_days)).isoformat()
             overdue = int(
                 self._conn.execute(
                     "SELECT COUNT(*) FROM vulnerabilities WHERE status NOT IN ('fixed','verified','ignored') "
-                    "AND severity IN ('critical','high') AND discovered_at < ?",
-                    (cutoff,),
+                    "AND severity IN ('critical','high') AND discovered_at < ?" + scope_sql,
+                    [cutoff, *scope_params],
                 ).fetchone()[0]
             )
         return {
@@ -268,25 +293,43 @@ class OperationsStore:
             self._conn.commit()
         return len(results)
 
-    def list_compliance(self, baseline: str | None = None) -> list[dict[str, Any]]:
-        """列出合规检查结果。"""
-        with self._lock:
-            if baseline:
-                rows = self._conn.execute(
-                    "SELECT * FROM compliance_checks WHERE baseline = ? ORDER BY item_id, hostname",
-                    (baseline,),
-                ).fetchall()
+    def list_compliance(
+        self, baseline: str | None = None, hostnames: list[str] | None = None
+    ) -> list[dict[str, Any]]:
+        """列出合规检查结果；hostnames 非 None 时只返回这些主机（空列表表示无可见数据）。"""
+        clauses: list[str] = []
+        params: list[Any] = []
+        if baseline:
+            clauses.append("baseline = ?")
+            params.append(baseline)
+        if hostnames is not None:
+            if not hostnames:
+                clauses.append("1=0")
             else:
-                rows = self._conn.execute(
-                    "SELECT * FROM compliance_checks ORDER BY baseline, item_id, hostname"
-                ).fetchall()
-        return [dict(row) for row in rows]
-
-    def compliance_stats(self) -> dict[str, Any]:
-        """合规统计：整体通过率与各基线、各检查项的通过情况。"""
+                clauses.append(f"hostname IN ({','.join('?' * len(hostnames))})")
+                params.extend(hostnames)
+        where = " AND ".join(clauses) if clauses else "1=1"
         with self._lock:
             rows = self._conn.execute(
-                "SELECT baseline, item_id, title, status FROM compliance_checks"
+                f"SELECT * FROM compliance_checks WHERE {where} ORDER BY baseline, item_id, hostname",
+                params,
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def compliance_stats(self, hostnames: list[str] | None = None) -> dict[str, Any]:
+        """合规统计：整体通过率与各基线、各检查项的通过情况（可按主机范围过滤）。"""
+        scope_sql = ""
+        scope_params: list[Any] = []
+        if hostnames is not None:
+            if not hostnames:
+                scope_sql = " WHERE 1=0"
+            else:
+                scope_sql = f" WHERE hostname IN ({','.join('?' * len(hostnames))})"
+                scope_params = list(hostnames)
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT baseline, item_id, title, status FROM compliance_checks" + scope_sql,
+                scope_params,
             ).fetchall()
         total = len(rows)
         passed = sum(1 for row in rows if row["status"] == "pass")

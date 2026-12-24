@@ -57,6 +57,7 @@ interface UserFormValues {
   password?: string;
   role: UserRole;
   display_name?: string;
+  email?: string;
   enabled?: boolean;
   must_change_password?: boolean;
   hosts?: string[];
@@ -74,6 +75,7 @@ export default function UserManagement() {
     username: '',
     role: 'operator',
     display_name: '',
+    email: '',
     password: '',
     enabled: true,
     must_change_password: true,
@@ -116,6 +118,7 @@ export default function UserManagement() {
       password: '',
       role: 'operator',
       display_name: '',
+      email: '',
       enabled: true,
       must_change_password: true,
       hosts: [],
@@ -131,6 +134,7 @@ export default function UserManagement() {
       password: '',
       role: user.role,
       display_name: user.display_name ?? '',
+      email: user.email ?? '',
       enabled: user.enabled,
       must_change_password: user.must_change_password,
       hosts: user.hosts ?? [],
@@ -159,6 +163,7 @@ export default function UserManagement() {
         await updateAdminUser(editing.username, {
           role: form.role,
           display_name: form.display_name || null,
+          email: (form.email || '').trim() || null,
           enabled: form.enabled,
           hosts: form.hosts ?? [],
           ...(form.password ? { password: form.password } : {}),
@@ -170,6 +175,7 @@ export default function UserManagement() {
           password: form.password as string,
           role: form.role,
           display_name: form.display_name || null,
+          email: (form.email || '').trim() || null,
           must_change_password: Boolean(form.must_change_password),
           hosts: form.hosts ?? [],
         });
@@ -397,6 +403,23 @@ export default function UserManagement() {
               maxLength={64}
               onChange={(event) => setForm({ ...form, display_name: event.target.value })}
             />
+          </div>
+          <div>
+            <Typography.Text>邮箱（接收负责主机的告警邮件）</Typography.Text>
+            <input
+              className="ant-input ant-input-outlined"
+              type="email"
+              style={{ width: '100%', marginTop: 4 }}
+              value={form.email || ''}
+              placeholder="可选，如 zhangsan@example.com"
+              maxLength={128}
+              onChange={(event) => setForm({ ...form, email: event.target.value })}
+            />
+            <div style={{ marginTop: 4 }}>
+              <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                告警邮件渠道会额外抄送该主机负责账号的邮箱（与渠道里配置的收件人合并）。
+              </Typography.Text>
+            </div>
           </div>
           {form.role !== 'admin' ? (
             <div>

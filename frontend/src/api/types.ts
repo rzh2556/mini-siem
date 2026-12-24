@@ -365,6 +365,8 @@ export interface AdminUserInfo {
   username: string;
   role: UserRole;
   display_name?: string | null;
+  /** 邮箱：负责主机的告警邮件会发给该账号 */
+  email?: string | null;
   enabled: boolean;
   must_change_password: boolean;
   created_at: string;
@@ -377,6 +379,7 @@ export interface UserCreatePayload {
   password: string;
   role: UserRole;
   display_name?: string | null;
+  email?: string | null;
   must_change_password?: boolean;
   hosts?: string[];
 }
@@ -385,6 +388,7 @@ export interface UserCreatePayload {
 export interface UserUpdatePayload {
   role?: UserRole;
   display_name?: string | null;
+  email?: string | null;
   enabled?: boolean;
   password?: string;
   hosts?: string[];

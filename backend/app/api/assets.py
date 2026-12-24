@@ -292,6 +292,20 @@ async def asset_trend(
 # ---------------- 写操作 ----------------
 
 
+def _sync_host_owner(hostname: str | None, owner: str | None) -> None:
+    """资产责任人若是系统账号用户名，则把该主机绑定到该账号的可见范围。
+
+    由资产 owner 作为单一事实源：换责任人时旧账号的绑定会被移除；
+    owner 为普通文本或为空时清除该主机的账号绑定。
+    """
+    if state.system is None or not hostname:
+        return
+    try:
+        state.system.set_host_owner(hostname, owner)
+    except Exception as exc:  # noqa: BLE001 - 绑定失败不应让资产保存失败
+        logger.warning("同步资产责任人绑定失败 %s: %s", hostname, exc)
+
+
 @router.post("", response_model=Asset, status_code=201, summary="新建资产")
 async def create_asset(
     payload: AssetCreate, operator: str = Depends(require_admin)
@@ -306,6 +320,7 @@ async def create_asset(
     if discovery:
         # 标记为已知，避免下一批日志又触发一次「自动发现」
         discovery.refresh_hostname(asset["hostname"])
+    _sync_host_owner(asset.get("hostname"), asset.get("owner"))
     logger.info("管理员 %s 新建资产 %s", operator, asset["hostname"])
     return asset
 
@@ -323,6 +338,8 @@ async def update_asset(
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
     if not asset:
         raise HTTPException(status_code=404, detail="资产不存在")
+    if "owner" in changes or "hostname" in changes:
+        _sync_host_owner(asset.get("hostname"), asset.get("owner"))
     logger.info("管理员 %s 更新资产 %s：%s", operator, asset["hostname"], ", ".join(changes))
     return asset
 
@@ -336,6 +353,11 @@ async def bulk_update_assets(
     if not changes:
         raise HTTPException(status_code=400, detail="未提供任何要设置的字段")
     updated = await _run(_store().bulk_update, payload.ids, changes)
+    if "owner" in changes:
+        for asset_id in payload.ids:
+            asset = await _run(_store().get, asset_id)
+            if asset:
+                _sync_host_owner(asset.get("hostname"), asset.get("owner"))
     logger.info("管理员 %s 批量标注 %s 个资产：%s", operator, updated, ", ".join(changes))
     return {"updated": updated}
 
