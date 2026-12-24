@@ -510,9 +510,11 @@ class FirewallConfigUpdate(BaseModel):
 
 
 class FirewallBanRequest(BaseModel):
-    """手动封禁入参。"""
+    """手动封禁入参（C/S 拆分后由目标主机的 Agent 执行）。"""
 
     ip: str = Field(min_length=1, max_length=64)
+    # 执行封禁的主机（该主机上需有注册的 Agent）；服务端不再执行本机防火墙
+    hostname: str | None = Field(default=None, max_length=255)
     seconds: int | None = Field(default=None, ge=60, le=2_592_000)
     reason: str = Field(default="", max_length=200)
 

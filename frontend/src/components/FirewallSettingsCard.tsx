@@ -1,8 +1,13 @@
 /**
- * 防火墙联动设置卡片：本机防火墙探测、封禁策略与封禁记录管理。
+ * 防火墙联动设置卡片（C/S 拆分后）。
  *
- * 作用范围仅限「实时采集（Agent 上报）」产生的新告警；
- * 网页/API 上传的历史日志只入库与告警，不会触发封禁。
+ * 服务端不再执行任何本机防火墙命令：被封禁 IP 的真正执行者是**目标主机上的 Agent**（在
+ * 被监控主机本机运行 nftables / iptables / firewalld / ufw / Windows 防火墙）。
+ * 因此这里展示：
+ * - 已注册 Agent（在线状态、版本、本机可用防火墙、是否具备 root/管理员权限）；
+ * - 自动封禁策略（触发等级、时长、规则范围、上限、忽略 IP）；
+ * - 手动封禁：必须先选择执行封禁的主机（该主机需有在线 Agent）；
+ * - 生效中的封禁记录（按主机归属，解包也要指定主机）。
  */
 import { useCallback, useEffect, useState } from 'react';
 import {
@@ -21,42 +26,29 @@ import {
   Switch,
   Table,
   Tag,
-  Tooltip,
   Typography,
   message,
 } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
-import {
-  ApiOutlined,
-  SafetyCertificateOutlined,
-  ThunderboltOutlined,
-} from '@ant-design/icons';
+import { ApiOutlined, SafetyCertificateOutlined, ThunderboltOutlined } from '@ant-design/icons';
 import { SEVERITY_OPTIONS } from '../api/constants';
 import {
   banIp,
-  detectFirewall,
+  fetchAgentCommands,
   fetchFirewall,
   fetchRules,
   saveFirewall,
   unbanIp,
 } from '../api/endpoints';
 import type {
+  AgentCommandInfo,
+  AgentInfo,
   FirewallBanRow,
   FirewallConfig,
-  FirewallProviderInfo,
   FirewallResponse,
   Rule,
   Severity,
 } from '../api/types';
-
-const PROVIDER_OPTIONS = [
-  { value: 'auto', label: '自动选择（推荐）' },
-  { value: 'firewalld', label: 'firewalld' },
-  { value: 'ufw', label: 'ufw' },
-  { value: 'nft', label: 'nftables' },
-  { value: 'iptables', label: 'iptables' },
-  { value: 'windows', label: 'Windows 防火墙' },
-];
 
 const BAN_SECONDS_PRESETS = [
   { value: 600, label: '10 分钟' },
@@ -70,7 +62,6 @@ const BAN_SECONDS_PRESETS = [
 interface FirewallFormValues {
   enabled: boolean;
   dry_run: boolean;
-  provider: string;
   min_severity: Severity;
   ban_seconds: number;
   max_active_bans: number;
@@ -83,11 +74,11 @@ interface FirewallFormValues {
 export default function FirewallSettingsCard() {
   const [form] = Form.useForm<FirewallFormValues>();
   const [status, setStatus] = useState<FirewallResponse | null>(null);
-  const [providers, setProviders] = useState<FirewallProviderInfo[]>([]);
   const [rules, setRules] = useState<Rule[]>([]);
+  const [commands, setCommands] = useState<AgentCommandInfo[]>([]);
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
-  const [detecting, setDetecting] = useState(false);
+  const [manualHost, setManualHost] = useState<string | undefined>();
   const [manualIp, setManualIp] = useState('');
   const [manualSeconds, setManualSeconds] = useState<number>(3600);
   const [manualReason, setManualReason] = useState('手动封禁');
@@ -97,18 +88,16 @@ export default function FirewallSettingsCard() {
   const enabled = Form.useWatch('enabled', form) ?? false;
   const dryRun = Form.useWatch('dry_run', form) ?? true;
 
-  /** 拉取防火墙状态、探测结果与封禁记录 */
+  /** 拉取防火墙状态（Agent 列表、封禁记录）与指令记录 */
   const load = useCallback(async () => {
     setLoading(true);
     try {
       const data = await fetchFirewall();
       setStatus(data);
-      setProviders(data.providers);
       const config: FirewallConfig = data.config;
       form.setFieldsValue({
         enabled: config.enabled,
         dry_run: config.dry_run,
-        provider: config.provider,
         min_severity: config.min_severity,
         ban_seconds: config.ban_seconds,
         max_active_bans: config.max_active_bans,
@@ -116,6 +105,8 @@ export default function FirewallSettingsCard() {
         trigger_rules: config.trigger_rules,
         ignore_ips: config.ignore_ips,
       });
+      const cmds = await fetchAgentCommands(undefined, 20);
+      setCommands(cmds.items);
     } catch {
       // 错误提示由 axios 拦截器统一处理
     } finally {
@@ -144,7 +135,6 @@ export default function FirewallSettingsCard() {
 
   /** 保存封禁策略 */
   const handleSave = async () => {
-    // 校验失败是 reject 而非业务错误，单独接住并给提示，避免 unhandled rejection
     let values: FirewallFormValues;
     try {
       values = await form.validateFields();
@@ -157,7 +147,6 @@ export default function FirewallSettingsCard() {
       const result = await saveFirewall({
         enabled: values.enabled,
         dry_run: values.dry_run,
-        provider: values.provider,
         min_severity: values.min_severity,
         ban_seconds: values.ban_seconds,
         max_active_bans: values.max_active_bans,
@@ -174,24 +163,13 @@ export default function FirewallSettingsCard() {
     }
   };
 
-  /** 重新探测本机防火墙 */
-  const handleDetect = async () => {
-    setDetecting(true);
-    try {
-      const result = await detectFirewall();
-      setProviders(result.providers);
-      message.info(result.message);
-      await load();
-    } catch {
-      // 错误提示由 axios 拦截器统一处理
-    } finally {
-      setDetecting(false);
-    }
-  };
-
-  /** 手动封禁 */
+  /** 手动封禁：必须指定执行主机（该主机需有在线 Agent） */
   const handleBan = async () => {
     const ip = manualIp.trim();
+    if (!manualHost) {
+      message.warning('请先选择执行封禁的主机（Agent 所在主机）');
+      return;
+    }
     if (!ip) {
       message.warning('请填写要封禁的 IP');
       return;
@@ -200,6 +178,7 @@ export default function FirewallSettingsCard() {
     try {
       const result = await banIp({
         ip,
+        hostname: manualHost,
         seconds: manualSeconds,
         reason: manualReason.trim() || '手动封禁',
       });
@@ -213,11 +192,15 @@ export default function FirewallSettingsCard() {
     }
   };
 
-  /** 解封 */
-  const handleUnban = async (ip: string) => {
-    setUnbanning(ip);
+  /** 解封：按主机维度下发解封指令 */
+  const handleUnban = async (record: FirewallBanRow) => {
+    if (!record.hostname) {
+      message.warning('该封禁记录没有归属主机（旧版本遗留），无法下发解封');
+      return;
+    }
+    setUnbanning(record.ip);
     try {
-      const result = await unbanIp(ip);
+      const result = await unbanIp(record.ip, record.hostname);
       message.success(result.message);
       await load();
     } catch {
@@ -227,10 +210,55 @@ export default function FirewallSettingsCard() {
     }
   };
 
-  const availableProviders = providers.filter((item) => item.available);
+  const agents: AgentInfo[] = status?.agents ?? [];
   const activeBans = status?.bans ?? [];
+  const readyAgents = agents.filter((item) => item.online && item.firewalls?.length);
+  const hostOptions = readyAgents.map((item) => ({
+    value: item.hostname,
+    label: `${item.hostname}（${item.firewalls.join('/')}${item.privileged ? '' : '，无权限'}）`,
+  }));
+
+  const agentColumns: ColumnsType<AgentInfo> = [
+    {
+      title: '主机',
+      dataIndex: 'hostname',
+      render: (value: string) => <Typography.Text strong>{value}</Typography.Text>,
+    },
+    {
+      title: '在线',
+      dataIndex: 'online',
+      width: 80,
+      render: (value: boolean) => <Tag color={value ? 'green' : 'default'}>{value ? '在线' : '离线'}</Tag>,
+    },
+    {
+      title: '可用防火墙',
+      dataIndex: 'firewalls',
+      render: (value: string[]) =>
+        value && value.length ? value.map((v) => <Tag key={v}>{v}</Tag>) : <Tag>未探测到</Tag>,
+    },
+    {
+      title: '权限',
+      dataIndex: 'privileged',
+      width: 90,
+      render: (value: boolean) =>
+        value ? <Tag color="green">root/管理员</Tag> : <Tag color="orange">无权限</Tag>,
+    },
+    { title: '版本', dataIndex: 'version', width: 90, render: (v: string) => v || '-' },
+    {
+      title: '最后心跳',
+      dataIndex: 'last_seen',
+      width: 180,
+      render: (v: string) => (v ? v.replace('T', ' ').slice(0, 19) : '-'),
+    },
+  ];
 
   const columns: ColumnsType<FirewallBanRow> = [
+    {
+      title: '主机',
+      dataIndex: 'hostname',
+      width: 130,
+      render: (value?: string) => value || <Tag>旧本机</Tag>,
+    },
     {
       title: 'IP',
       dataIndex: 'ip',
@@ -241,16 +269,15 @@ export default function FirewallSettingsCard() {
       title: '来源',
       dataIndex: 'operator',
       width: 90,
-      render: (value: string) =>
+      render: (value?: string) =>
         value === 'auto' ? <Tag color="volcano">自动</Tag> : <Tag color="blue">手动</Tag>,
     },
-    { title: '规则', dataIndex: 'rule_id', width: 170, render: (v: string | null) => v || '-' },
     { title: '原因', dataIndex: 'reason', ellipsis: true },
     {
       title: '到期',
       dataIndex: 'expires_at_text',
       width: 170,
-      render: (value: string, record) =>
+      render: (value: string | undefined, record) =>
         record.dry_run ? <Tag>演练</Tag> : <span>{value || '永久'}</span>,
     },
     {
@@ -259,16 +286,73 @@ export default function FirewallSettingsCard() {
       width: 90,
       render: (_: unknown, record) => (
         <Popconfirm
-          title={`确认解封 ${record.ip}？`}
-          onConfirm={() => handleUnban(record.ip)}
+          title={`确认解封 ${record.ip}${record.hostname ? `（主机 ${record.hostname}）` : ''}？`}
+          onConfirm={() => handleUnban(record)}
           okText="解封"
           cancelText="取消"
+          disabled={!record.hostname}
         >
-          <Button type="link" size="small" danger loading={unbanning === record.ip}>
+          <Button
+            type="link"
+            size="small"
+            danger
+            disabled={!record.hostname}
+            loading={unbanning === record.ip}
+          >
             解封
           </Button>
         </Popconfirm>
       ),
+    },
+  ];
+
+  const commandColumns: ColumnsType<AgentCommandInfo> = [
+    { title: '主机', dataIndex: 'hostname', width: 140 },
+    {
+      title: '动作',
+      dataIndex: 'action',
+      width: 130,
+      render: (v: string) =>
+        v === 'firewall_ban' ? <Tag color="red">封禁</Tag> : <Tag color="green">解封</Tag>,
+    },
+    {
+      title: 'IP',
+      dataIndex: 'params',
+      width: 140,
+      render: (params: Record<string, unknown>) => String(params?.ip ?? '-'),
+    },
+    {
+      title: '状态',
+      dataIndex: 'status',
+      width: 100,
+      render: (v: string) => {
+        const map: Record<string, { color: string; text: string }> = {
+          pending: { color: 'default', text: '待领取' },
+          delivered: { color: 'processing', text: '已下发' },
+          done: { color: 'green', text: '成功' },
+          failed: { color: 'red', text: '失败' },
+        };
+        const item = map[v] ?? { color: 'default', text: v };
+        return <Tag color={item.color}>{item.text}</Tag>;
+      },
+    },
+    {
+      title: '结果',
+      dataIndex: 'result',
+      ellipsis: true,
+      render: (result?: Record<string, unknown> | null) => {
+        if (!result) return '-';
+        const text = result.ok
+          ? `${result.provider ?? ''} 执行成功`.trim()
+          : String(result.error ?? '执行失败');
+        return <Typography.Text type={result.ok ? undefined : 'danger'}>{text}</Typography.Text>;
+      },
+    },
+    {
+      title: '签发时间',
+      dataIndex: 'issued_at',
+      width: 170,
+      render: (v: string) => (v ? v.replace('T', ' ').slice(0, 19) : '-'),
     },
   ];
 
@@ -278,7 +362,7 @@ export default function FirewallSettingsCard() {
       title={
         <Space>
           <SafetyCertificateOutlined />
-          防火墙封禁
+          防火墙封禁（由主机 Agent 执行）
           {status ? (
             <Tag color={enabled ? (dryRun ? 'gold' : 'red') : 'default'}>
               {enabled ? (dryRun ? '演练中' : '已启用') : '已关闭'}
@@ -287,8 +371,8 @@ export default function FirewallSettingsCard() {
         </Space>
       }
       extra={
-        <Button icon={<ApiOutlined />} loading={detecting} onClick={handleDetect} size="small">
-          重新探测
+        <Button icon={<ApiOutlined />} onClick={load} size="small" loading={loading}>
+          刷新
         </Button>
       }
       loading={loading && !status}
@@ -296,90 +380,39 @@ export default function FirewallSettingsCard() {
       <Alert
         type="info"
         showIcon
-        message="只对实时采集生效"
-        description="仅 Agent 实时上报产生的新告警会触发封禁；网页或 API 上传的历史日志只入库与告警，不会封禁任何 IP。默认关闭且为演练模式，确认策略无误后再关闭演练。"
+        message="封禁在主机本机执行，服务端只下发指令"
+        description="跨主机封禁由目标主机上的 Agent（跑在该主机的 nftables / iptables / firewalld / ufw / Windows 防火墙）执行；服务端不再执行本机防火墙，也不会再出现“只能封服务器自己”的局限。只对实时采集产生的新告警触发自动封禁。"
         style={{ marginBottom: 16 }}
       />
 
-      <Alert
-        type={availableProviders.length > 0 ? 'success' : 'warning'}
-        showIcon
+      <Card
+        type="inner"
+        title={`已注册的 Agent（${agents.length}）`}
+        size="small"
         style={{ marginBottom: 16 }}
-        message={
-          availableProviders.length > 0
-            ? `已探测到本机防火墙：${availableProviders.map((item) => item.label).join('、')}`
-            : '未探测到可用的防火墙'
-        }
-        description={
-          <div>
-            <div>
-              {availableProviders.length > 0
-                ? `当前生效实现：${status?.provider_label || '自动'}；生效中的封禁 ${status?.active_count ?? 0} 条，累计自动封禁 ${status?.auto_bans_total ?? 0} 次。`
-                : '探测方式是用后端进程的身份执行一条只读命令；下表是每个实现的具体检查结果。'}
-            </div>
-            <div style={{ marginTop: 6, fontSize: 12 }}>
-              运行身份：
-              <Typography.Text code>{status?.process_user ?? '-'}</Typography.Text>
-              {status
-                ? status.is_root
-                  ? '（root / 管理员，可直接操作防火墙）'
-                  : '（非 root：nftables / iptables 需要 CAP_NET_ADMIN，firewalld / ufw 需要 root）'
-                : null}
-              {status?.platform ? (
-                <Typography.Text type="secondary"> · {status.platform}</Typography.Text>
-              ) : null}
-            </div>
-            {status?.blocked_supported ? (
-              <div style={{ marginTop: 6, fontSize: 12 }}>
-                封禁规则累计丢弃{' '}
-                <Typography.Text strong>{status.blocked_packets}</Typography.Text> 个数据包
-                （{(status.blocked_bytes / 1024).toFixed(1)} KB）。数字不涨说明没有命中任何封禁
-                IP——先确认要封的 IP 和实际访问来源一致。
-              </div>
-            ) : null}
-            <div style={{ marginTop: 8 }}>
-              {providers.map((item) => (
-                <div key={item.name} style={{ fontSize: 12, lineHeight: '22px' }}>
-                  <Tag
-                    color={item.available ? 'green' : item.installed ? 'orange' : 'default'}
-                    style={{ marginInlineEnd: 6 }}
-                  >
-                    {item.available ? '可用' : item.installed ? '装了但没权限' : '未安装'}
-                  </Tag>
-                  <Typography.Text strong>{item.label}</Typography.Text>
-                  <Typography.Text type="secondary">：{item.note}</Typography.Text>
-                  {item.probe ? (
-                    <Typography.Text type="secondary">
-                      {' '}
-                      （自检命令 <Typography.Text code>{item.probe}</Typography.Text>）
-                    </Typography.Text>
-                  ) : null}
-                </div>
-              ))}
-            </div>
-          </div>
-        }
-      />
-
-      {status?.last_error ? (
-        <Alert
-          type="error"
-          showIcon
-          style={{ marginBottom: 16 }}
-          message="最近一次封禁失败"
-          description={status.last_error}
+      >
+        <Table<AgentInfo>
+          rowKey="agent_id"
+          size="small"
+          loading={loading && !status}
+          columns={agentColumns}
+          dataSource={agents}
+          pagination={false}
+          locale={{ emptyText: <Empty description="还没有 Agent 注册：请在被监控主机启动新版 Agent" /> }}
+          scroll={{ x: 800 }}
         />
-      ) : null}
+        <div style={{ marginTop: 8, fontSize: 12 }}>
+          <Typography.Text type="secondary">
+            在线且有防火墙能力的 Agent：{readyAgents.length} 台。Agent 以 root / 管理员运行时才能执行封禁；
+            没有权限或未探测到防火墙时，封禁指令会回报失败。
+          </Typography.Text>
+        </div>
+      </Card>
 
       <Form form={form} layout="vertical" initialValues={{ dry_run: true, min_severity: 'high' }}>
         <Row gutter={16}>
           <Col xs={24} md={8}>
-            <Form.Item
-              name="enabled"
-              label="自动封禁"
-              valuePropName="checked"
-              extra="关闭时不会封禁任何 IP"
-            >
+            <Form.Item name="enabled" label="自动封禁" valuePropName="checked" extra="关闭时不会封禁任何 IP">
               <Switch checkedChildren="开" unCheckedChildren="关" />
             </Form.Item>
           </Col>
@@ -388,39 +421,26 @@ export default function FirewallSettingsCard() {
               name="dry_run"
               label="演练模式"
               valuePropName="checked"
-              extra="只记录不真正下发命令"
+              extra="只记录不向 Agent 下发指令"
             >
               <Switch checkedChildren="演练" unCheckedChildren="真实下发" />
             </Form.Item>
           </Col>
           <Col xs={24} md={8}>
-            <Form.Item name="provider" label="防火墙实现">
-              <Select options={PROVIDER_OPTIONS} />
+            <Form.Item name="min_severity" label="触发的最低告警等级" extra="等级低于该值的告警不封禁">
+              <Select options={SEVERITY_OPTIONS} />
             </Form.Item>
           </Col>
         </Row>
 
         <Row gutter={16}>
           <Col xs={24} md={8}>
-            <Form.Item
-              name="min_severity"
-              label="触发的最低告警等级"
-              extra="等级低于该值的告警不封禁"
-            >
-              <Select options={SEVERITY_OPTIONS} />
-            </Form.Item>
-          </Col>
-          <Col xs={24} md={8}>
             <Form.Item name="ban_seconds" label="封禁时长">
               <Select options={BAN_SECONDS_PRESETS} />
             </Form.Item>
           </Col>
           <Col xs={24} md={8}>
-            <Form.Item
-              name="trigger_rules"
-              label="仅对这些规则生效"
-              extra="留空表示全部规则"
-            >
+            <Form.Item name="trigger_rules" label="仅对这些规则生效" extra="留空表示全部规则">
               <Select
                 mode="multiple"
                 allowClear
@@ -434,26 +454,22 @@ export default function FirewallSettingsCard() {
               />
             </Form.Item>
           </Col>
+          <Col xs={24} md={8}>
+            <Form.Item name="ignore_ips" label="不封禁的 IP" extra="逗号分隔；内网与回环地址始终不封禁">
+              <Input placeholder="例如 1.2.3.4,5.6.7.8" allowClear />
+            </Form.Item>
+          </Col>
         </Row>
 
         <Row gutter={16}>
           <Col xs={24} md={8}>
-            <Form.Item name="max_active_bans" label="生效封禁上限">
+            <Form.Item name="max_active_bans" label="生效封禁上限（每台主机）">
               <InputNumber min={1} max={10000} style={{ width: '100%' }} />
             </Form.Item>
           </Col>
           <Col xs={24} md={8}>
-            <Form.Item name="max_bans_per_hour" label="每小时封禁上限">
+            <Form.Item name="max_bans_per_hour" label="每小时封禁上限（每台主机）">
               <InputNumber min={1} max={6000} style={{ width: '100%' }} />
-            </Form.Item>
-          </Col>
-          <Col xs={24} md={8}>
-            <Form.Item
-              name="ignore_ips"
-              label="不封禁的 IP"
-              extra="逗号分隔；内网与回环地址始终不封禁"
-            >
-              <Input placeholder="例如 1.2.3.4,5.6.7.8" allowClear />
             </Form.Item>
           </Col>
         </Row>
@@ -465,13 +481,23 @@ export default function FirewallSettingsCard() {
         </Form.Item>
       </Form>
 
-      <Card type="inner" title="手动封禁" size="small" style={{ marginBottom: 16 }}>
+      <Card type="inner" title="手动封禁（选择执行主机）" size="small" style={{ marginBottom: 16 }}>
         <Space wrap>
+          <Select
+            placeholder="选择执行封禁的主机（Agent）"
+            value={manualHost}
+            onChange={setManualHost}
+            options={hostOptions}
+            style={{ width: 280 }}
+            showSearch
+            optionFilterProp="label"
+            notFoundContent="没有在线且具备防火墙能力的 Agent"
+          />
           <Input
             placeholder="要封禁的 IP，例如 45.33.32.156"
             value={manualIp}
             onChange={(event) => setManualIp(event.target.value)}
-            style={{ width: 240 }}
+            style={{ width: 220 }}
             allowClear
           />
           <Select
@@ -484,31 +510,48 @@ export default function FirewallSettingsCard() {
             placeholder="封禁原因"
             value={manualReason}
             onChange={(event) => setManualReason(event.target.value)}
-            style={{ width: 200 }}
+            style={{ width: 180 }}
             allowClear
           />
-          <Tooltip title="手动封禁不受演练模式限制，会立即真实下发">
-            <Button
-              type="primary"
-              danger
-              icon={<ThunderboltOutlined />}
-              loading={banning}
-              onClick={handleBan}
-            >
-              立即封禁
-            </Button>
-          </Tooltip>
+          <Button
+            type="primary"
+            danger
+            icon={<ThunderboltOutlined />}
+            loading={banning}
+            disabled={!hostOptions.length}
+            onClick={handleBan}
+          >
+            下发封禁
+          </Button>
         </Space>
       </Card>
 
-      <Card type="inner" title={`当前生效的封禁（${activeBans.length}）`} size="small">
+      <Card
+        type="inner"
+        title={`当前生效的封禁（${activeBans.length}）`}
+        size="small"
+        style={{ marginBottom: 16 }}
+      >
         <Table<FirewallBanRow>
-          rowKey="id"
+          rowKey={(record) => `${record.id ?? ''}-${record.hostname ?? ''}-${record.ip}`}
           size="small"
           columns={columns}
           dataSource={activeBans}
           pagination={false}
           locale={{ emptyText: <Empty description="暂无生效中的封禁" /> }}
+          scroll={{ x: 900 }}
+        />
+      </Card>
+
+      <Card type="inner" title="最近的 Agent 指令" size="small">
+        <Table<AgentCommandInfo>
+          rowKey="id"
+          size="small"
+          loading={loading && !status}
+          columns={commandColumns}
+          dataSource={commands}
+          pagination={false}
+          locale={{ emptyText: <Empty description="还没有下发给 Agent 的指令" /> }}
           scroll={{ x: 900 }}
         />
       </Card>

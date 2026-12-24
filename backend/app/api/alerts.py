@@ -231,11 +231,12 @@ def _require_firewall() -> FirewallManager:
     return state.firewall
 
 
-def _active_ban_for(ip: str) -> dict[str, Any] | None:
-    """在生效中的封禁列表里找这个 IP。"""
+def _active_ban_for(ip: str, hostname: str | None = None) -> dict[str, Any] | None:
+    """在生效中的封禁列表里找这个 IP；给出主机时只找该主机上的封禁。"""
     if not ip or state.system is None:
         return None
-    for row in state.system.active_firewall_bans():
+    rows = state.system.active_firewall_bans(hostname=hostname) if hostname else state.system.active_firewall_bans()
+    for row in rows:
         if row.get("ip") == ip:
             return format_ban_row(row)
     return None
@@ -248,7 +249,8 @@ async def get_analysis(
     """返回某条告警最近一次的研判结果与历史记录（不会触发新的模型调用）。"""
     if state.system is None:
         raise HTTPException(status_code=503, detail="系统尚未初始化完成，请稍后重试")
-    await _load_alert(alert_id)
+    alert = await _load_alert(alert_id)
+    require_host_access(operator, alert.get("host"))
     history = state.system.analysis_history(alert_id, limit)
     return {"alert_id": alert_id, "latest": history[0] if history else None, "history": history}
 
@@ -316,16 +318,21 @@ async def get_alert_firewall(
     alert = await _load_alert(alert_id)
     require_host_access(operator, alert.get("host"))
     src_ip = str(alert.get("src_ip") or "")
-    banned = _active_ban_for(src_ip)
+    host = str(alert.get("host") or "").strip()
+    banned = _active_ban_for(src_ip, host if host else None)
     status = await firewall.status()
+    agents = status.get("agents") or []
+    target = next((a for a in agents if a.get("hostname") == host), None)
+    available = bool(target and target.get("online") and target.get("firewalls"))
     return {
         "src_ip": src_ip,
+        "hostname": host,
         "banned": banned is not None,
         "ban": banned,
         "enabled": bool(status["config"]["enabled"]),
         "dry_run": bool(status["config"]["dry_run"]),
-        "provider_label": status["provider_label"],
-        "available": bool(status["available"]),
+        "provider_label": "、".join(target.get("firewalls") or []) if target else "",
+        "available": available,
     }
 
 
@@ -335,33 +342,49 @@ async def ban_alert_source(
     payload: AlertBanRequest | None = None,
     operator: str = Depends(require_operator),
 ) -> dict[str, Any]:
-    """在告警详情页一键封禁源 IP（真实下发，不受演练模式限制）。"""
+    """在告警详情页一键封禁源 IP：向该告警主机的 Agent 下发封禁指令。
+
+    C/S 拆分后服务端不再有本机防火墙：真正的封禁动作由被监控主机上的 Agent 执行，
+    服务端只负责排队指令并等待 Agent 回报结果。
+    """
     firewall = _require_firewall()
     alert = await _load_alert(alert_id)
     require_host_access(operator, alert.get("host"))
     src_ip = str(alert.get("src_ip") or "").strip()
     if not src_ip:
         raise HTTPException(status_code=400, detail="该告警没有源 IP，无法封禁")
+    host = str(alert.get("host") or "").strip()
+    if not host:
+        raise HTTPException(status_code=400, detail="该告警没有主机信息，无法指定执行封禁的 Agent")
     options = payload or AlertBanRequest()
     reason = (options.reason or "").strip() or f"告警处置：{alert.get('rule_name') or alert_id}"
     try:
-        result = await firewall.ban(
+        result = await firewall.request_ban(
+            host,
             src_ip,
             seconds=options.seconds,
             reason=reason,
             rule_id=str(alert.get("rule_id") or ""),
             alert_id=alert_id,
-            operator="manual",
+            operator=operator,
             respect_dry_run=False,
         )
     except FirewallError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    logger.info("管理员 %s 从告警 %s 封禁了 %s", operator, alert_id, src_ip)
-    row = format_ban_row(result)
-    row["reason"] = reason
+    logger.info("%s 从告警 %s 向主机 %s 的 Agent 下发封禁指令 %s", operator, alert_id, host, src_ip)
     return {
-        "message": f"已封禁 {src_ip}（{result['provider']}，到期 {result['expires_at'] or '永久'}）",
-        "ban": row,
+        "message": f"已向主机 {host} 的 Agent 下发封禁指令（{src_ip}），等待执行结果",
+        "mode": "agent",
+        "hostname": host,
+        "command_id": result.get("command_id"),
+        "ban": {
+            "ip": src_ip,
+            "hostname": host,
+            "reason": reason,
+            "provider": result.get("provider"),
+            "status": result.get("status"),
+            "expires_at": result.get("expires_at"),
+        },
     }
 
 
@@ -370,20 +393,26 @@ async def ban_alert_source(
     summary="解封该告警的源 IP",
 )
 async def unban_alert_source(alert_id: str, operator: str = Depends(require_operator)) -> dict[str, Any]:
-    """解封该告警源 IP（等价于在系统设置里解封）。"""
+    """解封该告警源 IP：向该告警主机的 Agent 下发解封指令。"""
     firewall = _require_firewall()
     alert = await _load_alert(alert_id)
     require_host_access(operator, alert.get("host"))
     src_ip = str(alert.get("src_ip") or "").strip()
     if not src_ip:
         raise HTTPException(status_code=400, detail="该告警没有源 IP")
+    host = str(alert.get("host") or "").strip()
+    if not host:
+        raise HTTPException(status_code=400, detail="该告警没有主机信息，无法指定执行解封的 Agent")
     try:
-        closed = await firewall.unban(src_ip, reason="告警处置解封")
+        result = await firewall.request_unban(host, src_ip, reason="告警处置解封", operator=operator)
     except FirewallError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    if not closed:
-        raise HTTPException(status_code=404, detail=f"{src_ip} 当前不在封禁列表中")
-    logger.info("管理员 %s 从告警 %s 解封了 %s", operator, alert_id, src_ip)
-    return {"message": f"已解封 {src_ip}"}
+    logger.info("%s 从告警 %s 向主机 %s 的 Agent 下发解封指令 %s", operator, alert_id, host, src_ip)
+    return {
+        "message": f"已向主机 {host} 的 Agent 下发解封指令（{src_ip}）",
+        "mode": "agent",
+        "hostname": host,
+        "command_id": result.get("command_id"),
+    }
 
 

@@ -97,6 +97,34 @@ CREATE TABLE IF NOT EXISTS user_hosts (
     created_at TEXT NOT NULL,
     PRIMARY KEY (username, hostname)
 );
+CREATE TABLE IF NOT EXISTS agents (
+    agent_id      TEXT PRIMARY KEY,
+    hostname      TEXT NOT NULL,
+    version       TEXT NOT NULL DEFAULT '',
+    platform      TEXT NOT NULL DEFAULT '',
+    capabilities  TEXT NOT NULL DEFAULT '[]',
+    firewalls     TEXT NOT NULL DEFAULT '[]',
+    privileged    INTEGER NOT NULL DEFAULT 0,
+    ip            TEXT NOT NULL DEFAULT '',
+    last_seen     TEXT NOT NULL,
+    registered_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_agents_hostname ON agents (hostname);
+CREATE TABLE IF NOT EXISTS agent_commands (
+    id          TEXT PRIMARY KEY,
+    agent_id    TEXT NOT NULL,
+    hostname    TEXT NOT NULL,
+    action      TEXT NOT NULL,
+    params      TEXT NOT NULL DEFAULT '{}',
+    status      TEXT NOT NULL DEFAULT 'pending',
+    result      TEXT,
+    issued_by   TEXT,
+    issued_at   TEXT NOT NULL,
+    dispatched_at TEXT,
+    done_at     TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_agent_commands_agent ON agent_commands (agent_id, status);
+CREATE INDEX IF NOT EXISTS idx_agent_commands_host ON agent_commands (hostname, issued_at DESC);
 """
 
 
@@ -185,6 +213,19 @@ class SystemStore:
             if name not in columns:
                 self._conn.execute(ddl)
                 logger.info("系统库迁移：users 表新增 %s 列", name)
+        # C/S 拆分：封禁记录按主机/Agent 维度归属（旧记录 hostname 为空，视为旧本机记录）
+        ban_columns = {
+            row["name"] for row in self._conn.execute("PRAGMA table_info(firewall_bans)").fetchall()
+        }
+        for name, ddl in (
+            ("hostname", "ALTER TABLE firewall_bans ADD COLUMN hostname TEXT NOT NULL DEFAULT ''"),
+            ("agent_id", "ALTER TABLE firewall_bans ADD COLUMN agent_id TEXT NOT NULL DEFAULT ''"),
+            ("command_id", "ALTER TABLE firewall_bans ADD COLUMN command_id TEXT NOT NULL DEFAULT ''"),
+        ):
+            if name not in ban_columns:
+                self._conn.execute(ddl)
+                logger.info("系统库迁移：firewall_bans 表新增 %s 列", name)
+        self._conn.commit()
 
     def close(self) -> None:
         """关闭数据库连接。"""
@@ -550,12 +591,15 @@ class SystemStore:
             )
             self._conn.commit()
 
-    # ---------------- 防火墙封禁记录 ----------------
+    # ---------------- 防火墙封禁记录（按主机/Agent 维度） ----------------
 
     def upsert_firewall_ban(
         self,
         ip: str,
         *,
+        hostname: str = "",
+        agent_id: str = "",
+        command_id: str = "",
         rule_id: str | None = None,
         alert_id: str | None = None,
         reason: str,
@@ -564,27 +608,46 @@ class SystemStore:
         dry_run: bool,
         expires_at: str | None,
     ) -> dict[str, Any]:
-        """记录一次封禁；同 IP 已有生效记录时改为续期，避免一次攻击刷出多条。"""
+        """记录一次封禁；同主机同 IP 已有生效记录时改为续期，避免一次攻击刷出多条。"""
         now = datetime.now(timezone.utc).isoformat()
         with self._lock:
             row = self._conn.execute(
                 "SELECT id, created_at FROM firewall_bans "
-                "WHERE ip = ? AND removed_at IS NULL ORDER BY id DESC LIMIT 1",
-                (ip,),
+                "WHERE ip = ? AND hostname = ? AND removed_at IS NULL ORDER BY id DESC LIMIT 1",
+                (ip, hostname),
             ).fetchone()
             if row:
                 self._conn.execute(
                     "UPDATE firewall_bans SET expires_at = ?, reason = ?, provider = ?, "
-                    "operator = ?, dry_run = ? WHERE id = ?",
-                    (expires_at, reason, provider, operator, 1 if dry_run else 0, row["id"]),
+                    "operator = ?, dry_run = ?, agent_id = ?, command_id = ? WHERE id = ?",
+                    (
+                        expires_at,
+                        reason,
+                        provider,
+                        operator,
+                        1 if dry_run else 0,
+                        agent_id,
+                        command_id,
+                        row["id"],
+                    ),
                 )
                 self._conn.commit()
-                return {"id": row["id"], "ip": ip, "created_at": row["created_at"], "renewed": True}
+                return {
+                    "id": row["id"],
+                    "ip": ip,
+                    "hostname": hostname,
+                    "created_at": row["created_at"],
+                    "renewed": True,
+                }
             cursor = self._conn.execute(
-                "INSERT INTO firewall_bans (ip, rule_id, alert_id, reason, provider, operator, "
-                "dry_run, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "INSERT INTO firewall_bans (ip, hostname, agent_id, command_id, rule_id, alert_id, "
+                "reason, provider, operator, dry_run, created_at, expires_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     ip,
+                    hostname,
+                    agent_id,
+                    command_id,
                     rule_id,
                     alert_id,
                     reason,
@@ -596,25 +659,47 @@ class SystemStore:
                 ),
             )
             self._conn.commit()
-            return {"id": int(cursor.lastrowid or 0), "ip": ip, "created_at": now, "renewed": False}
+            return {
+                "id": int(cursor.lastrowid or 0),
+                "ip": ip,
+                "hostname": hostname,
+                "created_at": now,
+                "renewed": False,
+            }
 
-    def active_firewall_bans(self) -> list[dict[str, Any]]:
-        """返回当前生效的封禁（未解封且未过期）。"""
+    def active_firewall_bans(self, hostname: str | None = None) -> list[dict[str, Any]]:
+        """返回当前生效的封禁（未解封且未过期），可按主机过滤。"""
         now = datetime.now(timezone.utc).isoformat()
         with self._lock:
-            rows = self._conn.execute(
-                "SELECT * FROM firewall_bans WHERE removed_at IS NULL "
-                "AND (expires_at IS NULL OR expires_at > ?) ORDER BY id DESC",
-                (now,),
-            ).fetchall()
+            if hostname:
+                rows = self._conn.execute(
+                    "SELECT * FROM firewall_bans WHERE removed_at IS NULL "
+                    "AND (expires_at IS NULL OR expires_at > ?) AND hostname = ? ORDER BY id DESC",
+                    (now, hostname),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT * FROM firewall_bans WHERE removed_at IS NULL "
+                    "AND (expires_at IS NULL OR expires_at > ?) ORDER BY id DESC",
+                    (now,),
+                ).fetchall()
         return [dict(row) for row in rows]
 
-    def firewall_ban_history(self, limit: int = 100) -> list[dict[str, Any]]:
-        """返回最近的封禁记录（含已解封/已过期）。"""
+    def firewall_ban_history(
+        self, limit: int = 100, hostname: str | None = None
+    ) -> list[dict[str, Any]]:
+        """返回最近的封禁记录（含已解封/已过期），可按主机过滤。"""
+        limit = max(1, int(limit))
         with self._lock:
-            rows = self._conn.execute(
-                "SELECT * FROM firewall_bans ORDER BY id DESC LIMIT ?", (limit,)
-            ).fetchall()
+            if hostname:
+                rows = self._conn.execute(
+                    "SELECT * FROM firewall_bans WHERE hostname = ? ORDER BY id DESC LIMIT ?",
+                    (hostname, limit),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT * FROM firewall_bans ORDER BY id DESC LIMIT ?", (limit,)
+                ).fetchall()
         return [dict(row) for row in rows]
 
     def due_firewall_bans(self) -> list[dict[str, Any]]:
@@ -628,15 +713,22 @@ class SystemStore:
             ).fetchall()
         return [dict(row) for row in rows]
 
-    def close_firewall_ban(self, ip: str, reason: str) -> int:
-        """把某个 IP 的所有生效封禁标记为已解封。"""
+    def close_firewall_ban(self, ip: str, reason: str, hostname: str | None = None) -> int:
+        """把某主机某个 IP 的生效封禁标记为已解封；未指定主机时关闭该 IP 的全部生效记录。"""
         now = datetime.now(timezone.utc).isoformat()
         with self._lock:
-            cursor = self._conn.execute(
-                "UPDATE firewall_bans SET removed_at = ?, remove_reason = ? "
-                "WHERE ip = ? AND removed_at IS NULL",
-                (now, reason, ip),
-            )
+            if hostname is not None:
+                cursor = self._conn.execute(
+                    "UPDATE firewall_bans SET removed_at = ?, remove_reason = ? "
+                    "WHERE ip = ? AND hostname = ? AND removed_at IS NULL",
+                    (now, reason, ip, hostname),
+                )
+            else:
+                cursor = self._conn.execute(
+                    "UPDATE firewall_bans SET removed_at = ?, remove_reason = ? "
+                    "WHERE ip = ? AND removed_at IS NULL",
+                    (now, reason, ip),
+                )
             self._conn.commit()
             return cursor.rowcount
 
@@ -650,6 +742,197 @@ class SystemStore:
                     "SELECT COUNT(*) AS c FROM firewall_bans WHERE operator = ?", (operator,)
                 ).fetchone()
         return int(row["c"]) if row else 0
+
+    # ---------------- Agent 注册表与指令队列 ----------------
+
+    def register_agent(
+        self,
+        agent_id: str,
+        hostname: str,
+        *,
+        version: str = "",
+        platform: str = "",
+        capabilities: list[str] | None = None,
+        firewalls: list[str] | None = None,
+        privileged: bool = False,
+        ip: str = "",
+    ) -> dict[str, Any]:
+        """登记或刷新一台 Agent 的心跳信息（按 agent_id 幂等 upsert）。"""
+        now = datetime.now(timezone.utc).isoformat()
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT registered_at FROM agents WHERE agent_id = ?", (agent_id,)
+            ).fetchone()
+            registered_at = row["registered_at"] if row else now
+            self._conn.execute(
+                "INSERT INTO agents (agent_id, hostname, version, platform, capabilities, "
+                "firewalls, privileged, ip, last_seen, registered_at) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?) "
+                "ON CONFLICT(agent_id) DO UPDATE SET hostname=excluded.hostname, "
+                "version=excluded.version, platform=excluded.platform, "
+                "capabilities=excluded.capabilities, firewalls=excluded.firewalls, "
+                "privileged=excluded.privileged, ip=excluded.ip, last_seen=excluded.last_seen",
+                (
+                    agent_id,
+                    hostname,
+                    version,
+                    platform,
+                    json.dumps(list(capabilities or []), ensure_ascii=False),
+                    json.dumps(list(firewalls or []), ensure_ascii=False),
+                    1 if privileged else 0,
+                    ip,
+                    now,
+                    registered_at,
+                ),
+            )
+            self._conn.commit()
+        return self.get_agent(agent_id) or {}
+
+    @staticmethod
+    def _agent_view(row: Any) -> dict[str, Any]:
+        item = dict(row)
+        for key in ("capabilities", "firewalls"):
+            try:
+                item[key] = json.loads(item.get(key) or "[]")
+            except (TypeError, ValueError):
+                item[key] = []
+        item["privileged"] = bool(item.get("privileged"))
+        return item
+
+    def get_agent(self, agent_id: str) -> dict[str, Any] | None:
+        """读取单个 Agent 记录。"""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM agents WHERE agent_id = ?", (agent_id,)
+            ).fetchone()
+        return self._agent_view(row) if row else None
+
+    def list_agents(self) -> list[dict[str, Any]]:
+        """列出全部 Agent（按最近心跳倒序）。"""
+        with self._lock:
+            rows = self._conn.execute("SELECT * FROM agents ORDER BY last_seen DESC").fetchall()
+        return [self._agent_view(row) for row in rows]
+
+    def agent_for_host(self, hostname: str) -> dict[str, Any] | None:
+        """按主机名找最近心跳的 Agent（一台主机只应有一个 Agent）。"""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM agents WHERE hostname = ? ORDER BY last_seen DESC LIMIT 1",
+                (hostname,),
+            ).fetchone()
+        return self._agent_view(row) if row else None
+
+    @staticmethod
+    def _command_view(row: Any) -> dict[str, Any]:
+        item = dict(row)
+        try:
+            item["params"] = json.loads(item.get("params") or "{}")
+        except (TypeError, ValueError):
+            item["params"] = {}
+        if item.get("result"):
+            try:
+                item["result"] = json.loads(item["result"])
+            except (TypeError, ValueError):
+                pass
+        return item
+
+    def enqueue_agent_command(
+        self,
+        agent_id: str,
+        hostname: str,
+        action: str,
+        params: dict[str, Any] | None = None,
+        issued_by: str | None = None,
+    ) -> dict[str, Any]:
+        """创建一条待执行指令，返回指令记录。"""
+        cmd_id = secrets.token_hex(12)
+        now = datetime.now(timezone.utc).isoformat()
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO agent_commands (id, agent_id, hostname, action, params, status, "
+                "issued_by, issued_at) VALUES (?,?,?,?,?,?,?,?)",
+                (
+                    cmd_id,
+                    agent_id,
+                    hostname,
+                    action,
+                    json.dumps(params or {}, ensure_ascii=False),
+                    "pending",
+                    issued_by,
+                    now,
+                ),
+            )
+            self._conn.commit()
+        return self.get_agent_command(cmd_id) or {}
+
+    def get_agent_command(self, cmd_id: str) -> dict[str, Any] | None:
+        """读取单条指令。"""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM agent_commands WHERE id = ?", (cmd_id,)
+            ).fetchone()
+        return self._command_view(row) if row else None
+
+    def pending_agent_commands(self, agent_id: str, limit: int = 20) -> list[dict[str, Any]]:
+        """取出该 Agent 所有待执行指令并标记为 delivered。"""
+        now = datetime.now(timezone.utc).isoformat()
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM agent_commands WHERE agent_id = ? AND status = 'pending' "
+                "ORDER BY issued_at ASC LIMIT ?",
+                (agent_id, limit),
+            ).fetchall()
+            for row in rows:
+                self._conn.execute(
+                    "UPDATE agent_commands SET status = 'delivered', dispatched_at = ? "
+                    "WHERE id = ? AND status = 'pending'",
+                    (now, row["id"]),
+                )
+            self._conn.commit()
+            rows = self._conn.execute(
+                "SELECT * FROM agent_commands WHERE agent_id = ? AND status = 'delivered' "
+                "AND dispatched_at = ? ORDER BY issued_at ASC",
+                (agent_id, now),
+            ).fetchall()
+        return [self._command_view(row) for row in rows]
+
+    def finish_agent_command(
+        self, cmd_id: str, agent_id: str, status: str, result: dict[str, Any]
+    ) -> dict[str, Any] | None:
+        """Agent 回报执行结果：把指令置为终态并写入 result。"""
+        if status not in ("done", "failed"):
+            status = "failed"
+        now = datetime.now(timezone.utc).isoformat()
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT agent_id FROM agent_commands WHERE id = ?", (cmd_id,)
+            ).fetchone()
+            if not row or row["agent_id"] != agent_id:
+                return None
+            self._conn.execute(
+                "UPDATE agent_commands SET status = ?, result = ?, done_at = ? WHERE id = ?",
+                (status, json.dumps(result or {}, ensure_ascii=False), now, cmd_id),
+            )
+            self._conn.commit()
+        return self.get_agent_command(cmd_id)
+
+    def list_agent_commands(
+        self, hostname: str | None = None, limit: int = 100, include_result: bool = True
+    ) -> list[dict[str, Any]]:
+        """列出最近指令记录（可按主机过滤）。"""
+        limit = max(1, int(limit))
+        with self._lock:
+            if hostname:
+                rows = self._conn.execute(
+                    "SELECT * FROM agent_commands WHERE hostname = ? "
+                    "ORDER BY issued_at DESC LIMIT ?",
+                    (hostname, limit),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT * FROM agent_commands ORDER BY issued_at DESC LIMIT ?", (limit,)
+                ).fetchall()
+        return [self._command_view(row) for row in rows]
 
     def get_settings_overrides(self) -> dict[str, Any]:
         """读取全部受管理的运行参数覆盖值（自动忽略白名单之外的脏数据）。"""

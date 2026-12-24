@@ -40,6 +40,11 @@ except ImportError:  # pragma: no cover
 
 DEFAULT_STATE_DIR = Path(__file__).resolve().parent / "state"
 
+try:
+    from agent_control import ControlLoop
+except ImportError:  # 作为包/不同工作目录运行时
+    from .agent_control import ControlLoop  # type: ignore
+
 # 单轮从单个日志文件最多读取的字节数：停机数日后 offset 与 EOF 之间可能
 # 差出几个 GB，一次读完会让 lines/offsets/payload 三份数据同时驻留内存。
 DEFAULT_MAX_BYTES_PER_ROUND = 8 * 1024 * 1024
@@ -847,6 +852,7 @@ def main() -> int:
         return 3
 
     reporter: Reporter | None = None
+    control = None
     try:
         state = AgentState(state_dir)
         reporter = build_reporter(config)
@@ -857,6 +863,23 @@ def main() -> int:
             f"HTTP 超时={reporter.timeout}s"
         )
         print(f"[INFO] 单实例锁：{lock.path}")
+
+        # 控制通道：心跳 + 拉取服务端指令 + 在本机执行防火墙封禁/解封并回报。
+        # server.control_enabled 默认开启；仅影响远程指令，不影响日志采集。
+        if (config.get("server") or {}).get("control_enabled", True):
+            try:
+                control = ControlLoop(
+                    url=url,
+                    token=str(server.get("token") or ""),
+                    hostname=reporter.host,
+                    state_dir=state_dir,
+                    version=str(server.get("version") or ""),
+                    interval=float((config.get("server") or {}).get("control_interval", 5)),
+                )
+                control.start()
+                print(f"[INFO] 控制通道已启动，agent_id={control.agent_id}")
+            except Exception as exc:  # noqa: BLE001 - 控制通道初始化失败不应阻止日志采集
+                print(f"[WARN] 控制通道启动失败（仅影响远程指令）：{exc}", file=sys.stderr)
 
         while True:
             try:
@@ -877,6 +900,11 @@ def main() -> int:
         print("[INFO] 收到退出信号，Agent 停止")
         return 0
     finally:
+        try:
+            if control is not None:
+                control.stop()
+        except Exception:  # noqa: BLE001 - 收尾失败不影响正常退出
+            pass
         if reporter is not None:
             reporter.close()
         lock.release()

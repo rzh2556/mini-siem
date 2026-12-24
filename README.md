@@ -28,7 +28,7 @@ Agent / 上传 → 归一化解析 → 规则引擎 → 告警聚合降噪 → S
 | **知识库** | 处置经验沉淀，分类 / 标签 / 全文检索 |
 | **审计** | 中间件自动记录写操作，密码令牌脱敏，支持查询与保留期清理 |
 | 告警治理 | 状态流转、批量处置、按批次删除日志、一键封禁源 IP |
-| 自动封禁 | 自动探测 firewalld / ufw / nftables / iptables / Windows 防火墙，按等级与时长封禁并到期解封；默认关闭 + 演练模式 |
+| 自动封禁（C/S） | 封禁由**被监控主机上的 Agent** 在本机执行（nftables / iptables / firewalld / ufw / Windows 防火墙）；服务端不执行本机防火墙，只负责下发指令、记录与到期补发，按主机/Agent 归属；默认关闭，支持演练模式（只记录不下发） |
 | 可视化 | 指标卡、日志与告警趋势、等级分布、TOP 攻击源 / 规则、GeoIP 世界攻击地图、**全屏态势大屏（支持专项监控）** |
 | AI 研判 | 可选接 DeepSeek / OpenAI / 通义千问 / Anthropic / Ollama，按需研判单条告警 |
 | 账号 | 多用户 + 角色（管理员 / 处置人员 / 只读观察者），PBKDF2 + JWT 登录，首登强制改密，登录失败限流；非管理员按「负责主机」限定数据范围 |
@@ -120,6 +120,8 @@ docker compose up -d --build  # 默认 SQLite，不启动 ES
 ## 采集 Agent
 
 脚本不安装 Agent，需单独部署。先取令牌：`grep AGENT_TOKEN /opt/mini-siem/.env`。
+
+> **C/S 拆分（防火墙执行只在 Agent 端）**：Agent 除日志采集外，还通过控制通道（心跳 + 拉指令）执行服务端下发的**本机防火墙封禁/解封**并回报结果；服务端已移除本机防火墙执行代码，跨主机封禁真正作用在目标主机上。执行防火墙命令通常需要以 **root / 管理员** 身份运行 Agent；权限不足或未探测到防火墙时，指令会回报失败。同一令牌 `AGENT_TOKEN` 用于采集与控制通道。`server.control_enabled`（默认 true）与 `server.control_interval`（默认 5 秒）可调。
 
 ```bash
 # A. Agent 与 SIEM 在同一台机器：直接拷贝，不需要 scp

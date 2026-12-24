@@ -712,9 +712,9 @@ export interface AIAnalysisHistory {
 /** 防火墙联动策略（仅对实时采集产生的新告警生效） */
 export interface FirewallConfig {
   enabled: boolean;
-  /** auto 表示自动选择本机可用防火墙，也可写死 firewalld/ufw/nft/iptables/windows */
-  provider: string;
-  /** 演练模式：只记录不真正下发封禁命令 */
+  /** 兼容字段，不再使用（服务端没有本机防火墙实现） */
+  provider?: string;
+  /** 只记录不下发（演练模式） */
   dry_run: boolean;
   /** 达到该等级的告警才触发封禁 */
   min_severity: Severity;
@@ -730,61 +730,71 @@ export interface FirewallConfig {
   max_bans_per_hour: number;
 }
 
-/** 本机检测到的防火墙实现 */
-export interface FirewallProviderInfo {
-  name: string;
-  label: string;
-  available: boolean;
-  /** 对应命令是否安装在系统上（装了但没权限时 available=false、installed=true） */
-  installed: boolean;
-  /** 探测时实际执行的只读命令，便于用户手动复现 */
-  probe: string;
-  note: string;
+/** 注册到服务端的 Agent（跑在被监控主机上，本机执行防火墙） */
+export interface AgentInfo {
+  agent_id: string;
+  hostname: string;
+  version: string;
+  platform: string;
+  capabilities: string[];
+  /** Agent 本机探测到的可用防火墙实现 */
+  firewalls: string[];
+  /** Agent 是否以 root / 管理员权限运行 */
+  privileged: boolean;
+  ip?: string;
+  last_seen: string;
+  registered_at?: string;
+  /** 由后端按最后心跳计算：90 秒内有心跳即在线 */
+  online?: boolean;
 }
 
-/** 一条封禁记录 */
+/** Agent 指令记录 */
+export interface AgentCommandInfo {
+  id: string;
+  agent_id: string;
+  hostname: string;
+  action: string;
+  params: Record<string, unknown>;
+  status: 'pending' | 'delivered' | 'done' | 'failed';
+  result?: Record<string, unknown> | null;
+  issued_by?: string | null;
+  issued_at: string;
+  dispatched_at?: string | null;
+  done_at?: string | null;
+}
+
+/** 一条封禁记录（现在按主机/Agent 归属） */
 export interface FirewallBanRow {
-  id: number;
+  id?: number;
   ip: string;
-  rule_id: string | null;
-  alert_id: string | null;
-  reason: string;
-  provider: string;
+  hostname?: string;
+  agent_id?: string;
+  command_id?: string;
+  rule_id?: string | null;
+  alert_id?: string | null;
+  reason?: string;
+  provider?: string;
   /** auto = 告警自动封禁，manual = 手动封禁 */
-  operator: string;
-  dry_run: boolean;
-  created_at: string;
-  expires_at: string | null;
-  removed_at: string | null;
-  remove_reason: string | null;
+  operator?: string;
+  dry_run?: boolean;
+  created_at?: string;
+  expires_at?: string | null;
+  removed_at?: string | null;
+  remove_reason?: string | null;
   /** 人类可读的到期时间（永久 / YYYY-MM-DD HH:MM:SS） */
-  expires_at_text: string;
-  created_at_text: string;
+  expires_at_text?: string;
+  created_at_text?: string;
 }
 
-/** 防火墙状态 */
+/** 防火墙状态（服务端不再有本机探测结果） */
 export interface FirewallStatus {
   config: FirewallConfig;
-  providers: FirewallProviderInfo[];
-  /** 可用的防火墙实现名称列表 */
-  available: string[];
-  provider: string;
-  provider_label: string;
-  active_count: number;
-  auto_bans_total: number;
-  last_error: string;
-  last_action_at: string | null;
-  /** 后端进程的运行身份，用于判断是否有权限操作防火墙 */
-  process_user: string;
-  /** 后端进程是否以 root / 管理员身份运行 */
-  is_root: boolean;
-  platform: string;
-  /** 封禁规则累计丢弃的数据包数（仅 nftables 支持计数） */
-  blocked_packets: number;
-  /** 封禁规则累计丢弃的字节数 */
-  blocked_bytes: number;
-  /** 当前实现是否支持计数 */
-  blocked_supported: boolean;
+  enabled: boolean;
+  dry_run: boolean;
+  /** 已注册 Agent（含在线状态与可用防火墙） */
+  agents: AgentInfo[];
+  /** 是否有在线且具备防火墙能力的 Agent */
+  available: boolean;
 }
 
 /** 防火墙总览响应（状态 + 生效中的封禁 + 历史） */
@@ -793,17 +803,23 @@ export interface FirewallResponse extends FirewallStatus {
   history: FirewallBanRow[];
 }
 
-/** 本机防火墙探测响应 */
+/** 检测/刷新响应：返回各 Agent 的防火墙能力 */
 export interface FirewallDetectResponse {
-  providers: FirewallProviderInfo[];
-  /** 可用的防火墙实现名称列表 */
+  providers: Array<{
+    name: string;
+    hostname: string;
+    available: boolean;
+    firewalls: string[];
+    online: boolean;
+  }>;
   available: string[];
   message: string;
 }
 
-/** 手动封禁请求 */
+/** 手动封禁请求（C/S：由目标主机的 Agent 执行） */
 export interface FirewallBanRequest {
   ip: string;
+  hostname: string;
   seconds?: number;
   reason?: string;
 }
@@ -811,6 +827,7 @@ export interface FirewallBanRequest {
 /** 封禁结果 */
 export interface FirewallBanResponse {
   message: string;
+  command_id?: string;
   ban: FirewallBanRow;
 }
 
@@ -819,6 +836,18 @@ export interface FirewallBansResponse {
   active: FirewallBanRow[];
   history: FirewallBanRow[];
   provider: string;
+}
+
+/** Agent 列表响应 */
+export interface AgentListResponse {
+  total: number;
+  items: AgentInfo[];
+}
+
+/** Agent 指令记录响应 */
+export interface AgentCommandsResponse {
+  total: number;
+  items: AgentCommandInfo[];
 }
 
 /** 某条告警源 IP 的封禁状态 */

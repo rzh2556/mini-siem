@@ -6,6 +6,8 @@ import type {
   AIConfigSaveResponse,
   AITestResponse,
   AdminUserInfo,
+  AgentCommandsResponse,
+  AgentListResponse,
   AuditListResult,
   EditableSettings,
   FirewallBanRequest,
@@ -123,23 +125,41 @@ export async function saveFirewall(
   return data;
 }
 
-/** 强制重新探测本机可用的防火墙实现。 */
+/** 刷新各主机的 Agent 防火墙能力（服务端不再探测本机）。 */
 export async function detectFirewall(): Promise<FirewallDetectResponse> {
   const { data } = await client.post<FirewallDetectResponse>('/admin/firewall/detect');
   return data;
 }
 
-/** 手动封禁一个 IP（不受演练模式限制，立即真实下发）。 */
+/** 向目标主机的 Agent 下发封禁指令。 */
 export async function banIp(payload: FirewallBanRequest): Promise<FirewallBanResponse> {
   const { data } = await client.post<FirewallBanResponse>('/admin/firewall/bans', payload);
   return data;
 }
 
-/** 解封一个 IP。 */
-export async function unbanIp(ip: string): Promise<{ message: string }> {
+/** 向目标主机的 Agent 下发解封指令。 */
+export async function unbanIp(ip: string, hostname: string): Promise<{ message: string }> {
   const { data } = await client.delete<{ message: string }>(
     `/admin/firewall/bans/${encodeURIComponent(ip)}`,
+    { params: { hostname } },
   );
+  return data;
+}
+
+/** 查询已注册的 Agent（含在线状态与可用防火墙）。 */
+export async function fetchAgents(): Promise<AgentListResponse> {
+  const { data } = await client.get<AgentListResponse>('/admin/agents');
+  return data;
+}
+
+/** 查询下发给 Agent 的最近指令记录。 */
+export async function fetchAgentCommands(
+  hostname?: string,
+  limit = 100,
+): Promise<AgentCommandsResponse> {
+  const { data } = await client.get<AgentCommandsResponse>('/admin/agents/commands', {
+    params: cleanParams({ hostname, limit } as Record<string, unknown>),
+  });
   return data;
 }
 

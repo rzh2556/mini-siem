@@ -17,6 +17,7 @@ from fastapi.staticfiles import StaticFiles
 
 from app.api import (
     admin,
+    agent,
     alerts,
     assets,
     auth,
@@ -40,7 +41,7 @@ from app.assets.store import AssetStore
 from app.config import settings
 from app.engine.ai import AnalysisGate, load_config as load_ai_config
 from app.engine.aggregator import AlertAggregator
-from app.engine.firewall import FirewallManager
+from app.engine.firewall import FirewallError, FirewallManager
 from app.engine.geoip import GeoIPResolver, load_config as load_geo_config
 from app.engine.matcher import RuleEngine
 from app.engine.notify import Notifier, load_config as load_notify_config
@@ -86,37 +87,52 @@ def _register_response_actions(engine: ResponseEngine) -> None:
     """
 
     async def ban_ip(action: dict[str, Any], alert: dict[str, Any]) -> dict[str, Any]:
-        """封禁告警源 IP。"""
+        """封禁告警源 IP：下发给告警主机的 Agent 执行。"""
         src_ip = alert.get("src_ip")
         if not src_ip:
             raise ValueError("该告警没有源 IP，无法封禁")
+        host = str(alert.get("host") or "").strip()
+        if not host:
+            raise ValueError("该告警没有主机信息，无法指定执行封禁的 Agent")
         if state.firewall is None:
             raise ValueError("防火墙模块未就绪")
-        result = await state.firewall.ban(
-            str(src_ip),
-            seconds=action.get("seconds"),
-            reason=f"响应剧本自动封禁：{alert.get('rule_name') or '告警'}",
-            rule_id=alert.get("rule_id"),
-            alert_id=alert.get("id"),
-            operator="playbook",
-        )
-        if result.get("error"):
-            raise ValueError(result["error"])
+        try:
+            result = await state.firewall.request_ban(
+                host,
+                str(src_ip),
+                seconds=action.get("seconds"),
+                reason=f"响应剧本自动封禁：{alert.get('rule_name') or '告警'}",
+                rule_id=alert.get("rule_id"),
+                alert_id=alert.get("id"),
+                operator="playbook",
+            )
+        except FirewallError as exc:
+            raise ValueError(str(exc)) from exc
+        if result.get("dry_run"):
+            return {"target": str(src_ip), "message": "演练模式已记录封禁（未下发 Agent）", "dry_run": True}
         return {
             "target": str(src_ip),
-            "message": "演练模式已记录封禁" if result.get("dry_run") else f"已封禁 {src_ip}",
-            "dry_run": bool(result.get("dry_run")),
+            "message": f"已向主机 {host} 的 Agent 下发封禁指令（{src_ip}）",
+            "dry_run": False,
+            "mode": "agent",
+            "command_id": result.get("command_id"),
         }
 
     async def unban_ip(action: dict[str, Any], alert: dict[str, Any]) -> dict[str, Any]:
-        """解封 IP（默认解封告警源）。"""
+        """解封 IP（默认解封告警源）：下发给告警主机的 Agent 执行。"""
         target = action.get("ip") or alert.get("src_ip")
         if not target:
             raise ValueError("缺少要解封的 IP")
+        host = str(alert.get("host") or "").strip()
+        if not host:
+            raise ValueError("该告警没有主机信息，无法指定执行解封的 Agent")
         if state.firewall is None:
             raise ValueError("防火墙模块未就绪")
-        await state.firewall.unban(str(target), reason="响应剧本自动解封")
-        return {"target": str(target), "message": f"已解封 {target}"}
+        try:
+            await state.firewall.request_unban(host, str(target), reason="响应剧本自动解封", operator="playbook")
+        except FirewallError as exc:
+            raise ValueError(str(exc)) from exc
+        return {"target": str(target), "message": f"已向主机 {host} 的 Agent 下发解封指令（{target}）"}
 
     async def create_ticket(action: dict[str, Any], alert: dict[str, Any]) -> dict[str, Any]:
         """创建工单；同一告警已有未关闭工单时跳过（幂等）。"""
@@ -459,6 +475,7 @@ app.add_middleware(SecurityHeadersMiddleware)
 API_PREFIX = "/api/v1"
 for module in (
         auth,
+        agent,
         ingest,
         logs,
         alerts,

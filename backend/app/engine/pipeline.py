@@ -416,7 +416,7 @@ class IngestPipeline:
             if self.firewall is not None and realtime:
                 self._schedule_background(
                     self.firewall.auto_ban_on_alert(
-                        {"id": alert_id, "src_ip": src_ip, "severity": rule.severity},
+                        {"id": alert_id, "src_ip": src_ip, "severity": rule.severity, "host": event.host},
                         rule.id, rule.name,
                     ),
                     error_msg=f"自动封禁执行异常（规则 {rule.id}）",

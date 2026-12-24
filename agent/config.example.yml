@@ -33,6 +33,11 @@ server:
   max_events_per_round: 2000
   # 上报 HTTP 超时（秒，默认 30，允许 5~120）。内网延迟高可调大，公网不稳可调小。
   timeout_seconds: 30
+  # ---- 控制通道（C/S 拆分：服务端下发封禁/解封指令，由 Agent 在本机执行）----
+  # 控制通道默认开启：Agent 每 control_interval 秒向服务端心跳一次并拉取待执行指令。
+  # 本机执行防火墙封禁/解封通常需要 root / 管理员权限；权限不足时指令会回报失败。
+  control_enabled: true
+  control_interval: 5
 
 sources:
   # ---------------- Linux 示例 ----------------

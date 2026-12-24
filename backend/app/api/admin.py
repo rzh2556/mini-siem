@@ -350,95 +350,124 @@ def _require_firewall() -> FirewallManager:
 
 @router.get("/firewall", summary="获取防火墙封禁状态")
 async def get_firewall() -> dict[str, Any]:
-    """返回配置、本机防火墙探测结果与当前生效的封禁列表。"""
+    """返回配置、各主机 Agent 状态与当前生效的封禁列表（服务端不执行防火墙）。"""
     manager = _require_firewall()
     status = await manager.status()
     status["bans"] = [format_ban_row(row) for row in status.get("active_bans", [])]
     status.pop("active_bans", None)
-    status["history"] = [format_ban_row(row) for row in state.system.firewall_ban_history(limit=50)]  # type: ignore[union-attr]
+    status["history"] = [
+        format_ban_row(row) for row in state.system.firewall_ban_history(limit=50)  # type: ignore[union-attr]
+    ]
     return status
 
 
 @router.put("/firewall", summary="保存防火墙封禁配置")
 async def update_firewall(payload: FirewallConfigUpdate) -> dict[str, Any]:
-    """增量保存封禁策略（默认关闭且为演练模式，确认无误后再关闭演练）。"""
+    """增量保存封禁策略（默认关闭；封禁动作由 Agent 执行，服务端不再有演练模式）。"""
     manager = _require_firewall()
     changes = payload.model_dump(exclude_none=True)
     config = manager.save_config(changes)
-    if config["enabled"] and not config["dry_run"]:
-        logger.warning("防火墙自动封禁已启用（真实下发），最低等级=%s", config["min_severity"])
+    if config["enabled"]:
+        logger.warning("防火墙自动封禁已启用，最低等级=%s", config["min_severity"])
     hints = ["封禁策略已保存"]
     if not config["enabled"]:
         hints.append("当前为关闭状态，不会封禁任何 IP")
-    elif config["dry_run"]:
-        hints.append("当前为演练模式，只记录不真正下发")
+    elif config.get("dry_run"):
+        hints.append("当前为只记录模式（演练）：只写记录，不向 Agent 下发")
     return {"message": "，".join(hints), "config": config}
 
 
-@router.post("/firewall/detect", summary="重新探测本机防火墙")
+@router.post("/firewall/detect", summary="刷新 Agent 防火墙能力")
 async def detect_firewall() -> dict[str, Any]:
-    """强制重新探测可用的防火墙实现（firewalld / ufw / nftables / iptables / Windows）。"""
+    """服务端没有本机防火墙；此接口返回各主机 Agent 上报的可用防火墙能力。"""
     manager = _require_firewall()
     providers = manager.providers(force=True)
-    available = [item for item in providers if item["available"]]
+    online = [item for item in providers if item["available"]]
     return {
         "providers": providers,
-        "available": [item["name"] for item in available],
+        "available": [item["name"] for item in online],
         "message": (
-            f"已探测到 {len(available)} 种可用防火墙"
-            if available
-            else "未探测到任何可用的防火墙：请确认已安装 firewalld/ufw/nftables/iptables 之一"
+            f"{len(online)} 台主机 Agent 在线且具备防火墙能力"
+            if online
+            else "没有在线且具备防火墙能力的 Agent：请确认目标主机已安装并运行 Agent"
         ),
     }
 
 
 @router.get("/firewall/bans", summary="获取封禁记录")
 async def list_firewall_bans(limit: int = 100) -> dict[str, Any]:
-    """返回生效中的封禁与最近的历史记录。"""
-    manager = _require_firewall()
+    """返回生效中的封禁与最近的历史记录（按主机归属）。"""
+    _require_firewall()
     limit = max(1, min(limit, 500))
     active = [format_ban_row(row) for row in state.system.active_firewall_bans()]  # type: ignore[union-attr]
-    history = [format_ban_row(row) for row in state.system.firewall_ban_history(limit=limit)]  # type: ignore[union-attr]
-    return {
-        "active": active,
-        "history": history,
-        "provider": manager.active_provider().name if manager.active_provider() else "",
-    }
+    history = [
+        format_ban_row(row) for row in state.system.firewall_ban_history(limit=limit)  # type: ignore[union-attr]
+    ]
+    return {"active": active, "history": history, "provider": "agent"}
 
 
-@router.post("/firewall/bans", summary="手动封禁 IP")
+@router.post("/firewall/bans", summary="向主机 Agent 下发封禁指令")
 async def create_firewall_ban(
     payload: FirewallBanRequest, operator: str = Depends(require_admin)
 ) -> dict[str, Any]:
-    """手动封禁一个 IP；内网/回环地址会被拒绝（避免切断自己的管理通道）。"""
+    """向指定主机的 Agent 下发封禁指令（内网/回环地址会被拒绝）。"""
     manager = _require_firewall()
-    manager.providers()
+    if not payload.hostname:
+        raise HTTPException(status_code=400, detail="必须指定 hostname：封禁由目标主机的 Agent 执行")
     try:
-        result = await manager.ban(
+        result = await manager.request_ban(
+            payload.hostname,
             payload.ip,
             seconds=payload.seconds,
             reason=payload.reason or "手动封禁",
-            operator="manual",
+            operator=operator,
             respect_dry_run=False,
         )
     except FirewallError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    logger.info("管理员 %s 手动封禁了 %s", operator, payload.ip)
-    return {"message": f"已封禁 {payload.ip}", "ban": format_ban_row(result)}
+    logger.info("%s 向主机 %s 的 Agent 下发封禁 %s", operator, payload.hostname, payload.ip)
+    return {
+        "message": f"已向主机 {payload.hostname} 的 Agent 下发封禁指令（{payload.ip}）",
+        "command_id": result.get("command_id"),
+        "ban": format_ban_row(result),
+    }
 
 
-@router.delete("/firewall/bans/{ip}", summary="解封 IP")
-async def delete_firewall_ban(ip: str, operator: str = Depends(require_admin)) -> dict[str, Any]:
-    """立即解封一个 IP 并结束其封禁记录。"""
+@router.delete("/firewall/bans/{ip}", summary="向主机 Agent 下发解封指令")
+async def delete_firewall_ban(
+    ip: str,
+    hostname: str = Query(min_length=1, max_length=255),
+    operator: str = Depends(require_admin),
+) -> dict[str, Any]:
+    """向指定主机的 Agent 下发解封指令并关闭该主机的封禁记录。"""
     manager = _require_firewall()
     try:
-        closed = await manager.unban(ip, reason="手动解封")
+        result = await manager.request_unban(hostname, ip, reason="手动解封", operator=operator)
     except FirewallError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    if not closed:
-        raise HTTPException(status_code=404, detail=f"{ip} 当前不在封禁列表中")
-    logger.info("管理员 %s 解封了 %s", operator, ip)
-    return {"message": f"已解封 {ip}"}
+    logger.info("%s 向主机 %s 的 Agent 下发解封 %s", operator, hostname, ip)
+    return {
+        "message": f"已向主机 {hostname} 的 Agent 下发解封指令（{ip}）",
+        "command_id": result.get("command_id"),
+    }
+
+
+@router.get("/agents", summary="Agent 列表（在线上报状态）")
+async def list_agents() -> dict[str, Any]:
+    """返回已注册 Agent 的在线状态、可用防火墙与版本（服务端不探测本机防火墙）。"""
+    if state.system is None:
+        return {"total": 0, "items": []}
+    status = await _require_firewall().status()
+    return {"total": len(status["agents"]), "items": status["agents"]}
+
+
+@router.get("/agents/commands", summary="Agent 指令记录")
+async def list_agent_commands(hostname: str | None = None, limit: int = 100) -> dict[str, Any]:
+    """返回最近下发给 Agent 的指令及其执行结果（可按主机过滤）。"""
+    if state.system is None:
+        return {"total": 0, "items": []}
+    items = state.system.list_agent_commands(hostname, max(1, min(limit, 500)))
+    return {"total": len(items), "items": items}
 
 
 # ---------------------------------------------------------------- 在线 IP 解析
