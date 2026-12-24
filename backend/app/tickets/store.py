@@ -149,8 +149,12 @@ class TicketStore:
         priority: str | None = None,
         keyword: str | None = None,
         overdue_only: bool = False,
+        hostnames: list[str] | None = None,
     ) -> tuple[int, list[dict[str, Any]]]:
-        """分页查询工单（按创建时间倒序）。"""
+        """分页查询工单（按创建时间倒序）。
+
+        ``hostnames`` 为可见范围（None 表示不限）；传入空列表表示无可见工单。
+        """
         clauses: list[str] = []
         params: list[Any] = []
         for column, value in (("status", status), ("assignee", assignee), ("priority", priority)):
@@ -165,6 +169,15 @@ class TicketStore:
             # 已超期：有 SLA 期限、已过期、且仍未关闭
             clauses.append("sla_deadline IS NOT NULL AND sla_deadline < ? AND status != 'closed'")
             params.append(now_iso())
+        if hostnames is not None:
+            if not hostnames:
+                clauses.append("1=0")
+            else:
+                conds: list[str] = []
+                for name in hostnames:
+                    conds.append("host = ?")
+                    params.append(name)
+                clauses.append("(" + " OR ".join(conds) + ")")
         where = " AND ".join(clauses) if clauses else "1=1"
         offset = max(0, (page - 1) * size)
         with self._lock:

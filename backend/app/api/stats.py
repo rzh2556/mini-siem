@@ -8,6 +8,7 @@ from typing import Any
 from fastapi import APIRouter, Depends, Query
 
 from app.api.utils import parse_time, require_api_token
+from app.api.scope import host_filter
 from app.config import settings
 from app.engine import forecast as forecast_engine
 from app.engine import risk as risk_model
@@ -22,11 +23,19 @@ ALLOWED_INTERVALS = {"10m", "30m", "1h", "3h", "6h", "12h", "1d"}
 
 
 @router.get("/overview", summary="总览指标")
-async def overview(hours: int = Query(default=24, ge=1, le=720)) -> dict[str, Any]:
+async def overview(
+    hours: int = Query(default=24, ge=1, le=720),
+    operator: str = Depends(require_api_token),
+) -> dict[str, Any]:
     """返回仪表盘顶部指标卡与 TOP 排行榜数据。"""
     start = parse_time(f"{hours}h")
-    log_query = {"range": {"@timestamp": {"gte": start.isoformat()}}}
-    alert_window = {"range": {"first_seen": {"gte": start.isoformat()}}}
+    log_query: dict[str, Any] = {"range": {"@timestamp": {"gte": start.isoformat()}}}
+    alert_window: dict[str, Any] = {"range": {"first_seen": {"gte": start.isoformat()}}}
+    scope = host_filter(operator)
+    if scope:
+        # 非管理员只看自己负责主机的统计
+        log_query = {"bool": {"filter": [scope, log_query]}}
+        alert_window = {"bool": {"filter": [scope, alert_window]}}
     storage = state.storage
 
     (
@@ -141,6 +150,7 @@ async def overview(hours: int = Query(default=24, ge=1, le=720)) -> dict[str, An
 async def timeline(
     hours: int = Query(default=24, ge=1, le=720),
     interval: str = Query(default="1h"),
+    operator: str = Depends(require_api_token),
 ) -> dict[str, Any]:
     """返回按时间分桶的日志量与告警量，用于折线图展示。"""
     if interval not in ALLOWED_INTERVALS:
@@ -149,11 +159,15 @@ async def timeline(
     end = datetime.now(timezone.utc)
     bounds = {"min": start.isoformat(), "max": end.isoformat()}
     storage = state.storage
+    scope = host_filter(operator)
+
+    def _scope(q: dict[str, Any]) -> dict[str, Any]:
+        return {"bool": {"filter": [scope, q]}} if scope else q
 
     logs_resp, alerts_resp = await asyncio.gather(
         storage.search(
             index=storage.log_index_pattern,
-            query={"range": {"@timestamp": {"gte": start.isoformat()}}},
+            query=_scope({"range": {"@timestamp": {"gte": start.isoformat()}}}),
             size=0,
             aggs={
                 "series": {
@@ -168,7 +182,7 @@ async def timeline(
         ),
         storage.search(
             index=storage.alert_index,
-            query={"range": {"first_seen": {"gte": start.isoformat()}}},
+            query=_scope({"range": {"first_seen": {"gte": start.isoformat()}}}),
             size=0,
             aggs={
                 "series": {
@@ -205,20 +219,21 @@ async def timeline(
 async def geo_map(
     hours: int = Query(default=72, ge=1, le=720),
     limit: int = Query(default=500, ge=1, le=2000),
+    operator: str = Depends(require_api_token),
 ) -> dict[str, Any]:
     """返回带地理坐标的攻击源汇总，用于世界地图打点与攻击链路展示。"""
     start = parse_time(f"{hours}h")
     storage = state.storage
+    filters: list[dict[str, Any]] = [
+        {"range": {"last_seen": {"gte": start.isoformat()}}},
+        {"exists": {"field": "geo.lat"}},
+    ]
+    scope = host_filter(operator)
+    if scope:
+        filters.append(scope)
     resp = await storage.search(
         index=storage.alert_index,
-        query={
-            "bool": {
-                "filter": [
-                    {"range": {"last_seen": {"gte": start.isoformat()}}},
-                    {"exists": {"field": "geo.lat"}},
-                ]
-            }
-        },
+        query={"bool": {"filter": filters}},
         sort=[{"last_seen": {"order": "desc"}}],
         page=1,
         size=limit,
@@ -267,13 +282,18 @@ async def geo_map(
 async def attackers(
     hours: int = Query(default=24, ge=1, le=720),
     limit: int = Query(default=20, ge=1, le=100),
+    operator: str = Depends(require_api_token),
 ) -> dict[str, Any]:
     """按告警次数排名攻击源 IP，并附带被攻击主机与命中规则。"""
     start = parse_time(f"{hours}h")
     storage = state.storage
+    scope = host_filter(operator)
+    base: dict[str, Any] = {"range": {"last_seen": {"gte": start.isoformat()}}}
+    if scope:
+        base = {"bool": {"filter": [scope, base]}}
     resp = await storage.search(
         index=storage.alert_index,
-        query={"range": {"last_seen": {"gte": start.isoformat()}}},
+        query=base,
         size=0,
         aggs={
             "top": {
@@ -308,6 +328,7 @@ async def attackers(
 async def risk_overview(
     hours: int = Query(default=24, ge=1, le=720),
     top: int = Query(default=10, ge=1, le=50),
+    operator: str = Depends(require_api_token),
 ) -> dict[str, Any]:
     """返回安全评分、风险等级分布、风险最高的告警与被攻击资产排行。
 
@@ -317,9 +338,15 @@ async def risk_overview(
     params = state.aggregator.risk_params if state.aggregator else RiskParams.from_settings(settings)
     storage = state.storage
     start = parse_time(f"{hours}h")
-    window = {"range": {"first_seen": {"gte": start.isoformat()}}}
+    filters: list[dict[str, Any]] = [
+        {"range": {"first_seen": {"gte": start.isoformat()}}},
+        {"terms": {"status": ["open", "acknowledged"]}},
+    ]
+    scope = host_filter(operator)
+    if scope:
+        filters.append(scope)
     # 只统计未关闭的告警：已处置的风险不应继续拉低安全评分
-    active = {"bool": {"filter": [window, {"terms": {"status": ["open", "acknowledged"]}}]}}
+    active = {"bool": {"filter": filters}}
 
     alerts_resp, by_level_resp, by_asset_resp = await asyncio.gather(
         storage.search(
@@ -416,6 +443,7 @@ async def forecast(
     hours: int = Query(default=72, ge=1, le=720),
     interval: str = Query(default="1h"),
     steps: int = Query(default=6, ge=1, le=24, description="预测未来多少个时间点"),
+    operator: str = Depends(require_api_token),
 ) -> dict[str, Any]:
     """基于历史日志与告警序列预测未来趋势。
 
@@ -428,11 +456,15 @@ async def forecast(
     start = parse_time(f"{hours}h")
     end = datetime.now(timezone.utc)
     bounds = {"min": start.isoformat(), "max": end.isoformat()}
+    scope = host_filter(operator)
+
+    def _scope(q: dict[str, Any]) -> dict[str, Any]:
+        return {"bool": {"filter": [scope, q]}} if scope else q
 
     logs_resp, alerts_resp = await asyncio.gather(
         storage.search(
             index=storage.log_index_pattern,
-            query={"range": {"@timestamp": {"gte": start.isoformat()}}},
+            query=_scope({"range": {"@timestamp": {"gte": start.isoformat()}}}),
             size=0,
             aggs={
                 "series": {
@@ -447,7 +479,7 @@ async def forecast(
         ),
         storage.search(
             index=storage.alert_index,
-            query={"range": {"first_seen": {"gte": start.isoformat()}}},
+            query=_scope({"range": {"first_seen": {"gte": start.isoformat()}}}),
             size=0,
             aggs={
                 "series": {
@@ -495,6 +527,7 @@ async def forecast(
 @router.get("/anomaly", summary="异常行为基线")
 async def anomaly(
     hours: int = Query(default=168, ge=24, le=8760),
+    operator: str = Depends(require_api_token),
 ) -> dict[str, Any]:
     """用统计基线发现「不符合平时习惯」的登录行为。
 
@@ -505,16 +538,16 @@ async def anomaly(
 
     storage = state.storage
     start = parse_time(f"{hours}h")
+    filters: list[dict[str, Any]] = [
+        {"range": {"first_seen": {"gte": start.isoformat()}}},
+        {"terms": {"severity": ["low", "medium", "high", "critical"]}},
+    ]
+    scope = host_filter(operator)
+    if scope:
+        filters.append(scope)
     resp = await storage.search(
         index=storage.alert_index,
-        query={
-            "bool": {
-                "filter": [
-                    {"range": {"first_seen": {"gte": start.isoformat()}}},
-                    {"terms": {"severity": ["low", "medium", "high", "critical"]}},
-                ]
-            }
-        },
+        query={"bool": {"filter": filters}},
         sort=[{"first_seen": {"order": "asc"}}],
         page=1,
         size=1000,

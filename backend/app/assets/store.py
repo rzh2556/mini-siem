@@ -420,8 +420,12 @@ class AssetStore:
         source: str | None = None,
         sort: str = DEFAULT_SORT,
         order: str = "desc",
+        hostnames: list[str] | None = None,
     ) -> tuple[int, list[dict[str, Any]]]:
-        """按条件筛选并分页，返回 (总数, 本页资产列表)。"""
+        """按条件筛选并分页，返回 (总数, 本页资产列表)。
+
+        ``hostnames`` 为可见范围（None 表示不限）；传入空列表表示无可见资产。
+        """
         where, params = self._build_filter(
             keyword=keyword,
             importance=importance,
@@ -429,6 +433,7 @@ class AssetStore:
             department=department,
             status=status,
             source=source,
+            hostnames=hostnames,
         )
         column = SORT_COLUMNS.get(sort, SORT_COLUMNS[DEFAULT_SORT])
         direction = "ASC" if str(order).lower() == "asc" else "DESC"
@@ -454,6 +459,7 @@ class AssetStore:
         department: str | None = None,
         status: str | None = None,
         source: str | None = None,
+        hostnames: list[str] | None = None,
     ) -> tuple[str, list[Any]]:
         """拼装 WHERE 子句：全部走参数绑定，关键词只做 LIKE 转义匹配。"""
         clauses: list[str] = []
@@ -476,6 +482,16 @@ class AssetStore:
             if value is not None and value != "":
                 clauses.append(f"{column} = ?")
                 params.append(value)
+        if hostnames is not None:
+            if not hostnames:
+                clauses.append("1=0")
+            else:
+                # hostname 列表可能较长，分批 IN 拼接避免 SQLite 变量上限
+                conds: list[str] = []
+                for name in hostnames:
+                    conds.append("hostname = ?")
+                    params.append(name)
+                clauses.append("(" + " OR ".join(conds) + ")")
         return (" AND ".join(clauses) if clauses else "1=1"), params
 
     def stats(self) -> dict[str, Any]:

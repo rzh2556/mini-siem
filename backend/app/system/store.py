@@ -58,7 +58,10 @@ CREATE TABLE IF NOT EXISTS users (
     password_hash TEXT NOT NULL,
     must_change   INTEGER NOT NULL DEFAULT 1,
     token_version INTEGER NOT NULL DEFAULT 0,
-    created_at    TEXT NOT NULL
+    created_at    TEXT NOT NULL,
+    role          TEXT NOT NULL DEFAULT 'admin',
+    display_name  TEXT,
+    enabled       INTEGER NOT NULL DEFAULT 1
 );
 CREATE TABLE IF NOT EXISTS kv (
     key   TEXT PRIMARY KEY,
@@ -88,6 +91,12 @@ CREATE TABLE IF NOT EXISTS firewall_bans (
     remove_reason TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_firewall_bans_active ON firewall_bans (ip, removed_at);
+CREATE TABLE IF NOT EXISTS user_hosts (
+    username TEXT NOT NULL,
+    hostname TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (username, hostname)
+);
 """
 
 
@@ -167,6 +176,15 @@ class SystemStore:
                 "ALTER TABLE users ADD COLUMN token_version INTEGER NOT NULL DEFAULT 0"
             )
             logger.info("系统库迁移：users 表新增 token_version 列")
+        # 多用户 & 角色（admin / operator / viewer）迁移：老库的管理员账号默认升为 admin
+        for name, ddl in (
+            ("role", "ALTER TABLE users ADD COLUMN role TEXT NOT NULL DEFAULT 'admin'"),
+            ("display_name", "ALTER TABLE users ADD COLUMN display_name TEXT"),
+            ("enabled", "ALTER TABLE users ADD COLUMN enabled INTEGER NOT NULL DEFAULT 1"),
+        ):
+            if name not in columns:
+                self._conn.execute(ddl)
+                logger.info("系统库迁移：users 表新增 %s 列", name)
 
     def close(self) -> None:
         """关闭数据库连接。"""
@@ -240,13 +258,16 @@ class SystemStore:
             if row:
                 return False
             self._conn.execute(
-                "INSERT INTO users (username, password_hash, must_change, created_at) "
-                "VALUES (?, ?, ?, ?)",
+                "INSERT INTO users (username, password_hash, must_change, created_at, role, display_name, enabled) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
                 (
                     username,
                     hash_password(password),
                     1 if must_change else 0,
                     datetime.now(timezone.utc).isoformat(),
+                    "admin",
+                    None,
+                    1,
                 ),
             )
             self._conn.commit()
@@ -257,10 +278,12 @@ class SystemStore:
         """校验账号密码，成功返回用户信息字典，失败返回 None。
 
         账号不存在时也执行一次等价的 PBKDF2 计算，使失败路径的耗时一致。
+        被停用（enabled=0）的账号即使密码正确也拒绝登录。
         """
         with self._lock:
             row = self._conn.execute(
-                "SELECT username, password_hash, must_change FROM users WHERE username = ?",
+                "SELECT username, password_hash, must_change, role, display_name, enabled "
+                "FROM users WHERE username = ?",
                 (username,),
             ).fetchone()
         if not row:
@@ -268,7 +291,128 @@ class SystemStore:
             return None
         if not verify_password(password, row["password_hash"]):
             return None
-        return {"username": row["username"], "must_change": bool(row["must_change"])}
+        if not row["enabled"]:
+            return None
+        return {
+            "username": row["username"],
+            "must_change": bool(row["must_change"]),
+            "role": row["role"] or "operator",
+            "display_name": row["display_name"],
+        }
+
+    def list_users(self) -> list[dict[str, Any]]:
+        """列出全部账号（不含密码哈希），按创建时间排序。"""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT username, role, display_name, enabled, must_change, created_at "
+                "FROM users ORDER BY created_at ASC"
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def get_user(self, username: str) -> dict[str, Any] | None:
+        """读取单个账号信息（不含密码哈希）。"""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT username, role, display_name, enabled, must_change, created_at "
+                "FROM users WHERE username = ?",
+                (username,),
+            ).fetchone()
+        return dict(row) if row else None
+
+    def create_user(
+        self,
+        username: str,
+        password: str,
+        *,
+        role: str = "operator",
+        display_name: str | None = None,
+        must_change: bool = True,
+    ) -> dict[str, Any]:
+        """管理员创建新账号；返回账号信息。用户名重复时抛 ValueError。"""
+        with self._lock:
+            if self._conn.execute(
+                "SELECT 1 FROM users WHERE username = ?", (username,)
+            ).fetchone():
+                raise ValueError(f"账号 {username} 已存在")
+            self._conn.execute(
+                "INSERT INTO users (username, password_hash, must_change, created_at, role, display_name, enabled) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (
+                    username,
+                    hash_password(password),
+                    1 if must_change else 0,
+                    datetime.now(timezone.utc).isoformat(),
+                    role,
+                    display_name,
+                    1,
+                ),
+            )
+            self._conn.commit()
+        logger.info("已创建账号：%s（角色 %s）", username, role)
+        return self.get_user(username) or {}
+
+    def update_user(
+        self,
+        username: str,
+        *,
+        role: str | None = None,
+        display_name: str | None = None,
+        enabled: bool | None = None,
+    ) -> dict[str, Any] | None:
+        """更新账号角色 / 显示名 / 启用状态；返回更新后的账号，不存在返回 None。"""
+        fields: dict[str, Any] = {}
+        if role is not None:
+            fields["role"] = role
+        if display_name is not None:
+            fields["display_name"] = display_name
+        if enabled is not None:
+            fields["enabled"] = 1 if enabled else 0
+        if not fields:
+            return self.get_user(username)
+        assignments = ", ".join(f"{column} = ?" for column in fields)
+        with self._lock:
+            cursor = self._conn.execute(
+                f"UPDATE users SET {assignments} WHERE username = ?",
+                [*fields.values(), username],
+            )
+            self._conn.commit()
+            if not cursor.rowcount:
+                return None
+        return self.get_user(username)
+
+    def delete_user(self, username: str) -> bool:
+        """删除账号并同时清理其主机归属绑定；管理员账号不可删除（由调用方校验）。"""
+        with self._lock:
+            cursor = self._conn.execute("DELETE FROM users WHERE username = ?", (username,))
+            self._conn.execute("DELETE FROM user_hosts WHERE username = ?", (username,))
+            self._conn.commit()
+        return cursor.rowcount > 0
+
+    def user_hosts(self, username: str) -> list[str]:
+        """读取分配给某个账号的主机名列表（用于限定其数据可见范围）。"""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT hostname FROM user_hosts WHERE username = ? ORDER BY hostname",
+                (username,),
+            ).fetchall()
+        return [row["hostname"] for row in rows]
+
+    def set_user_hosts(self, username: str, hostnames: list[str]) -> list[str]:
+        """整体替换某账号的主机归属，返回去重并清洗后的最终列表。"""
+        cleaned: list[str] = []
+        for raw in hostnames or []:
+            name = str(raw).strip()
+            if name and name not in cleaned:
+                cleaned.append(name)
+        with self._lock:
+            self._conn.execute("DELETE FROM user_hosts WHERE username = ?", (username,))
+            now = datetime.now(timezone.utc).isoformat()
+            self._conn.executemany(
+                "INSERT INTO user_hosts (username, hostname, created_at) VALUES (?, ?, ?)",
+                [(username, name, now) for name in cleaned],
+            )
+            self._conn.commit()
+        return cleaned
 
     def change_password(self, username: str, old_password: str, new_password: str) -> bool:
         """凭旧密码修改密码，成功后清除“必须改密”标记。旧密码错误返回 False。"""
@@ -299,6 +443,22 @@ class SystemStore:
                 "SELECT token_version FROM users WHERE username = ?", (username,)
             ).fetchone()
         return None if row is None else int(row["token_version"])
+
+    def role_of(self, username: str) -> str | None:
+        """读取账号角色（admin / operator / viewer）；账号不存在返回 None。"""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT role FROM users WHERE username = ?", (username,)
+            ).fetchone()
+        return (row["role"] or "operator") if row else None
+
+    def is_enabled(self, username: str) -> bool:
+        """账号是否存在且处于启用状态。"""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT enabled FROM users WHERE username = ?", (username,)
+            ).fetchone()
+        return bool(row and row["enabled"])
 
     def must_change_password(self, username: str) -> bool:
         """是否仍处于"首次登录必须改密"状态；账号不存在按 False 处理。"""
@@ -336,6 +496,7 @@ class SystemStore:
             "iat": datetime.now(timezone.utc),
             "ver": self.token_version(username) or 0,
             "mc": self.must_change_password(username),
+            "role": self.role_of(username) or "operator",
         }
         return jwt.encode(payload, secret, algorithm="HS256"), expires_at
 
@@ -360,6 +521,9 @@ class SystemStore:
         if current is None:
             return None
         if int(payload.get("ver", 0)) != current:
+            return None
+        # 被停用的账号立即失去所有已签发令牌
+        if not self.is_enabled(username):
             return None
         return username
 

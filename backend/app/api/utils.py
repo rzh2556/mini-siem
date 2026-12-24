@@ -20,6 +20,7 @@ __all__ = [
     "time_range_filter",
     "require_agent_token",
     "require_admin",
+    "require_operator",
     "require_api_token",
     "require_login",
     "AGENT_TOKEN_PLACEHOLDER",
@@ -112,11 +113,48 @@ async def require_admin(authorization: str = Header(default="")) -> str:
             status_code=status.HTTP_403_FORBIDDEN,
             detail="当前账号仍在使用初始密码，请先修改密码后再使用其它功能",
         )
+    # 多用户后：仅管理员角色可访问系统管理类接口；处置人员 / 只读观察者一律 403
+    role = state.system.role_of(username) or "operator"
+    if role != "admin":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="该操作仅管理员可用",
+        )
+    return username
+
+
+async def require_operator(authorization: str = Header(default="")) -> str:
+    """要求非只读账号（admin 或 operator）且已完成首次改密，返回登录用户名。
+
+    用于「处置类」写操作：确认/关闭/批量关闭告警、创建或流转工单、AI 研判、封禁/解封等。
+    只读观察者（viewer）只能看，不能做这些动作。系统级配置（规则、用户、防火墙策略等）
+    仍然只允许管理员（require_admin）。
+    """
+    token = _bearer_token(authorization)
+    if not token or state.system is None:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="请先登录")
+    claims = state.system.decode_token(token) or {}
+    username = state.system.verify_token(token)
+    if not username:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED, detail="登录已过期，请重新登录"
+        )
+    if claims.get("mc"):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="当前账号仍在使用初始密码，请先修改密码后再使用其它功能",
+        )
+    role = state.system.role_of(username) or "operator"
+    if role == "viewer":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="只读账号无权执行该操作，请联系管理员",
+        )
     return username
 
 
 async def require_api_token(authorization: str = Header(default="")) -> str:
-    """前端/API 访问鉴权：接受管理员登录 JWT，或配置的静态 API_TOKEN。"""
+    """前端/API 访问鉴权：接受登录 JWT，或配置的静态 API_TOKEN。"""
     token = _bearer_token(authorization)
     if token and state.system is not None:
         username = state.system.verify_token(token)

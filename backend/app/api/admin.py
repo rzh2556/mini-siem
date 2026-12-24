@@ -29,6 +29,10 @@ from app.models.schemas import (
     GeoConfigUpdate,
     GeoTestRequest,
     SettingsUpdate,
+    UserCreate,
+    UserInfo,
+    UserList,
+    UserUpdate,
 )
 from app.state import state
 from app.system.env_file import default_env_path, update_env_file
@@ -515,4 +519,94 @@ async def test_geoip(payload: GeoTestRequest) -> dict[str, Any]:
             raise HTTPException(status_code=400, detail="请求地址模板必须包含 {ip} 占位符")
         return await resolver.test_with(payload.ip, temp, force_online=payload.force_online)
     return await resolver.test(payload.ip, force_online=payload.force_online)
+
+
+# ---------------- 多用户与主机归属 ----------------
+
+
+def _require_system():
+    """取系统库；未初始化时 503。"""
+    if state.system is None:
+        raise HTTPException(status_code=503, detail="系统尚未初始化完成，请稍后重试")
+    return state.system
+
+
+def _user_info(row: dict[str, Any], hosts: list[str]) -> UserInfo:
+    """把账号行 + 主机归属拼成接口返回结构。"""
+    return UserInfo(
+        username=row["username"],
+        role=row.get("role") or "operator",
+        display_name=row.get("display_name"),
+        enabled=bool(row.get("enabled", 1)),
+        must_change_password=bool(row.get("must_change", 0)),
+        created_at=row.get("created_at") or "",
+        hosts=hosts,
+    )
+
+
+@router.get("/users", response_model=UserList, summary="账号列表")
+async def list_users() -> dict[str, Any]:
+    """列出所有账号及其负责的主机（管理员专用）。"""
+    system = _require_system()
+    items = [_user_info(row, system.user_hosts(row["username"])) for row in system.list_users()]
+    return {"items": items}
+
+
+@router.post("/users", response_model=UserInfo, status_code=201, summary="创建账号")
+async def create_user(payload: UserCreate) -> dict[str, Any]:
+    """管理员创建新账号并分配负责的主机范围。"""
+    system = _require_system()
+    try:
+        row = system.create_user(
+            payload.username,
+            payload.password,
+            role=payload.role,
+            display_name=payload.display_name,
+            must_change=payload.must_change_password,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    hosts = system.set_user_hosts(payload.username, payload.hosts)
+    logger.info("管理员创建账号 %s（角色 %s，负责主机 %s 台）", payload.username, payload.role, len(hosts))
+    return _user_info(row, hosts)
+
+
+@router.patch("/users/{username}", response_model=UserInfo, summary="修改账号")
+async def update_user(username: str, payload: UserUpdate) -> dict[str, Any]:
+    """修改账号角色 / 显示名 / 启用状态 / 重置密码 / 调整负责主机。"""
+    system = _require_system()
+    row = system.get_user(username)
+    if not row:
+        raise HTTPException(status_code=404, detail="账号不存在")
+    # 防止把最后一个管理员降级或停用，导致系统无人可管理
+    if username == settings.admin_username and (payload.role is not None and payload.role != "admin" or payload.enabled is False):
+        raise HTTPException(status_code=400, detail="不能降级或停用内置管理员账号")
+    updated = system.update_user(
+        username,
+        role=payload.role,
+        display_name=payload.display_name,
+        enabled=payload.enabled,
+    )
+    if updated is None:
+        raise HTTPException(status_code=404, detail="账号不存在")
+    if payload.password:
+        system.set_password(username, payload.password, must_change=True)
+    hosts = system.user_hosts(username)
+    if payload.hosts is not None:
+        hosts = system.set_user_hosts(username, payload.hosts)
+    logger.info("管理员修改了账号 %s", username)
+    return _user_info(updated, hosts)
+
+
+@router.delete("/users/{username}", summary="删除账号")
+async def delete_user(username: str) -> dict[str, Any]:
+    """删除账号（不能删除内置管理员）。"""
+    system = _require_system()
+    if username == settings.admin_username:
+        raise HTTPException(status_code=400, detail="不能删除内置管理员账号")
+    if not system.get_user(username):
+        raise HTTPException(status_code=404, detail="账号不存在")
+    system.delete_user(username)
+    logger.info("管理员删除了账号 %s", username)
+    return {"deleted": True}
 

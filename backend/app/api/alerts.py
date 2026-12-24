@@ -12,8 +12,10 @@ from app.api.utils import (
     parse_time,
     require_admin,
     require_api_token,
+    require_operator,
     time_range_filter,
 )
+from app.api.scope import can_access_host as _can_access, host_filter, require_host_access
 from app.engine import ai
 from app.engine.firewall import FirewallError, FirewallManager, format_ban_row
 from app.models.schemas import AlertBanRequest, AlertUpdate, BulkAlertUpdate, SearchResult
@@ -57,6 +59,7 @@ async def list_alerts(
         default=False,
         description="静默筛选：false（默认）只看正常告警，true 只看静默栏，不传/忽略则全看",
     ),
+    operator: str = Depends(require_api_token),
 ) -> dict[str, Any]:
     """按条件分页查询告警，默认按最近发生时间倒序。"""
     sort_field = sort if sort in SORT_FIELDS else DEFAULT_SORT_FIELD
@@ -84,6 +87,10 @@ async def list_alerts(
         filters.append({"bool": {"must_not": [{"term": {"silenced": True}}]}})
     elif silenced is True:
         filters.append({"term": {"silenced": True}})
+    # 数据范围：非管理员只能看到分配给自己负责的主机
+    scope = host_filter(operator, host)
+    if scope:
+        filters.append(scope)
 
     must: list[dict[str, Any]] = []
     if keyword:
@@ -113,31 +120,54 @@ async def list_alerts(
 
 
 @router.get("/{alert_id}", summary="告警详情")
-async def get_alert(alert_id: str) -> dict[str, Any]:
+async def get_alert(alert_id: str, operator: str = Depends(require_api_token)) -> dict[str, Any]:
     """获取单条告警详情（含原始日志样本）。"""
     alert = await state.storage.get_doc(state.storage.alert_index, alert_id)
     if not alert:
         raise HTTPException(status_code=404, detail="告警不存在")
+    require_host_access(operator, alert.get("host"))
     return alert
 
 
-@router.patch("/{alert_id}", summary="更新告警状态", dependencies=[Depends(require_admin)])
-async def update_alert(alert_id: str, payload: AlertUpdate) -> dict[str, Any]:
+@router.patch("/{alert_id}", summary="更新告警状态")
+async def update_alert(
+    alert_id: str, payload: AlertUpdate, operator: str = Depends(require_operator)
+) -> dict[str, Any]:
     """更新告警处理状态与备注（open/acknowledged/closed）。"""
+    alert = await state.storage.get_doc(state.storage.alert_index, alert_id)
+    if not alert:
+        raise HTTPException(status_code=404, detail="告警不存在")
+    require_host_access(operator, alert.get("host"))
     patch: dict[str, Any] = {"updated_at": datetime.now(timezone.utc).isoformat()}
     if payload.status:
         patch["status"] = payload.status
     if payload.comment is not None:
         patch["ack_comment"] = payload.comment
-    if not await state.storage.update_alert(alert_id, patch):
-        raise HTTPException(status_code=404, detail="告警不存在")
+    await state.storage.update_alert(alert_id, patch)
     return await state.storage.get_doc(state.storage.alert_index, alert_id)
 
 
-@router.post("/bulk", summary="批量更新告警状态", dependencies=[Depends(require_admin)])
-async def bulk_update(payload: BulkAlertUpdate) -> dict[str, Any]:
-    """批量修改告警状态，用于一键处理同类告警（id 列表由存储层分块处理）。"""
-    query = {"terms": {"_id": payload.ids}}
+@router.post("/bulk", summary="批量更新告警状态")
+async def bulk_update(
+    payload: BulkAlertUpdate, operator: str = Depends(require_operator)
+) -> dict[str, Any]:
+    """批量修改告警状态，用于一键处理同类告警（id 列表由存储层分块处理）。
+
+    非管理员只能批量处理自己负责的主机的告警，越权 ID 会被忽略。
+    """
+    ids = list(payload.ids)
+    if operator != "__api_token__" and state.system is not None:
+        role = state.system.role_of(operator)
+        if role != "admin":
+            allowed: list[str] = []
+            for alert_id in ids:
+                alert = await state.storage.get_doc(state.storage.alert_index, alert_id)
+                if alert and _can_access(operator, alert.get("host")):
+                    allowed.append(alert_id)
+            ids = allowed
+    if not ids:
+        return {"updated": 0}
+    query = {"terms": {"_id": ids}}
     script = {
         "source": "ctx._source.status = params.status; ctx._source.updated_at = params.now;",
         "lang": "painless",
@@ -212,7 +242,9 @@ def _active_ban_for(ip: str) -> dict[str, Any] | None:
 
 
 @router.get("/{alert_id}/analysis", summary="查看该告警的历史 AI 研判")
-async def get_analysis(alert_id: str, limit: int = Query(default=5, ge=1, le=20)) -> dict[str, Any]:
+async def get_analysis(
+    alert_id: str, limit: int = Query(default=5, ge=1, le=20), operator: str = Depends(require_api_token)
+) -> dict[str, Any]:
     """返回某条告警最近一次的研判结果与历史记录（不会触发新的模型调用）。"""
     if state.system is None:
         raise HTTPException(status_code=503, detail="系统尚未初始化完成，请稍后重试")
@@ -221,15 +253,11 @@ async def get_analysis(alert_id: str, limit: int = Query(default=5, ge=1, le=20)
     return {"alert_id": alert_id, "latest": history[0] if history else None, "history": history}
 
 
-@router.post(
-    "/{alert_id}/analyze",
-    summary="用 AI 分析这一条告警",
-    dependencies=[Depends(require_admin)],
-)
+@router.post("/{alert_id}/analyze", summary="用 AI 分析这一条告警")
 async def analyze_alert(
     alert_id: str,
     force: bool = Query(default=False, description="忽略缓存，强制重新分析"),
-    operator: str = Depends(require_admin),
+    operator: str = Depends(require_operator),
 ) -> dict[str, Any]:
     """把「这一条告警」连同有限条日志样本发给大模型，返回研判结论。
 
@@ -238,6 +266,7 @@ async def analyze_alert(
     """
     config = _ai_ready()
     alert = await _load_alert(alert_id)
+    require_host_access(operator, alert.get("host"))
 
     assert state.system is not None
     if not force:
@@ -279,10 +308,13 @@ async def delete_analysis(alert_id: str) -> dict[str, Any]:
 
 
 @router.get("/{alert_id}/firewall", summary="查看该告警源 IP 的封禁状态")
-async def get_alert_firewall(alert_id: str) -> dict[str, Any]:
+async def get_alert_firewall(
+    alert_id: str, operator: str = Depends(require_api_token)
+) -> dict[str, Any]:
     """返回该告警源 IP 当前是否处于封禁中，供详情页展示按钮状态。"""
     firewall = _require_firewall()
     alert = await _load_alert(alert_id)
+    require_host_access(operator, alert.get("host"))
     src_ip = str(alert.get("src_ip") or "")
     banned = _active_ban_for(src_ip)
     status = await firewall.status()
@@ -297,19 +329,16 @@ async def get_alert_firewall(alert_id: str) -> dict[str, Any]:
     }
 
 
-@router.post(
-    "/{alert_id}/ban",
-    summary="封禁该告警的源 IP",
-    dependencies=[Depends(require_admin)],
-)
+@router.post("/{alert_id}/ban", summary="封禁该告警的源 IP")
 async def ban_alert_source(
     alert_id: str,
     payload: AlertBanRequest | None = None,
-    operator: str = Depends(require_admin),
+    operator: str = Depends(require_operator),
 ) -> dict[str, Any]:
     """在告警详情页一键封禁源 IP（真实下发，不受演练模式限制）。"""
     firewall = _require_firewall()
     alert = await _load_alert(alert_id)
+    require_host_access(operator, alert.get("host"))
     src_ip = str(alert.get("src_ip") or "").strip()
     if not src_ip:
         raise HTTPException(status_code=400, detail="该告警没有源 IP，无法封禁")
@@ -339,12 +368,12 @@ async def ban_alert_source(
 @router.delete(
     "/{alert_id}/ban",
     summary="解封该告警的源 IP",
-    dependencies=[Depends(require_admin)],
 )
-async def unban_alert_source(alert_id: str, operator: str = Depends(require_admin)) -> dict[str, Any]:
+async def unban_alert_source(alert_id: str, operator: str = Depends(require_operator)) -> dict[str, Any]:
     """解封该告警源 IP（等价于在系统设置里解封）。"""
     firewall = _require_firewall()
     alert = await _load_alert(alert_id)
+    require_host_access(operator, alert.get("host"))
     src_ip = str(alert.get("src_ip") or "").strip()
     if not src_ip:
         raise HTTPException(status_code=400, detail="该告警没有源 IP")

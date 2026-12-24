@@ -357,7 +357,40 @@ export interface SigmaImportResponse {
   items: SigmaImportItem[];
 }
 
-/** 管理员登录入参 */
+/** 账号角色：admin 管理员 / operator 处置人员 / viewer 只读观察者 */
+export type UserRole = 'admin' | 'operator' | 'viewer';
+
+/** 账号信息（不含密码） */
+export interface AdminUserInfo {
+  username: string;
+  role: UserRole;
+  display_name?: string | null;
+  enabled: boolean;
+  must_change_password: boolean;
+  created_at: string;
+  hosts: string[];
+}
+
+/** 创建账号入参 */
+export interface UserCreatePayload {
+  username: string;
+  password: string;
+  role: UserRole;
+  display_name?: string | null;
+  must_change_password?: boolean;
+  hosts?: string[];
+}
+
+/** 修改账号入参 */
+export interface UserUpdatePayload {
+  role?: UserRole;
+  display_name?: string | null;
+  enabled?: boolean;
+  password?: string;
+  hosts?: string[];
+}
+
+/** 登录入参 */
 export interface LoginRequest {
   username: string;
   password: string;
@@ -371,6 +404,8 @@ export interface LoginResponse {
   username: string;
   /** 是否必须先修改默认密码 */
   must_change_password: boolean;
+  role?: UserRole;
+  display_name?: string | null;
 }
 
 /** 当前登录用户 */
@@ -378,6 +413,10 @@ export interface CurrentUser {
   username: string;
   /** 是否仍在使用初始密码（为 true 时后端除改密外的接口一律 403） */
   must_change_password: boolean;
+  role?: UserRole;
+  display_name?: string | null;
+  /** 负责的主机名列表；管理员不受限时为空/未返回 */
+  hosts?: string[] | null;
 }
 
 /** 修改密码入参 */

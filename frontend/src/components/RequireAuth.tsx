@@ -9,7 +9,12 @@ import { fetchMe } from '../api/endpoints';
 /** 登录用户信息（字段名在此处转成前端习惯的驼峰） */
 export interface AuthUser {
   username: string;
+  displayName?: string | null;
+  /** 角色：admin 管理员 / operator 处置人员 / viewer 只读观察者 */
+  role: 'admin' | 'operator' | 'viewer';
   mustChangePassword: boolean;
+  /** 负责的主机；管理员不受限时为 null */
+  hosts: string[] | null;
 }
 
 const AuthContext = createContext<AuthUser | null>(null);
@@ -44,7 +49,13 @@ export default function RequireAuth({ children }: RequireAuthProps) {
         if (cancelled) {
           return;
         }
-        setUser({ username: me.username, mustChangePassword: Boolean(me.must_change_password) });
+        setUser({
+          username: me.username,
+          displayName: me.display_name ?? null,
+          role: (me.role as AuthUser['role']) ?? 'admin',
+          mustChangePassword: Boolean(me.must_change_password),
+          hosts: me.hosts ?? null,
+        });
         setStatus('ok');
       })
       .catch(() => {
@@ -70,4 +81,17 @@ export default function RequireAuth({ children }: RequireAuthProps) {
     return <Navigate to={`/login?redirect=${redirect}`} replace />;
   }
   return <AuthContext.Provider value={user}>{children}</AuthContext.Provider>;
+}
+
+/** 仅管理员可访问的路由包装：非管理员看到无权提示，而不是白屏或进入管理页。 */
+export function AdminOnly({ children }: { children: ReactNode }) {
+  const user = useAuthUser();
+  if (user && user.role !== 'admin') {
+    return (
+      <div style={{ display: 'flex', justifyContent: 'center', alignItems: 'center', height: '50vh' }}>
+        <Spin size="large" tip="当前账号无权访问该页面，仅管理员可用" />
+      </div>
+    );
+  }
+  return <>{children}</>;
 }

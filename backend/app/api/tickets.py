@@ -6,7 +6,8 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 
-from app.api.utils import parse_page, require_admin, require_api_token
+from app.api.utils import parse_page, require_admin, require_api_token, require_operator
+from app.api.scope import visible_hosts, can_access_host
 from app.models.schemas import (
     TicketComment,
     TicketCreate,
@@ -47,6 +48,7 @@ async def list_tickets(
     priority: str | None = None,
     keyword: str | None = Query(default=None, description="标题 / 描述 / 主机名"),
     overdue_only: bool = Query(default=False, description="只看已超期未关闭的工单"),
+    operator: str = Depends(require_api_token),
 ) -> dict[str, Any]:
     """按状态 / 处理人 / 优先级 / 关键词筛选并分页。"""
     total, items = await asyncio.to_thread(
@@ -58,6 +60,7 @@ async def list_tickets(
         priority=priority,
         keyword=keyword,
         overdue_only=overdue_only,
+        hostnames=visible_hosts(operator),
     )
     return {"total": total, "items": items}
 
@@ -69,7 +72,7 @@ async def ticket_by_alert(alert_id: str) -> dict[str, Any]:
 
 
 @router.post("", status_code=201, summary="创建工单")
-async def create_ticket(payload: TicketCreate, operator: str = Depends(require_admin)) -> dict[str, Any]:
+async def create_ticket(payload: TicketCreate, operator: str = Depends(require_operator)) -> dict[str, Any]:
     """新建工单；可从告警详情页带出告警上下文。"""
     store = _store()
     data = payload.model_dump()
@@ -85,6 +88,11 @@ async def create_ticket(payload: TicketCreate, operator: str = Depends(require_a
             data.setdefault("severity", alert.get("severity"))
             data["risk_score"] = data.get("risk_score") or alert.get("risk_score") or 0.0
             data["title"] = data.get("title") or f"{alert.get('rule_name')} · {alert.get('host') or ''}"
+    # 非管理员只能在可见主机范围内创建工单
+    if operator != "__api_token__" and state.system is not None:
+        if state.system.role_of(operator) != "admin":
+            if not can_access_host(operator, data.get("host")):
+                raise HTTPException(status_code=403, detail="无权为该主机的告警创建工单")
     try:
         ticket = await asyncio.to_thread(
             store.create,
@@ -105,20 +113,31 @@ async def create_ticket(payload: TicketCreate, operator: str = Depends(require_a
 
 
 @router.get("/{ticket_id}", summary="工单详情")
-async def get_ticket(ticket_id: int) -> dict[str, Any]:
+async def get_ticket(
+    ticket_id: int, operator: str = Depends(require_api_token)
+) -> dict[str, Any]:
     """返回工单及其全部处置记录。"""
     ticket = await asyncio.to_thread(_store().get, ticket_id)
     if not ticket:
         raise HTTPException(status_code=404, detail="工单不存在")
+    if operator != "__api_token__" and state.system is not None:
+        if state.system.role_of(operator) != "admin":
+            if not can_access_host(operator, ticket.get("host")):
+                raise HTTPException(status_code=403, detail="无权访问该工单")
     return ticket
 
 
 @router.patch("/{ticket_id}", summary="更新工单")
 async def update_ticket(
-    ticket_id: int, payload: TicketUpdate, operator: str = Depends(require_admin)
+    ticket_id: int, payload: TicketUpdate, operator: str = Depends(require_operator)
 ) -> dict[str, Any]:
     """状态流转 / 指派 / 调整优先级 / 填写处置结论。"""
     store = _store()
+    existing = await asyncio.to_thread(store.get, ticket_id)
+    if existing and operator != "__api_token__" and state.system is not None:
+        if state.system.role_of(operator) != "admin":
+            if not can_access_host(operator, existing.get("host")):
+                raise HTTPException(status_code=403, detail="无权修改该工单")
     try:
         ticket = await asyncio.to_thread(
             store.update,
@@ -147,9 +166,14 @@ async def update_ticket(
 
 @router.post("/{ticket_id}/comments", summary="追加处置记录")
 async def add_comment(
-    ticket_id: int, payload: TicketComment, operator: str = Depends(require_admin)
+    ticket_id: int, payload: TicketComment, operator: str = Depends(require_operator)
 ) -> dict[str, Any]:
     """在工单上追加一条处置记录。"""
+    existing = await asyncio.to_thread(_store().get, ticket_id)
+    if existing and operator != "__api_token__" and state.system is not None:
+        if state.system.role_of(operator) != "admin":
+            if not can_access_host(operator, existing.get("host")):
+                raise HTTPException(status_code=403, detail="无权评论该工单")
     try:
         return await asyncio.to_thread(_store().add_comment, ticket_id, payload.content, operator)
     except TicketError as exc:

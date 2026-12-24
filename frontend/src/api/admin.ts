@@ -5,6 +5,7 @@ import type {
   AIConfigResponse,
   AIConfigSaveResponse,
   AITestResponse,
+  AdminUserInfo,
   AuditListResult,
   EditableSettings,
   FirewallBanRequest,
@@ -20,6 +21,8 @@ import type {
   SettingsResponse,
   SettingsSaveResponse,
   SystemInfo,
+  UserCreatePayload,
+  UserUpdatePayload,
 } from './types';
 
 // ---------------------------------------------------------------- 运行参数
@@ -185,5 +188,39 @@ export async function fetchAuditLogs(params: {
 /** 按保留期清理审计记录（days=0 表示全部清空）。 */
 export async function purgeAuditLogs(days = 0): Promise<{ deleted: number }> {
   const { data } = await client.delete<{ deleted: number }>('/admin/audit', { params: { days } });
+  return data;
+}
+
+// ---------------------------------------------------------------- 账号管理
+
+/** 列出全部账号及负责主机。 */
+export async function fetchUsers(): Promise<{ items: AdminUserInfo[] }> {
+  const { data } = await client.get<{ items: AdminUserInfo[] }>('/admin/users');
+  return data;
+}
+
+/** 创建账号并分配负责主机。 */
+export async function createAdminUser(payload: UserCreatePayload): Promise<AdminUserInfo> {
+  const { data } = await client.post<AdminUserInfo>('/admin/users', payload);
+  return data;
+}
+
+/** 修改账号（角色 / 显示名 / 启停 / 重置密码 / 主机范围）。 */
+export async function updateAdminUser(
+  username: string,
+  payload: UserUpdatePayload,
+): Promise<AdminUserInfo> {
+  const { data } = await client.patch<AdminUserInfo>(
+    `/admin/users/${encodeURIComponent(username)}`,
+    payload,
+  );
+  return data;
+}
+
+/** 删除账号。 */
+export async function deleteAdminUser(username: string): Promise<{ deleted: boolean }> {
+  const { data } = await client.delete<{ deleted: boolean }>(
+    `/admin/users/${encodeURIComponent(username)}`,
+  );
   return data;
 }

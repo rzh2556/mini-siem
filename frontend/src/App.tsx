@@ -3,7 +3,7 @@ import { lazy, Suspense } from 'react';
 import { Spin } from 'antd';
 import { Navigate, Route, Routes } from 'react-router-dom';
 import AppLayout from './components/AppLayout';
-import RequireAuth from './components/RequireAuth';
+import RequireAuth, { AdminOnly } from './components/RequireAuth';
 import Login from './pages/Login';
 
 // 业务页面按路由拆包：Dashboard/AttackMapPage 各自带着 echarts、leaflet，
@@ -25,6 +25,7 @@ const Response = lazy(() => import('./pages/Response'));
 const Screen = lazy(() => import('./pages/Screen'));
 const Silence = lazy(() => import('./pages/Silence'));
 const AdminSettings = lazy(() => import('./pages/AdminSettings'));
+const UserManagement = lazy(() => import('./pages/UserManagement'));
 
 /** 分包加载期间的占位，避免整页空白 */
 function PageFallback() {
@@ -77,8 +78,9 @@ export default function App() {
                   <Route path="/reports" element={<Reports />} />
                   <Route path="/response" element={<Response />} />
                   <Route path="/silence" element={<Silence />} />
-                  <Route path="/rules" element={<Rules />} />
-                  <Route path="/admin" element={<AdminSettings />} />
+                  <Route path="/rules" element={<AdminOnly><Rules /></AdminOnly>} />
+                  <Route path="/admin" element={<AdminOnly><AdminSettings /></AdminOnly>} />
+                  <Route path="/users" element={<AdminOnly><UserManagement /></AdminOnly>} />
                   <Route path="*" element={<Navigate to="/" replace />} />
                 </Routes>
               </Suspense>

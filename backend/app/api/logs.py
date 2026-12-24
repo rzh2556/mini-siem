@@ -6,6 +6,7 @@ from typing import Any
 from fastapi import APIRouter, Depends, HTTPException, Query
 
 from app.api.utils import parse_page, parse_time, require_admin, require_api_token, time_range_filter
+from app.api.scope import host_filter, require_host_access
 from app.models.schemas import BulkLogDelete, DeleteResult, SearchResult, UploadBatchList
 from app.state import state
 
@@ -30,6 +31,7 @@ async def search_logs(
     order: str = Query(default="desc", pattern="^(asc|desc)$"),
     page: int = Query(default=1, ge=1),
     size: int = Query(default=20, ge=1, le=200),
+    operator: str = Depends(require_api_token),
 ) -> dict[str, Any]:
     """按多条件检索归一化日志，返回分页结果。"""
     filters: list[dict[str, Any]] = []
@@ -48,6 +50,10 @@ async def search_logs(
         filters.append({"term": {"matched_rules": matched_rule}})
     if time_filter := time_range_filter("@timestamp", parse_time(time_from), parse_time(time_to)):
         filters.append(time_filter)
+    # 数据范围：非管理员只能检索自己负责主机的日志（与用户指定的 host 取交集）
+    scope = host_filter(operator, host)
+    if scope:
+        filters.append(scope)
 
     must: list[dict[str, Any]] = []
     if q:
@@ -86,10 +92,19 @@ async def search_logs(
 
 
 @router.get("/filters", summary="获取检索筛选项")
-async def log_filters(hours: int = Query(default=24, ge=1, le=720)) -> dict[str, Any]:
-    """返回最近一段时间内出现过的日志类型、主机、等级，供前端下拉框使用。"""
+async def log_filters(
+    hours: int = Query(default=24, ge=1, le=720),
+    operator: str = Depends(require_api_token),
+) -> dict[str, Any]:
+    """返回最近一段时间内出现过的日志类型、主机、等级，供前端下拉框使用。
+
+    只汇总当前账号可见范围内的主机，避免通过筛选项泄露其它主机的存在。
+    """
     start = parse_time(f"{hours}h")
-    query = {"range": {"@timestamp": {"gte": start.isoformat()}}}
+    query: dict[str, Any] = {"range": {"@timestamp": {"gte": start.isoformat()}}}
+    scope = host_filter(operator)
+    if scope:
+        query = {"bool": {"filter": [scope, query]}}
     aggs = {
         "source_types": {"terms": {"field": "source_type", "size": 20}},
         "hosts": {"terms": {"field": "host", "size": 50}},

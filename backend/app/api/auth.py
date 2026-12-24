@@ -101,22 +101,30 @@ async def login(payload: LoginRequest, request: Request) -> LoginResponse:
 
     _clear_failures(f"user:{username}", f"ip:{client_ip}")
     token, expires_at = state.system.issue_token(user["username"])
-    logger.info("管理员登录成功：%s（来源 %s）", user["username"], client_ip)
+    logger.info("登录成功：%s（来源 %s）", user["username"], client_ip)
     return LoginResponse(
         access_token=token,
         expires_at=expires_at,
         username=user["username"],
         must_change_password=user["must_change"],
+        role=user.get("role", "operator"),
+        display_name=user.get("display_name"),
     )
 
 
 @router.get("/me", summary="当前登录用户")
 async def me(username: str = Depends(require_login)) -> dict[str, object]:
-    """返回当前登录用户名（前端用于校验令牌是否仍然有效）。"""
+    """返回当前登录用户名、角色与可见范围（前端用于校验令牌与菜单控制）。"""
     assert state.system is not None
+    from app.api.scope import visible_hosts
+
     return {
         "username": username,
         "must_change_password": state.system.must_change_password(username),
+        "role": state.system.role_of(username) or "operator",
+        "display_name": (state.system.get_user(username) or {}).get("display_name"),
+        # 管理员返回 None（不限主机）；受限账号返回其负责的主机列表
+        "hosts": visible_hosts(username),
     }
 
 
@@ -136,11 +144,12 @@ async def change_password(
     if not state.system.change_password(username, payload.old_password, payload.new_password):
         raise HTTPException(status_code=400, detail="原密码不正确")
     token, expires_at = state.system.issue_token(username)
-    logger.info("管理员 %s 已修改登录密码，旧令牌已失效", username)
+    logger.info("%s 已修改登录密码，旧令牌已失效", username)
     return {
         "message": "密码修改成功",
         "access_token": token,
         "expires_at": expires_at,
         "username": username,
         "must_change_password": False,
+        "role": state.system.role_of(username) or "operator",
     }

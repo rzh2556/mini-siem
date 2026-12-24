@@ -12,7 +12,8 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 
-from app.api.utils import parse_page, require_admin, require_api_token
+from app.api.utils import parse_page, require_admin, require_api_token, require_operator
+from app.api.scope import resolve_hosts, require_host_access, visible_hosts
 from app.config import settings
 from app.models.schemas import (
     Asset,
@@ -76,8 +77,10 @@ async def list_assets(
     source: str | None = Query(default=None, description="manual / auto"),
     sort: str = Query(default="last_seen"),
     order: str = Query(default="desc", pattern="^(asc|desc)$"),
+    operator: str = Depends(require_api_token),
 ) -> dict[str, Any]:
     """按重要性 / 类型 / 部门 / 状态 / 来源 / 关键词筛选并分页。"""
+    scope_hosts = visible_hosts(operator)
     total, items = await _run(
         _store().list,
         page=page,
@@ -90,6 +93,7 @@ async def list_assets(
         source=source,
         sort=sort,
         order=order,
+        hostnames=scope_hosts,
     )
     discovery = _discovery()
     return {
@@ -140,11 +144,14 @@ async def remove_ignored(hostname: str, _: str = Depends(require_admin)) -> dict
 
 
 @router.get("/{asset_id}", response_model=Asset, summary="资产详情")
-async def get_asset(asset_id: str) -> dict[str, Any]:
+async def get_asset(
+    asset_id: str, operator: str = Depends(require_api_token)
+) -> dict[str, Any]:
     """按 ID 读取资产。"""
     asset = await _run(_store().get, asset_id)
     if not asset:
         raise HTTPException(status_code=404, detail="资产不存在")
+    require_host_access(operator, asset.get("hostname"))
     return asset
 
 
@@ -154,6 +161,7 @@ async def asset_alerts(
     hours: int = Query(default=168, ge=1, le=2160),
     page: int = Query(default=1, ge=1),
     size: int = Query(default=20, ge=1, le=200),
+    operator: str = Depends(require_api_token),
 ) -> dict[str, Any]:
     """按主机名反查告警。
 
@@ -164,6 +172,7 @@ async def asset_alerts(
     asset = await _run(store.get, asset_id)
     if not asset:
         raise HTTPException(status_code=404, detail="资产不存在")
+    require_host_access(operator, asset.get("hostname"))
     if state.storage is None:
         raise HTTPException(status_code=503, detail="存储后端尚未就绪")
 
@@ -200,13 +209,16 @@ async def asset_alerts(
 
 @router.get("/{asset_id}/trend", summary="该资产的日志量趋势")
 async def asset_trend(
-    asset_id: str, hours: int = Query(default=24, ge=1, le=168)
+    asset_id: str,
+    hours: int = Query(default=24, ge=1, le=168),
+    operator: str = Depends(require_api_token),
 ) -> dict[str, Any]:
     """返回该资产按时间分桶的日志量与告警量，供详情抽屉画折线。"""
     store = _store()
     asset = await _run(store.get, asset_id)
     if not asset:
         raise HTTPException(status_code=404, detail="资产不存在")
+    require_host_access(operator, asset.get("hostname"))
     if state.storage is None:
         raise HTTPException(status_code=503, detail="存储后端尚未就绪")
 

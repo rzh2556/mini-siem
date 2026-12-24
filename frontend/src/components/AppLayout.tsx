@@ -43,6 +43,7 @@ import {
   SettingOutlined,
   SlidersOutlined,
   StopOutlined,
+  TeamOutlined,
   ThunderboltOutlined,
   UserOutlined,
 } from '@ant-design/icons';
@@ -60,8 +61,8 @@ interface NavItem {
   label: string;
 }
 
-/** 导航分组 */
-const NAV_GROUPS: Array<{ title: string; items: NavItem[] }> = [
+/** 导航分组（adminOnly 表示仅管理员可见） */
+const NAV_GROUPS: Array<{ title: string; adminOnly?: boolean; items: NavItem[] }> = [
   {
     title: '概览',
     items: [
@@ -99,9 +100,11 @@ const NAV_GROUPS: Array<{ title: string; items: NavItem[] }> = [
   },
   {
     title: '配置',
+    adminOnly: true,
     items: [
       { key: '/rules', icon: <SlidersOutlined />, label: '规则管理' },
       { key: '/admin', icon: <SettingOutlined />, label: '系统设置' },
+      { key: '/users', icon: <TeamOutlined />, label: '用户与权限' },
     ],
   },
 ];
@@ -124,6 +127,8 @@ const PAGE_TITLES: Record<string, string> = {
   '/silence': '告警静默',
   '/rules': '规则管理',
   '/admin': '系统设置',
+  '/users': '用户与权限',
+  '/screen': '态势大屏',
 };
 
 /** 布局属性 */
@@ -146,7 +151,6 @@ export default function AppLayout({ children }: AppLayoutProps) {
   const [healthFailed, setHealthFailed] = useState(false);
   // 用户名与是否需要改密均由 RequireAuth 统一拉取一次，这里只读取，不再单独请求 /auth/me
   const authUser = useAuthUser();
-  const username = authUser?.username ?? '';
   const [mustChangePassword, setMustChangePassword] = useState(
     authUser?.mustChangePassword ?? false,
   );
@@ -207,33 +211,54 @@ export default function AppLayout({ children }: AppLayoutProps) {
     navigate('/login', { replace: true });
   };
 
+  const role = authUser?.role ?? 'admin';
+  const displayName = authUser?.displayName || authUser?.username || '管理员';
+  const roleLabel = role === 'admin' ? '管理员' : role === 'operator' ? '处置人员' : '只读观察者';
+
   /** 用户下拉菜单 */
   const userMenu = {
     items: [
+      {
+        key: 'whoami',
+        disabled: true,
+        label: (
+          <span style={{ fontSize: 12 }}>
+            {displayName} · {roleLabel}
+          </span>
+        ),
+      },
+      { type: 'divider' as const },
       { key: 'password', icon: <KeyOutlined />, label: '修改密码' },
+      ...(role === 'admin'
+        ? [{ key: 'users', icon: <TeamOutlined />, label: '用户与权限' }]
+        : []),
       { type: 'divider' as const },
       { key: 'logout', icon: <LogoutOutlined />, label: '退出登录', danger: true },
     ],
     onClick: ({ key }: { key: string }) => {
       if (key === 'password') {
         setPasswordOpen(true);
+      } else if (key === 'users') {
+        navigate('/users');
       } else if (key === 'logout') {
         handleLogout();
       }
     },
   };
 
-  /** 侧边导航菜单（分组渲染，链接与选中态由 key 决定） */
-  const menuItems = NAV_GROUPS.map((group) => ({
-    key: group.title,
-    type: 'group' as const,
-    label: group.title,
-    children: group.items.map((item) => ({
-      key: item.key,
-      icon: item.icon,
-      label: <Link to={item.key}>{item.label}</Link>,
-    })),
-  }));
+  /** 侧边导航菜单：按角色过滤分组（配置类仅管理员可见） */
+  const menuItems = NAV_GROUPS.filter((group) => !group.adminOnly || role === 'admin').map(
+    (group) => ({
+      key: group.title,
+      type: 'group' as const,
+      label: group.title,
+      children: group.items.map((item) => ({
+        key: item.key,
+        icon: item.icon,
+        label: <Link to={item.key}>{item.label}</Link>,
+      })),
+    }),
+  );
 
   const navMenu = (
     <Menu
@@ -348,7 +373,7 @@ export default function AppLayout({ children }: AppLayoutProps) {
             <Dropdown menu={userMenu} placement="bottomRight" trigger={['click']}>
               <button type="button" className="app-user" aria-label="账号菜单">
                 <Avatar size={28} className="app-user__avatar" icon={<UserOutlined />} />
-                <span className="app-user__name">{username || '管理员'}</span>
+                <span className="app-user__name">{displayName}</span>
               </button>
             </Dropdown>
           </div>
