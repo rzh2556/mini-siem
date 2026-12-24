@@ -24,12 +24,14 @@ import { DeleteOutlined, EditOutlined, PlusOutlined, ReloadOutlined } from '@ant
 import { createArticle, deleteArticle, fetchArticle, fetchArticles, updateArticle } from '../api/endpoints';
 import type { KbArticle } from '../api/types';
 import { formatTime } from '../utils/format';
+import { usePermissions } from '../components/RequireAuth';
 
 /** 常用分类 */
 const CATEGORY_SUGGESTIONS = ['处置手册', '分析方法', '规则说明', '攻击手法', '应急响应', '其他'];
 
 /** 渲染知识库页面。 */
 export default function Knowledge() {
+  const { isAdmin } = usePermissions();
   const [items, setItems] = useState<KbArticle[]>([]);
   const [total, setTotal] = useState(0);
   const [categories, setCategories] = useState<Record<string, number>>({});
@@ -121,9 +123,11 @@ export default function Knowledge() {
           <Button icon={<ReloadOutlined />} onClick={load}>
             刷新
           </Button>
-          <Button type="primary" icon={<PlusOutlined />} onClick={() => openEditor(null)}>
-            新建知识
-          </Button>
+          {isAdmin ? (
+            <Button type="primary" icon={<PlusOutlined />} onClick={() => openEditor(null)}>
+              新建知识
+            </Button>
+          ) : null}
         </div>
       </div>
 
@@ -192,25 +196,27 @@ export default function Knowledge() {
                 </Space>
               }
               extra={
-                <Space size={2} onClick={(event) => event.stopPropagation()}>
-                  <Button size="small" type="text" icon={<EditOutlined />} onClick={() => openEditor(article)} />
-                  <Popconfirm
-                    title="删除这条知识？"
-                    okText="删除"
-                    okButtonProps={{ danger: true }}
-                    cancelText="取消"
-                    onConfirm={() => {
-                      deleteArticle(article.id)
-                        .then(() => {
-                          message.success('已删除');
-                          load();
-                        })
-                        .catch(() => undefined);
-                    }}
-                  >
-                    <Button size="small" type="text" danger icon={<DeleteOutlined />} />
-                  </Popconfirm>
-                </Space>
+                isAdmin ? (
+                  <Space size={2} onClick={(event) => event.stopPropagation()}>
+                    <Button size="small" type="text" icon={<EditOutlined />} onClick={() => openEditor(article)} />
+                    <Popconfirm
+                      title="删除这条知识？"
+                      okText="删除"
+                      okButtonProps={{ danger: true }}
+                      cancelText="取消"
+                      onConfirm={() => {
+                        deleteArticle(article.id)
+                          .then(() => {
+                            message.success('已删除');
+                            load();
+                          })
+                          .catch(() => undefined);
+                      }}
+                    >
+                      <Button size="small" type="text" danger icon={<DeleteOutlined />} />
+                    </Popconfirm>
+                  </Space>
+                ) : null
               }
             >
               <Typography.Paragraph type="secondary" ellipsis={{ rows: 3 }} style={{ marginBottom: 8 }}>

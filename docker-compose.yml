@@ -119,12 +119,10 @@ services:
       # 只绑定回环地址：远程 Agent 请走 frontend(nginx) 的 /api 反代，避免 8000 直接暴露到公网。
       # 若确实需要宿主机以外直连后端，改成 "0.0.0.0:${BACKEND_PORT:-8000}:8000" 并自行做防火墙限制。
       - "127.0.0.1:${BACKEND_PORT:-8000}:8000"
-    # 防火墙联动需要操作本机防火墙（容器内只能改容器自己的 netns，用于演示/测试）。
-    # 先 drop 掉全部 capability，再只补回 NET_ADMIN，遵循最小权限原则。
+    # C/S 架构：防火墙封禁由被监控主机上的 Agent 执行，服务端不再需要 NET_ADMIN。
+    # 保持最小权限：丢弃全部 capability，不额外补回任何能力。
     cap_drop:
       - ALL
-    cap_add:
-      - NET_ADMIN
     security_opt:
       - no-new-privileges:true
     # 与 deploy/mini-siem.service 的 MemoryMax=512M 对齐

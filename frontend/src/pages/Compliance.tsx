@@ -32,6 +32,7 @@ import {
 import { COMPLIANCE_STATUS_COLORS, COMPLIANCE_STATUS_LABELS } from '../api/constants';
 import type { ComplianceBaseline, ComplianceResult, ComplianceStats } from '../api/types';
 import { formatNumber } from '../utils/format';
+import { usePermissions } from '../components/RequireAuth';
 
 /** 检查时间范围选项 */
 const HOURS_OPTIONS = [
@@ -42,6 +43,7 @@ const HOURS_OPTIONS = [
 
 /** 渲染配置合规页面。 */
 export default function Compliance() {
+  const { isAdmin } = usePermissions();
   const [baselines, setBaselines] = useState<ComplianceBaseline[]>([]);
   const [results, setResults] = useState<ComplianceResult[]>([]);
   const [stats, setStats] = useState<ComplianceStats | null>(null);
@@ -145,14 +147,16 @@ export default function Compliance() {
             value={hours}
             onChange={(value) => setHours(Number(value))}
           />
-          <Button
-            type="primary"
-            icon={<PlayCircleOutlined />}
-            loading={running}
-            onClick={handleRun}
-          >
-            执行检查
-          </Button>
+          {isAdmin ? (
+            <Button
+              type="primary"
+              icon={<PlayCircleOutlined />}
+              loading={running}
+              onClick={handleRun}
+            >
+              执行检查
+            </Button>
+          ) : null}
         </div>
       </div>
 

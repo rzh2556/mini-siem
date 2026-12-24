@@ -33,7 +33,7 @@ mini-siem/
 | `.env.example` | 环境变量模板（存储后端、端口、令牌、GeoIP、时区等），复制为 `.env` 后生效 |
 | `.gitignore` | Git 忽略规则：忽略运行时数据、依赖、密钥、构建产物、备份包等 |
 | `.gitattributes` | Git 属性配置（换行符等） |
-| `docker-compose.yml` | Docker 编排文件：定义后端与前端容器、卷挂载、网络与能力（NET_ADMIN） |
+| `docker-compose.yml` | Docker 编排文件：定义后端与前端容器、卷挂载、网络与能力（C/S 后服务端 `cap_drop: ALL`，不再保留 NET_ADMIN） |
 | `pdf-image-desk.html` | 独立的「样张台 · PDF 与图片互换」小工具页面（与主系统无关的辅助 HTML） |
 
 ---
@@ -348,7 +348,7 @@ frontend/
 | 文件 | 用途 |
 | --- | --- |
 | `install.sh` | 一键安装/升级脚本：安装依赖、生成配置、部署服务、升级前备份 data 与 .env 等 |
-| `mini-siem.service` | systemd 服务单元：启动后端、授予 CAP_NET_ADMIN（防火墙封禁所需）、能力限制等 |
+| `mini-siem.service` | systemd 服务单元：启动后端、能力限制等（C/S 后服务端不再授予 CAP_NET_ADMIN，防火墙封禁由主机 Agent 执行） |
 
 ---
 

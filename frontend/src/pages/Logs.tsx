@@ -18,6 +18,7 @@ import {
   Table,
   Tag,
   Tooltip,
+  Typography,
 } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
 import { TIME_RANGE_OPTIONS } from '../api/constants';
@@ -32,6 +33,7 @@ import {
 import type { LogEvent, LogFilters, LogQuery, UploadBatchItem } from '../api/types';
 import { formatTime } from '../utils/format';
 import UploadLogModal from '../components/UploadLogModal';
+import { usePermissions } from '../components/RequireAuth';
 
 /** 默认不限时间：检索属于主动查询，默认加 24 小时窗口会导致导入历史日志后“查不到内容” */
 const DEFAULT_FROM = '';
@@ -67,6 +69,7 @@ function statusColor(code?: number | null): string {
 
 /** 渲染日志检索页面。 */
 export default function Logs() {
+  const { isAdmin } = usePermissions();
   const [searchParams, setSearchParams] = useSearchParams();
   const [form] = Form.useForm<LogFilterForm>();
   const [items, setItems] = useState<LogEvent[]>([]);
@@ -476,7 +479,9 @@ export default function Logs() {
       width: 80,
       fixed: 'right',
       render: (_value, record) =>
-        record.id ? (
+        !isAdmin ? (
+          <Typography.Text type="secondary">只读</Typography.Text>
+        ) : record.id ? (
           <Popconfirm
             title="删除这条日志？"
             description="删除后不可恢复"
@@ -511,9 +516,11 @@ export default function Logs() {
           >
             上传记录
           </Button>
-          <Button type="primary" onClick={() => setUploadOpen(true)}>
-            上传日志文件
-          </Button>
+          {isAdmin ? (
+            <Button type="primary" onClick={() => setUploadOpen(true)}>
+              上传日志文件
+            </Button>
+          ) : null}
           <Input.Search
             allowClear
             style={{ width: 320 }}
@@ -593,24 +600,28 @@ export default function Logs() {
 
       <Card>
         <div className="table-toolbar">
-          <Popconfirm
-            title={`删除选中的 ${selectedRowKeys.length} 条日志？`}
-            description="删除后不可恢复"
-            okText="删除"
-            okButtonProps={{ danger: true }}
-            cancelText="取消"
-            disabled={selectedRowKeys.length === 0}
-            onConfirm={handleBulkDelete}
-          >
-            <Button
-              danger
-              disabled={selectedRowKeys.length === 0}
-              loading={batchDeleting}
-            >
-              批量删除{selectedRowKeys.length > 0 ? `（${selectedRowKeys.length}）` : ''}
-            </Button>
-          </Popconfirm>
-          <span className="table-toolbar__hint">勾选左侧复选框可批量删除，支持跨页选择</span>
+          {isAdmin ? (
+            <>
+              <Popconfirm
+                title={`删除选中的 ${selectedRowKeys.length} 条日志？`}
+                description="删除后不可恢复"
+                okText="删除"
+                okButtonProps={{ danger: true }}
+                cancelText="取消"
+                disabled={selectedRowKeys.length === 0}
+                onConfirm={handleBulkDelete}
+              >
+                <Button
+                  danger
+                  disabled={selectedRowKeys.length === 0}
+                  loading={batchDeleting}
+                >
+                  批量删除{selectedRowKeys.length > 0 ? `（${selectedRowKeys.length}）` : ''}
+                </Button>
+              </Popconfirm>
+              <span className="table-toolbar__hint">勾选左侧复选框可批量删除，支持跨页选择</span>
+            </>
+          ) : null}
         </div>
         <Table<LogEvent>
           rowKey={(record) => record.id ?? `${record.timestamp}-${record.src_ip ?? ''}-${record.host ?? ''}`}
@@ -707,20 +718,23 @@ export default function Logs() {
               title: '操作',
               key: 'action',
               width: 96,
-              render: (_value, record) => (
-                <Popconfirm
-                  title="删除整批日志？"
-                  description={`将删除该次上传剩余的 ${record.current} 条日志`}
-                  okText="删除"
-                  okButtonProps={{ danger: true }}
-                  cancelText="取消"
-                  onConfirm={() => handleDeleteBatch(record.batch_id)}
-                >
-                  <Button type="link" danger size="small">
-                    整批删除
-                  </Button>
-                </Popconfirm>
-              ),
+              render: (_value, record) =>
+                isAdmin ? (
+                  <Popconfirm
+                    title="删除整批日志？"
+                    description={`将删除该次上传剩余的 ${record.current} 条日志`}
+                    okText="删除"
+                    okButtonProps={{ danger: true }}
+                    cancelText="取消"
+                    onConfirm={() => handleDeleteBatch(record.batch_id)}
+                  >
+                    <Button type="link" danger size="small">
+                      整批删除
+                    </Button>
+                  </Popconfirm>
+                ) : (
+                  <Typography.Text type="secondary">只读</Typography.Text>
+                ),
             },
           ]}
         />

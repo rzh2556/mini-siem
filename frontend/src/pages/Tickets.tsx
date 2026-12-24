@@ -45,6 +45,7 @@ import {
 } from '../api/constants';
 import type { Ticket, TicketPriority, TicketStats, TicketStatus } from '../api/types';
 import SeverityTag from '../components/SeverityTag';
+import { usePermissions } from '../components/RequireAuth';
 import { formatNumber, formatTime } from '../utils/format';
 
 /** 状态机：当前状态可以流转到哪些状态（与后端 ALLOWED_TRANSITIONS 一致） */
@@ -57,6 +58,7 @@ const NEXT_STATUSES: Record<TicketStatus, TicketStatus[]> = {
 
 /** 渲染工单中心页面。 */
 export default function Tickets() {
+  const { readOnly } = usePermissions();
   const [items, setItems] = useState<Ticket[]>([]);
   const [total, setTotal] = useState(0);
   const [stats, setStats] = useState<TicketStats | null>(null);
@@ -259,9 +261,11 @@ export default function Tickets() {
           <Button icon={<ReloadOutlined />} onClick={load}>
             刷新
           </Button>
-          <Button type="primary" icon={<PlusOutlined />} onClick={() => setCreateOpen(true)}>
-            新建工单
-          </Button>
+          {readOnly ? null : (
+            <Button type="primary" icon={<PlusOutlined />} onClick={() => setCreateOpen(true)}>
+              新建工单
+            </Button>
+          )}
         </div>
       </div>
 
@@ -380,17 +384,19 @@ export default function Tickets() {
             </Space>
 
             <Space wrap style={{ marginBottom: 16 }}>
-              {NEXT_STATUSES[detail.status].map((next) => (
-                <Button
-                  key={next}
-                  size="small"
-                  type={next === 'closed' ? 'primary' : 'default'}
-                  icon={next === 'closed' ? <CheckCircleOutlined /> : undefined}
-                  onClick={() => changeStatus(detail, next)}
-                >
-                  转为{TICKET_STATUS_LABELS[next]}
-                </Button>
-              ))}
+              {readOnly
+                ? null
+                : NEXT_STATUSES[detail.status].map((next) => (
+                    <Button
+                      key={next}
+                      size="small"
+                      type={next === 'closed' ? 'primary' : 'default'}
+                      icon={next === 'closed' ? <CheckCircleOutlined /> : undefined}
+                      onClick={() => changeStatus(detail, next)}
+                    >
+                      转为{TICKET_STATUS_LABELS[next]}
+                    </Button>
+                  ))}
               <Select
                 size="small"
                 placeholder="指派处理人"
@@ -401,6 +407,7 @@ export default function Tickets() {
                 onSelect={(value) => assign(detail, value)}
                 mode="tags"
                 maxCount={1}
+                disabled={readOnly}
               />
             </Space>
 
@@ -432,18 +439,22 @@ export default function Tickets() {
               }))}
             />
 
-            <div className="section-label">追加处置记录</div>
-            <Input.TextArea
-              rows={3}
-              value={commentText}
-              onChange={(event) => setCommentText(event.target.value)}
-              placeholder="记录排查过程与结论，便于后续复盘"
-              maxLength={4000}
-              showCount
-            />
-            <Button type="primary" style={{ marginTop: 8 }} onClick={submitComment}>
-              提交记录
-            </Button>
+            {readOnly ? null : (
+              <>
+                <div className="section-label">追加处置记录</div>
+                <Input.TextArea
+                  rows={3}
+                  value={commentText}
+                  onChange={(event) => setCommentText(event.target.value)}
+                  placeholder="记录排查过程与结论，便于后续复盘"
+                  maxLength={4000}
+                  showCount
+                />
+                <Button type="primary" style={{ marginTop: 8 }} onClick={submitComment}>
+                  提交记录
+                </Button>
+              </>
+            )}
           </>
         )}
       </Drawer>

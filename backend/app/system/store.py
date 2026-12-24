@@ -108,7 +108,10 @@ CREATE TABLE IF NOT EXISTS agents (
     privileged    INTEGER NOT NULL DEFAULT 0,
     ip            TEXT NOT NULL DEFAULT '',
     last_seen     TEXT NOT NULL,
-    registered_at TEXT NOT NULL
+    registered_at TEXT NOT NULL,
+    assets        TEXT NOT NULL DEFAULT '{}',
+    config        TEXT NOT NULL DEFAULT '{}',
+    config_version INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_agents_hostname ON agents (hostname);
 CREATE TABLE IF NOT EXISTS agent_commands (
@@ -227,6 +230,18 @@ class SystemStore:
             if name not in ban_columns:
                 self._conn.execute(ddl)
                 logger.info("系统库迁移：firewall_bans 表新增 %s 列", name)
+        # Agent 能力扩展：资产/端口上报、远程配置、配置版本
+        agent_columns = {
+            row["name"] for row in self._conn.execute("PRAGMA table_info(agents)").fetchall()
+        }
+        for name, ddl in (
+            ("assets", "ALTER TABLE agents ADD COLUMN assets TEXT NOT NULL DEFAULT '{}'"),
+            ("config", "ALTER TABLE agents ADD COLUMN config TEXT NOT NULL DEFAULT '{}'"),
+            ("config_version", "ALTER TABLE agents ADD COLUMN config_version INTEGER NOT NULL DEFAULT 0"),
+        ):
+            if name not in agent_columns:
+                self._conn.execute(ddl)
+                logger.info("系统库迁移：agents 表新增 %s 列", name)
         self._conn.commit()
 
     def close(self) -> None:
@@ -764,6 +779,7 @@ class SystemStore:
         firewalls: list[str] | None = None,
         privileged: bool = False,
         ip: str = "",
+        assets: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """登记或刷新一台 Agent 的心跳信息（按 agent_id 幂等 upsert）。"""
         now = datetime.now(timezone.utc).isoformat()
@@ -774,12 +790,13 @@ class SystemStore:
             registered_at = row["registered_at"] if row else now
             self._conn.execute(
                 "INSERT INTO agents (agent_id, hostname, version, platform, capabilities, "
-                "firewalls, privileged, ip, last_seen, registered_at) "
-                "VALUES (?,?,?,?,?,?,?,?,?,?) "
+                "firewalls, privileged, ip, last_seen, registered_at, assets) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?) "
                 "ON CONFLICT(agent_id) DO UPDATE SET hostname=excluded.hostname, "
                 "version=excluded.version, platform=excluded.platform, "
                 "capabilities=excluded.capabilities, firewalls=excluded.firewalls, "
-                "privileged=excluded.privileged, ip=excluded.ip, last_seen=excluded.last_seen",
+                "privileged=excluded.privileged, ip=excluded.ip, last_seen=excluded.last_seen, "
+                "assets=CASE WHEN excluded.assets != '{}' THEN excluded.assets ELSE agents.assets END",
                 (
                     agent_id,
                     hostname,
@@ -791,6 +808,7 @@ class SystemStore:
                     ip,
                     now,
                     registered_at,
+                    json.dumps(assets or {}, ensure_ascii=False),
                 ),
             )
             self._conn.commit()
@@ -804,8 +822,45 @@ class SystemStore:
                 item[key] = json.loads(item.get(key) or "[]")
             except (TypeError, ValueError):
                 item[key] = []
+        for key in ("assets", "config"):
+            try:
+                item[key] = json.loads(item.get(key) or "{}")
+            except (TypeError, ValueError):
+                item[key] = {}
         item["privileged"] = bool(item.get("privileged"))
         return item
+
+    def set_agent_config(self, agent_id: str, config: dict[str, Any]) -> dict[str, Any]:
+        """设置某 Agent 的远程配置（采集源启停/间隔等），递增配置版本号。"""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT config_version FROM agents WHERE agent_id = ?", (agent_id,)
+            ).fetchone()
+            if not row:
+                raise ValueError("Agent 不存在")
+            version = int(row["config_version"] or 0) + 1
+            self._conn.execute(
+                "UPDATE agents SET config = ?, config_version = ? WHERE agent_id = ?",
+                (json.dumps(config or {}, ensure_ascii=False), version, agent_id),
+            )
+            self._conn.commit()
+        return self.get_agent(agent_id) or {}
+
+    def clear_agent_config(self, agent_id: str) -> dict[str, Any]:
+        """清空远程配置（Agent 回到本地 config.yml）。"""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT config_version FROM agents WHERE agent_id = ?", (agent_id,)
+            ).fetchone()
+            if not row:
+                raise ValueError("Agent 不存在")
+            version = int(row["config_version"] or 0) + 1
+            self._conn.execute(
+                "UPDATE agents SET config = '{}', config_version = ? WHERE agent_id = ?",
+                (version, agent_id),
+            )
+            self._conn.commit()
+        return self.get_agent(agent_id) or {}
 
     def get_agent(self, agent_id: str) -> dict[str, Any] | None:
         """读取单个 Agent 记录。"""

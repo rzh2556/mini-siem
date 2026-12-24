@@ -39,6 +39,7 @@ import type {
 import { formatTime } from '../utils/format';
 import { IOC_TYPE_LABELS, THREAT_LABELS } from '../api/constants';
 import SeverityTag from './SeverityTag';
+import { usePermissions } from './RequireAuth';
 
 /** 告警状态 -> 中文文案 */
 export const STATUS_LABELS: Record<AlertStatus, string> = {
@@ -94,6 +95,7 @@ export default function AlertDetailDrawer({
   onClose,
   onUpdated,
 }: AlertDetailDrawerProps) {
+  const { readOnly } = usePermissions();
   const [submitting, setSubmitting] = useState(false);
   // ---- AI 研判 ----
   const [analysis, setAnalysis] = useState<AIAnalysisResult | null>(null);
@@ -312,7 +314,7 @@ export default function AlertDetailDrawer({
 
   /** 渲染状态操作按钮 */
   const renderActions = () => {
-    if (!alert) {
+    if (!alert || readOnly) {
       return null;
     }
     return (
@@ -435,9 +437,11 @@ export default function AlertDetailDrawer({
           ) : (
             <Space wrap>
               <Typography.Text type="secondary">还没有关联工单</Typography.Text>
-              <Button size="small" loading={ticketCreating} onClick={handleCreateTicket}>
-                从这条告警创建工单
-              </Button>
+              {readOnly ? null : (
+                <Button size="small" loading={ticketCreating} onClick={handleCreateTicket}>
+                  从这条告警创建工单
+                </Button>
+              )}
             </Space>
           )}
 
@@ -501,6 +505,7 @@ export default function AlertDetailDrawer({
                     size="small"
                     icon={<SafetyCertificateOutlined />}
                     loading={banLoading}
+                    disabled={readOnly}
                     onClick={handleUnban}
                   >
                     解封该 IP
@@ -514,14 +519,16 @@ export default function AlertDetailDrawer({
                     onChange={setBanSeconds}
                     options={BAN_DURATION_OPTIONS}
                     style={{ width: 110 }}
+                    disabled={readOnly}
                   />
                   <Popconfirm
                     title={`确认封禁 ${alert.src_ip}？`}
-                    description="会立即在本机防火墙下发阻断规则，该 IP 将无法访问本机。"
+                    description="会向该告警主机的 Agent 下发封禁指令，由 Agent 在本机防火墙执行。"
                     okText="确认封禁"
                     okButtonProps={{ danger: true }}
                     cancelText="取消"
                     onConfirm={handleBan}
+                    disabled={readOnly}
                   >
                     <Button
                       size="small"
@@ -529,13 +536,14 @@ export default function AlertDetailDrawer({
                       danger
                       icon={<SafetyCertificateOutlined />}
                       loading={banLoading}
+                      disabled={readOnly}
                     >
                       封禁源 IP
                     </Button>
                   </Popconfirm>
                   {firewallState && !firewallState.available ? (
                     <Typography.Text type="danger" style={{ fontSize: 12 }}>
-                      未探测到可用防火墙，请在系统设置中检查权限
+                      该主机未注册 Agent、Agent 离线或未探测到可用防火墙
                     </Typography.Text>
                   ) : null}
                 </Space>
@@ -552,6 +560,7 @@ export default function AlertDetailDrawer({
                 type="primary"
                 icon={<RobotOutlined />}
                 loading={analysisLoading}
+                disabled={readOnly}
                 onClick={() => runAnalysis(Boolean(analysis))}
               >
                 {analysis ? '重新研判' : 'AI 分析这条告警'}

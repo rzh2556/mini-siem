@@ -35,10 +35,12 @@ import {
 } from '../api/constants';
 import type { Severity, Vulnerability, VulnStats } from '../api/types';
 import SeverityTag from '../components/SeverityTag';
+import { usePermissions } from '../components/RequireAuth';
 import { formatNumber, formatTime } from '../utils/format';
 
 /** 渲染漏洞管理页面。 */
 export default function Vulnerabilities() {
+  const { isAdmin, readOnly } = usePermissions();
   const [items, setItems] = useState<Vulnerability[]>([]);
   const [total, setTotal] = useState(0);
   const [stats, setStats] = useState<VulnStats | null>(null);
@@ -162,6 +164,9 @@ export default function Vulnerabilities() {
         width: 150,
         fixed: 'right',
         render: (_value, record) => {
+          if (readOnly) {
+            return <Typography.Text type="secondary">只读</Typography.Text>;
+          }
           const next = VULN_NEXT_STATUSES[record.status] ?? [];
           return (
             <Space size={4}>
@@ -182,24 +187,26 @@ export default function Vulnerabilities() {
                   <Tag>已完成</Tag>
                 </Tooltip>
               )}
-              <Popconfirm
-                title="删除这条漏洞记录？"
-                okText="删除"
-                okButtonProps={{ danger: true }}
-                cancelText="取消"
-                onConfirm={() => {
-                  deleteVuln(record.id)
-                    .then(() => {
-                      message.success('已删除');
-                      load();
-                    })
-                    .catch(() => undefined);
-                }}
-              >
-                <Tooltip title="删除">
-                  <Button size="small" danger icon={<DeleteOutlined />} />
-                </Tooltip>
-              </Popconfirm>
+              {isAdmin ? (
+                <Popconfirm
+                  title="删除这条漏洞记录？"
+                  okText="删除"
+                  okButtonProps={{ danger: true }}
+                  cancelText="取消"
+                  onConfirm={() => {
+                    deleteVuln(record.id)
+                      .then(() => {
+                        message.success('已删除');
+                        load();
+                      })
+                      .catch(() => undefined);
+                  }}
+                >
+                  <Tooltip title="删除">
+                    <Button size="small" danger icon={<DeleteOutlined />} />
+                  </Tooltip>
+                </Popconfirm>
+              ) : null}
             </Space>
           );
         },
@@ -207,7 +214,7 @@ export default function Vulnerabilities() {
     ],
     // handleTransition 依赖 load，items 刷新即可
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [],
+    [readOnly, isAdmin],
   );
 
   return (
@@ -227,9 +234,11 @@ export default function Vulnerabilities() {
           <Button icon={<ReloadOutlined />} onClick={load}>
             刷新
           </Button>
-          <Button type="primary" icon={<PlusOutlined />} onClick={() => setCreateOpen(true)}>
-            登记漏洞
-          </Button>
+          {isAdmin ? (
+            <Button type="primary" icon={<PlusOutlined />} onClick={() => setCreateOpen(true)}>
+              登记漏洞
+            </Button>
+          ) : null}
         </div>
       </div>
 

@@ -118,13 +118,15 @@ docker compose up -d --build  # 默认 SQLite，不启动 ES
 | `http://127.0.0.1:8000/docs` | Swagger API 文档 |
 | `http://127.0.0.1:9200` | Elasticsearch（仅本机，es profile） |
 
-容器内已限制：`cap_drop: ALL` + 仅保留 `NET_ADMIN`（自动封禁需要）、`no-new-privileges`、后端 512MB / 前端 128MB / ES 2GB 内存上限、json-file 日志轮转（10MB × 3）。
+容器内已限制：`cap_drop: ALL`（C/S 架构下服务端不再需要 `NET_ADMIN`：封禁由主机 Agent 执行）、`no-new-privileges`、后端 512MB / 前端 128MB / ES 2GB 内存上限、json-file 日志轮转（10MB × 3）。
 
 ## 采集 Agent
 
 脚本不安装 Agent，需单独部署。先取令牌：`grep AGENT_TOKEN /opt/mini-siem/.env`。
 
 > **C/S 拆分（防火墙执行只在 Agent 端）**：Agent 除日志采集外，还通过控制通道（心跳 + 拉指令）执行服务端下发的**本机防火墙封禁/解封**并回报结果；服务端已移除本机防火墙执行代码，跨主机封禁真正作用在目标主机上。执行防火墙命令通常需要以 **root / 管理员** 身份运行 Agent；权限不足或未探测到防火墙时，指令会回报失败。同一令牌 `AGENT_TOKEN` 用于采集与控制通道。`server.control_enabled`（默认 true）与 `server.control_interval`（默认 5 秒）可调。
+>
+> **Agent 其他能力**：断网本地缓存（上报失败落盘 `state/outbox.jsonl`，恢复后自动补传）；本机资产与监听端口上报（心跳携带，服务端可在 Agent 列表看到）；远程配置下发（管理员调 `PUT /api/v1/admin/agents/{agent_id}/config` 设置采集源启停/采集间隔等，Agent 下轮心跳热更新）；版本上报；自升级（`POST /api/v1/admin/agents/upgrade` 下发 `{hostname,url,version,sha256}`，Agent 下载校验 sha256 后替换自身文件，重启生效）。服务端不再需要 `CAP_NET_ADMIN`（已从 `deploy/mini-siem.service` 与 `docker-compose.yml` 移除）。
 
 ```bash
 # A. Agent 与 SIEM 在同一台机器：直接拷贝，不需要 scp
@@ -256,7 +258,7 @@ suppression:
 | 生效封禁上限 / 每小时上限 | 500 / 60 |
 | 不封禁的 IP | 内网与回环始终排除 |
 
-- 裸机已授予 `CAP_NET_ADMIN`（`deploy/mini-siem.service`），改单元文件后需 `daemon-reload`；Docker 内封禁只作用于容器网络命名空间。
+- C/S 架构下服务端不再授予 `CAP_NET_ADMIN`（`deploy/mini-siem.service` 与 `docker-compose.yml` 均已移除）；防火墙封禁由被监控主机上的 Agent 在本机执行，Agent 需要该主机的 root/管理员权限。改单元文件后需 `systemctl daemon-reload`。
 - nftables 用独立表 `inet minisiem`，同时挂 input 与 forward 链；规则带 `counter`，累计丢弃数不涨说明没有流量命中（多为 NAT / SLB / 动态出口 IP 导致源地址不一致）。
 - 「重新探测」会真实执行只读命令校验权限；失败原因见 `journalctl -u mini-siem -n 50 | grep 防火墙命令失败`。
 

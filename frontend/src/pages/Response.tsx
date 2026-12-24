@@ -31,6 +31,7 @@ import {
   message,
 } from 'antd';
 import { DeleteOutlined, EditOutlined, PlusOutlined, ReloadOutlined } from '@ant-design/icons';
+import { usePermissions } from '../components/RequireAuth';
 import type { ColumnsType } from 'antd/es/table';
 import {
   createPlaybook,
@@ -62,6 +63,7 @@ const STATUS_LABELS: Record<string, string> = {
 
 /** 渲染响应编排页面。 */
 export default function Response() {
+  const { isAdmin } = usePermissions();
   const [playbooks, setPlaybooks] = useState<Playbook[]>([]);
   const [runs, setRuns] = useState<PlaybookRun[]>([]);
   const [stats, setStats] = useState<{
@@ -227,31 +229,34 @@ export default function Response() {
       key: 'actions2',
       width: 100,
       fixed: 'right',
-      render: (_value, record) => (
-        <Space size={4}>
-          <Tooltip title="编辑">
-            <Button size="small" icon={<EditOutlined />} onClick={() => openEditor(record)} />
-          </Tooltip>
-          <Popconfirm
-            title={`删除剧本「${record.name}」？`}
-            okText="删除"
-            okButtonProps={{ danger: true }}
-            cancelText="取消"
-            onConfirm={() => {
-              deletePlaybook(record.id)
-                .then(() => {
-                  message.success('剧本已删除');
-                  load();
-                })
-                .catch(() => undefined);
-            }}
-          >
-            <Tooltip title="删除">
-              <Button size="small" danger icon={<DeleteOutlined />} />
+      render: (_value, record) =>
+        isAdmin ? (
+          <Space size={4}>
+            <Tooltip title="编辑">
+              <Button size="small" icon={<EditOutlined />} onClick={() => openEditor(record)} />
             </Tooltip>
-          </Popconfirm>
-        </Space>
-      ),
+            <Popconfirm
+              title={`删除剧本「${record.name}」？`}
+              okText="删除"
+              okButtonProps={{ danger: true }}
+              cancelText="取消"
+              onConfirm={() => {
+                deletePlaybook(record.id)
+                  .then(() => {
+                    message.success('剧本已删除');
+                    load();
+                  })
+                  .catch(() => undefined);
+              }}
+            >
+              <Tooltip title="删除">
+                <Button size="small" danger icon={<DeleteOutlined />} />
+              </Tooltip>
+            </Popconfirm>
+          </Space>
+        ) : (
+          <Typography.Text type="secondary">只读</Typography.Text>
+        ),
     },
   ];
 
@@ -323,9 +328,11 @@ export default function Response() {
           <Button icon={<ReloadOutlined />} onClick={load}>
             刷新
           </Button>
-          <Button type="primary" icon={<PlusOutlined />} onClick={() => openEditor(null)}>
-            新建剧本
-          </Button>
+          {isAdmin ? (
+            <Button type="primary" icon={<PlusOutlined />} onClick={() => openEditor(null)}>
+              新建剧本
+            </Button>
+          ) : null}
         </div>
       </div>
 

@@ -29,6 +29,7 @@ import { bulkUpdateAlerts, fetchAlertDetail, fetchAlerts, silenceFromAlert, upda
 import type { Alert, AlertQuery, AlertSortField, Severity } from '../api/types';
 import AlertDetailDrawer, { STATUS_COLORS, STATUS_LABELS } from '../components/AlertDetailDrawer';
 import SeverityTag from '../components/SeverityTag';
+import { usePermissions } from '../components/RequireAuth';
 import { useTheme } from '../theme';
 import { formatTime } from '../utils/format';
 
@@ -51,6 +52,7 @@ const SORT_LABELS: Record<AlertSortField, string> = {
 export default function Alerts() {
   const navigate = useNavigate();
   const { chart } = useTheme();
+  const { readOnly } = usePermissions();
   const [form] = Form.useForm<AlertQuery>();
   const [query, setQuery] = useState<AlertQuery>({
     page: 1,
@@ -417,7 +419,7 @@ export default function Alerts() {
               }}
             />
           </Tooltip>
-          {query.silenced ? null : (
+          {!readOnly && !query.silenced ? (
             <Tooltip title="静默此类告警（之后不再提醒，可在静默栏查看）" placement="top">
               <Button
                 type="text"
@@ -430,37 +432,41 @@ export default function Alerts() {
                 }}
               />
             </Tooltip>
-          )}
-          <Tooltip title="标记为已处理" placement="top">
-            <Button
-              type="text"
-              size="small"
-              aria-label="标记为已处理"
-              icon={<CheckCircleOutlined />}
-              disabled={record.status !== 'open'}
-              onClick={(event) => {
-                event.stopPropagation();
-                changeStatus(record, 'acknowledged');
-              }}
-            />
-          </Tooltip>
-          <Popconfirm
-            title="确认关闭该告警？"
-            okText="关闭"
-            cancelText="取消"
-            onConfirm={() => changeStatus(record, 'closed')}
-          >
-            <Tooltip title="关闭告警" placement="top">
+          ) : null}
+          {!readOnly ? (
+            <Tooltip title="标记为已处理" placement="top">
               <Button
                 type="text"
                 size="small"
-                aria-label="关闭告警"
-                icon={<CloseSquareOutlined />}
-                disabled={record.status === 'closed'}
-                onClick={(event) => event.stopPropagation()}
+                aria-label="标记为已处理"
+                icon={<CheckCircleOutlined />}
+                disabled={record.status !== 'open'}
+                onClick={(event) => {
+                  event.stopPropagation();
+                  changeStatus(record, 'acknowledged');
+                }}
               />
             </Tooltip>
-          </Popconfirm>
+          ) : null}
+          {!readOnly ? (
+            <Popconfirm
+              title="确认关闭该告警？"
+              okText="关闭"
+              cancelText="取消"
+              onConfirm={() => changeStatus(record, 'closed')}
+            >
+              <Tooltip title="关闭告警" placement="top">
+                <Button
+                  type="text"
+                  size="small"
+                  aria-label="关闭告警"
+                  icon={<CloseSquareOutlined />}
+                  disabled={record.status === 'closed'}
+                  onClick={(event) => event.stopPropagation()}
+                />
+              </Tooltip>
+            </Popconfirm>
+          ) : null}
         </div>
       ),
     },
@@ -483,9 +489,11 @@ export default function Alerts() {
             ]}
           />
           <Button onClick={load}>刷新</Button>
-          <Button type="primary" danger onClick={handleBulkClose}>
-            批量关闭{selectedKeys.length > 0 ? `（${selectedKeys.length}）` : ''}
-          </Button>
+          {readOnly ? null : (
+            <Button type="primary" danger onClick={handleBulkClose}>
+              批量关闭{selectedKeys.length > 0 ? `（${selectedKeys.length}）` : ''}
+            </Button>
+          )}
         </div>
       </div>
 

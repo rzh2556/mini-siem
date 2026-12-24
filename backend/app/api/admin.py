@@ -470,6 +470,58 @@ async def list_agent_commands(hostname: str | None = None, limit: int = 100) -> 
     return {"total": len(items), "items": items}
 
 
+@router.put("/agents/{agent_id}/config", summary="设置 Agent 远程配置")
+async def set_agent_config(agent_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+    """设置某 Agent 的远程配置（采集源启停/采集间隔等），Agent 下次心跳生效。
+
+    支持字段：``sources``（启用的采集源名称列表，空=全部按本地配置）、
+    ``interval``（采集间隔秒）、``max_bytes_per_round``、``max_events_per_round``、
+    ``upgrade``（`{version, url, sha256}` 自升级指令，可选）。
+    """
+    if state.system is None:
+        raise HTTPException(status_code=503, detail="系统尚未初始化完成")
+    allowed = {"sources", "interval", "max_bytes_per_round", "max_events_per_round", "upgrade"}
+    config = {key: value for key, value in (payload or {}).items() if key in allowed and value is not None}
+    try:
+        agent = state.system.set_agent_config(agent_id, config)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return {"message": "远程配置已保存，Agent 下次心跳生效", "config": agent.get("config"), "config_version": agent.get("config_version")}
+
+
+@router.delete("/agents/{agent_id}/config", summary="清除 Agent 远程配置")
+async def clear_agent_config(agent_id: str) -> dict[str, Any]:
+    """清除某 Agent 的远程配置，让 Agent 回到本地 config.yml。"""
+    if state.system is None:
+        raise HTTPException(status_code=503, detail="系统尚未初始化完成")
+    try:
+        agent = state.system.clear_agent_config(agent_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return {"message": "远程配置已清除", "config_version": agent.get("config_version")}
+
+
+@router.post("/agents/upgrade", summary="向 Agent 下发自升级指令")
+async def upgrade_agent(payload: dict[str, Any]) -> dict[str, Any]:
+    """给指定主机的 Agent 下发升级：Agent 下载校验后替换自身文件并回报。"""
+    if state.system is None:
+        raise HTTPException(status_code=503, detail="系统尚未初始化完成")
+    hostname = str(payload.get("hostname") or "").strip()
+    url = str(payload.get("url") or "").strip()
+    sha256 = str(payload.get("sha256") or "").strip()
+    version = str(payload.get("version") or "").strip()
+    if not hostname or not url or not version:
+        raise HTTPException(status_code=400, detail="需要 hostname / url / version（sha256 可选但强烈建议）")
+    agent = state.system.agent_for_host(hostname)
+    if not agent:
+        raise HTTPException(status_code=404, detail=f"主机 {hostname} 没有注册 Agent")
+    record = state.system.enqueue_agent_command(
+        agent["agent_id"], hostname, "upgrade",
+        {"version": version, "url": url, "sha256": sha256}, "admin",
+    )
+    return {"message": f"已向主机 {hostname} 的 Agent 下发升级指令", "command_id": record.get("id")}
+
+
 # ---------------------------------------------------------------- 在线 IP 解析
 
 

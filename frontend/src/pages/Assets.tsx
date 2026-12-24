@@ -61,6 +61,7 @@ import {
 import type { Asset, AssetQuery, AssetStats, IgnoredHost } from '../api/types';
 import AssetDrawer from '../components/AssetDrawer';
 import AssetEditModal from '../components/AssetEditModal';
+import { usePermissions } from '../components/RequireAuth';
 import { formatNumber, formatTime } from '../utils/format';
 
 /** 批量标注弹窗里可设置的字段 */
@@ -74,6 +75,7 @@ interface BulkValues {
 
 /** 渲染资产管理页面。 */
 export default function Assets() {
+  const { isAdmin } = usePermissions();
   const [items, setItems] = useState<Asset[]>([]);
   const [total, setTotal] = useState(0);
   const [stats, setStats] = useState<AssetStats | null>(null);
@@ -298,37 +300,40 @@ export default function Assets() {
         key: 'actions',
         width: 110,
         fixed: 'right',
-        render: (_value, record) => (
-          <Space size={4}>
-            <Tooltip title="编辑">
-              <Button
-                size="small"
-                icon={<EditOutlined />}
-                onClick={() => {
-                  setEditing(record);
-                  setEditOpen(true);
-                }}
-              />
-            </Tooltip>
-            <Popconfirm
-              title={`删除资产「${record.hostname}」？`}
-              description="删除后会加入「永久忽略」列表，后续采集不再自动重建。"
-              okText="删除"
-              okButtonProps={{ danger: true }}
-              cancelText="取消"
-              onConfirm={() => handleDelete(record)}
-            >
-              <Tooltip title="删除">
-                <Button size="small" danger icon={<DeleteOutlined />} />
+        render: (_value, record) =>
+          isAdmin ? (
+            <Space size={4}>
+              <Tooltip title="编辑">
+                <Button
+                  size="small"
+                  icon={<EditOutlined />}
+                  onClick={() => {
+                    setEditing(record);
+                    setEditOpen(true);
+                  }}
+                />
               </Tooltip>
-            </Popconfirm>
-          </Space>
-        ),
+              <Popconfirm
+                title={`删除资产「${record.hostname}」？`}
+                description="删除后会加入「永久忽略」列表，后续采集不再自动重建。"
+                okText="删除"
+                okButtonProps={{ danger: true }}
+                cancelText="取消"
+                onConfirm={() => handleDelete(record)}
+              >
+                <Tooltip title="删除">
+                  <Button size="small" danger icon={<DeleteOutlined />} />
+                </Tooltip>
+              </Popconfirm>
+            </Space>
+          ) : (
+            <Typography.Text type="secondary">只读</Typography.Text>
+          ),
       },
     ],
     // handleImportanceChange / handleDelete 均为稳定闭包以外的一次性定义，跟随 items 刷新即可
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [],
+    [isAdmin],
   );
 
   /** 忽略列表表格列 */
@@ -359,21 +364,24 @@ export default function Assets() {
       title: '操作',
       key: 'actions',
       width: 100,
-      render: (_value, record) => (
-        <Button
-          size="small"
-          onClick={() => {
-            removeIgnoredHost(record.hostname)
-              .then(() => {
-                message.success(`已解除对 ${record.hostname} 的忽略`);
-                loadIgnored();
-              })
-              .catch(() => undefined);
-          }}
-        >
-          解除忽略
-        </Button>
-      ),
+      render: (_value, record) =>
+        isAdmin ? (
+          <Button
+            size="small"
+            onClick={() => {
+              removeIgnoredHost(record.hostname)
+                .then(() => {
+                  message.success(`已解除对 ${record.hostname} 的忽略`);
+                  loadIgnored();
+                })
+                .catch(() => undefined);
+            }}
+          >
+            解除忽略
+          </Button>
+        ) : (
+          <Typography.Text type="secondary">只读</Typography.Text>
+        ),
     },
   ];
 
@@ -398,23 +406,25 @@ export default function Assets() {
                 <Typography.Text type="secondary" style={{ fontSize: 13 }}>
                   自动发现
                 </Typography.Text>
-                <Switch checked={autoDiscovery} onChange={handleToggleDiscovery} />
+                <Switch checked={autoDiscovery} onChange={handleToggleDiscovery} disabled={!isAdmin} />
               </Space>
             </Tooltip>
           </Space>
           <Button icon={<ReloadOutlined />} onClick={load}>
             刷新
           </Button>
-          <Button
-            type="primary"
-            icon={<PlusOutlined />}
-            onClick={() => {
-              setEditing(null);
-              setEditOpen(true);
-            }}
-          >
-            新建资产
-          </Button>
+          {isAdmin ? (
+            <Button
+              type="primary"
+              icon={<PlusOutlined />}
+              onClick={() => {
+                setEditing(null);
+                setEditOpen(true);
+              }}
+            >
+              新建资产
+            </Button>
+          ) : null}
         </div>
       </div>
 
@@ -547,27 +557,31 @@ export default function Assets() {
                       <Typography.Text>
                         已选 <strong>{selectedKeys.length}</strong> 项
                       </Typography.Text>
-                      <Button
-                        size="small"
-                        onClick={() => {
-                          bulkForm.resetFields();
-                          setBulkOpen(true);
-                        }}
-                      >
-                        批量标注
-                      </Button>
-                      <Popconfirm
-                        title={`删除选中的 ${selectedKeys.length} 个资产？`}
-                        description="删除后会加入「永久忽略」列表，后续采集不再自动重建。"
-                        okText="删除"
-                        okButtonProps={{ danger: true }}
-                        cancelText="取消"
-                        onConfirm={handleBulkDelete}
-                      >
-                        <Button size="small" danger>
-                          批量删除
-                        </Button>
-                      </Popconfirm>
+                      {isAdmin ? (
+                        <>
+                          <Button
+                            size="small"
+                            onClick={() => {
+                              bulkForm.resetFields();
+                              setBulkOpen(true);
+                            }}
+                          >
+                            批量标注
+                          </Button>
+                          <Popconfirm
+                            title={`删除选中的 ${selectedKeys.length} 个资产？`}
+                            description="删除后会加入「永久忽略」列表，后续采集不再自动重建。"
+                            okText="删除"
+                            okButtonProps={{ danger: true }}
+                            cancelText="取消"
+                            onConfirm={handleBulkDelete}
+                          >
+                            <Button size="small" danger>
+                              批量删除
+                            </Button>
+                          </Popconfirm>
+                        </>
+                      ) : null}
                       <Button size="small" type="link" onClick={() => setSelectedKeys([])}>
                         取消选择
                       </Button>

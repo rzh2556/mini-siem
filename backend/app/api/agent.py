@@ -31,6 +31,10 @@ class AgentHeartbeat(BaseModel):
     capabilities: list[str] = Field(default_factory=list, max_length=50)
     firewalls: list[str] = Field(default_factory=list, max_length=20)
     privileged: bool = False
+    # Agent 本机资产/端口采集（hostname、ips、mac、os、kernel、uptime、ports 等）
+    assets: dict[str, Any] = Field(default_factory=dict)
+    # Agent 当前已应用的远程配置版本（可选，便于服务端确认是否下发成功）
+    config_version: int = Field(default=0, ge=0)
 
 
 class AgentCommandResult(BaseModel):
@@ -67,9 +71,18 @@ async def agent_heartbeat(payload: AgentHeartbeat, request: Request) -> dict[str
         firewalls=payload.firewalls,
         privileged=payload.privileged,
         ip=client_ip,
+        assets=payload.assets,
     )
+    agent = await asyncio.to_thread(system.get_agent, payload.agent_id) or {}
     commands = await asyncio.to_thread(system.pending_agent_commands, payload.agent_id)
-    return {"ok": True, "commands": commands}
+    # 远程配置（管理员在服务端设置；空对象表示使用 Agent 本地 config.yml）
+    remote_config = agent.get("config") or {}
+    return {
+        "ok": True,
+        "commands": commands,
+        "config": remote_config,
+        "config_version": int(agent.get("config_version") or 0),
+    }
 
 
 @router.post(

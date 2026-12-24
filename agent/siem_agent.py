@@ -42,8 +42,10 @@ DEFAULT_STATE_DIR = Path(__file__).resolve().parent / "state"
 
 try:
     from agent_control import ControlLoop
+    from agent_extras import AGENT_VERSION, Outbox, apply_remote_config
 except ImportError:  # 作为包/不同工作目录运行时
     from .agent_control import ControlLoop  # type: ignore
+    from .agent_extras import AGENT_VERSION, Outbox, apply_remote_config  # type: ignore
 
 # 单轮从单个日志文件最多读取的字节数：停机数日后 offset 与 EOF 之间可能
 # 差出几个 GB，一次读完会让 lines/offsets/payload 三份数据同时驻留内存。
@@ -684,11 +686,14 @@ def collect_once(
     backoffs: SourceBackoff | None = None,
     max_bytes_per_round: int = DEFAULT_MAX_BYTES_PER_ROUND,
     max_events_per_round: int = DEFAULT_MAX_EVENTS_PER_ROUND,
+    outbox: "Outbox | None" = None,
 ) -> int:
-    """执行一轮采集并上报，返回本轮上报的事件总数。
+    """执行一轮采集并上报，返回本轮上报（含本地缓存）的事件总数。
 
     游标只在上报成功后推进：任何一批失败就停在该批之前，
     下轮从同一位置重试，不会丢日志（代价是最多重复上报一个批次）。
+    若提供了 ``outbox``（断网本地缓存），最终失败的批次会先落盘缓存并推进游标，
+    由下一轮的补传把它重新发出去，采集不因偶发断网停摆。
     全部源都失败时返回 -1；处于退避窗口内的源会被直接跳过（不计入本轮）。
     """
     total = 0
@@ -739,14 +744,24 @@ def collect_once(
             try:
                 total += send_batch(reporter, source_type, chunk)
             except SendError as exc:
-                source_failed = True
-                failed = True
-                print(
-                    f"[ERROR] {name} 第 {index // batch_size + 1} 批（{len(chunk)} 条）上报失败：{exc}；"
-                    "本批及之后的内容保留游标，下轮重试",
-                    file=sys.stderr,
-                )
-                break
+                if outbox is not None and exc.retryable:
+                    # 断网/服务端不可达：落盘本地缓存并推进游标，下一轮补传
+                    cached = outbox.append(source_type, chunk)
+                    print(
+                        f"[WARN] {name} 第 {index // batch_size + 1} 批上报失败（{exc}），"
+                        f"已缓存到本地队列（共 {cached} 批待补传）",
+                        file=sys.stderr,
+                    )
+                    total += len(chunk)
+                else:
+                    source_failed = True
+                    failed = True
+                    print(
+                        f"[ERROR] {name} 第 {index // batch_size + 1} 批（{len(chunk)} 条）上报失败：{exc}；"
+                        "本批及之后的内容保留游标，下轮重试",
+                        file=sys.stderr,
+                    )
+                    break
             except Exception:  # noqa: BLE001 - 序列化等意外错误同样只影响该源
                 source_failed = True
                 failed = True
@@ -856,16 +871,27 @@ def main() -> int:
     try:
         state = AgentState(state_dir)
         reporter = build_reporter(config)
+        outbox = Outbox(state_dir)
         backoffs = SourceBackoff(interval)
+        # 可被远程配置热更新的运行态（控制线程写、采集主循环读）
+        runtime = {"config": config, "interval": interval}
         print(
             f"[INFO] Agent 启动: 上报地址={reporter.endpoint} 主机={reporter.host} "
             f"间隔={interval}s 单轮上限={max_bytes} 字节/{max_events} 事件 "
-            f"HTTP 超时={reporter.timeout}s"
+            f"HTTP 超时={reporter.timeout}s 版本={AGENT_VERSION}"
         )
         print(f"[INFO] 单实例锁：{lock.path}")
 
-        # 控制通道：心跳 + 拉取服务端指令 + 在本机执行防火墙封禁/解封并回报。
-        # server.control_enabled 默认开启；仅影响远程指令，不影响日志采集。
+        def _apply_remote(remote: dict, version: int) -> None:
+            """服务端下发远程配置：合并进本地配置并记录版本。"""
+            base = runtime["config"]
+            merged = apply_remote_config(base, remote)
+            runtime["config"] = merged
+            runtime["interval"] = max(1, _as_int((merged.get("server") or {}).get("interval", runtime["interval"]), runtime["interval"], 1))
+            print(f"[INFO] 已应用远程配置 v{version}：源={len(merged.get('sources', []))} 间隔={runtime['interval']}s")
+
+        # 控制通道：心跳 + 拉取服务端指令 + 在本机执行防火墙封禁/解封并回报；
+        # 同时上报资产/端口、应用远程配置、支持自升级。默认开启，失败不影响日志采集。
         if (config.get("server") or {}).get("control_enabled", True):
             try:
                 control = ControlLoop(
@@ -873,8 +899,9 @@ def main() -> int:
                     token=str(server.get("token") or ""),
                     hostname=reporter.host,
                     state_dir=state_dir,
-                    version=str(server.get("version") or ""),
+                    version=str(server.get("version") or AGENT_VERSION),
                     interval=float((config.get("server") or {}).get("control_interval", 5)),
+                    on_config=_apply_remote,
                 )
                 control.start()
                 print(f"[INFO] 控制通道已启动，agent_id={control.agent_id}")
@@ -883,7 +910,14 @@ def main() -> int:
 
         while True:
             try:
-                count = collect_once(config, state, reporter, backoffs, max_bytes, max_events)
+                # 先补传上次断网缓存的批次，再采集新日志
+                if outbox.count() > 0:
+                    flushed = outbox.flush(reporter)
+                    if flushed:
+                        print(f"[INFO] 已补传本地缓存 {flushed} 条日志")
+                count = collect_once(
+                    runtime["config"], state, reporter, backoffs, max_bytes, max_events, outbox=outbox
+                )
                 if count > 0:
                     print(f"[INFO] {datetime.now(timezone.utc).isoformat()} 已上报 {count} 条日志")
                 elif count < 0:
@@ -895,7 +929,7 @@ def main() -> int:
                 traceback.print_exc()
             if args.once:
                 return 0
-            time.sleep(backoffs.sleep_seconds(interval, time.monotonic()))
+            time.sleep(backoffs.sleep_seconds(runtime["interval"], time.monotonic()))
     except KeyboardInterrupt:
         print("[INFO] 收到退出信号，Agent 停止")
         return 0

@@ -395,6 +395,19 @@ export default function AppLayout({ children }: AppLayoutProps) {
               }
             />
           ) : null}
+          {role === 'viewer' ? (
+            <Alert
+              type="info"
+              showIcon
+              style={{ marginBottom: 12 }}
+              message="当前账号为只读观察者：只能查看负责主机的数据，不能执行处置操作"
+              description={
+                authUser?.hosts && authUser.hosts.length > 0
+                  ? `负责主机：${authUser.hosts.slice(0, 8).join('、')}${authUser.hosts.length > 8 ? ` 等 ${authUser.hosts.length} 台` : ''}`
+                  : '尚未分配负责主机：请管理员在「用户与权限」中分配后才能看到主机数据'
+              }
+            />
+          ) : null}
           <div className="app-content__inner">{children}</div>
         </Layout.Content>
       </Layout>

@@ -293,9 +293,10 @@ class ControlClient:
         with urllib.request.urlopen(request, timeout=self.timeout) as resp:
             return json.loads(resp.read().decode("utf-8"))
 
-    def heartbeat(self, info: dict[str, Any]) -> list[dict[str, Any]]:
+    def heartbeat(self, info: dict[str, Any]) -> dict[str, Any]:
+        """发送心跳，返回服务端响应（commands / config / config_version）。"""
         body = self._post("/heartbeat", info)
-        return list(body.get("commands") or [])
+        return body if isinstance(body, dict) else {}
 
     def report(self, cmd_id: str, agent_id: str, ok: bool, result: dict[str, Any]) -> None:
         self._post(f"/commands/{cmd_id}/result", {
@@ -335,18 +336,35 @@ class ControlLoop:
         *,
         version: str = "",
         interval: float = 5.0,
+        on_config: Any = None,
     ) -> None:
+        try:
+            from agent_extras import AGENT_VERSION, collect_assets
+        except ImportError:  # 包模式
+            from .agent_extras import AGENT_VERSION, collect_assets  # type: ignore
+
         self.client = ControlClient(url, token)
-        self.agent_id = _load_agent_id(state_dir)
+        self.state_dir = Path(state_dir)
+        self.agent_id = _load_agent_id(self.state_dir)
         firewalls, _chosen = available_firewalls()
+        self._collect_assets = collect_assets
+        self._on_config = on_config
+        # 每 30 秒刷新一次资产/端口采集
+        self._assets_at = 0.0
+        self._assets_cache: dict[str, Any] = {}
         self.info = {
             "agent_id": self.agent_id,
             "hostname": hostname,
-            "version": version,
+            "version": version or AGENT_VERSION,
             "platform": platform.platform(),
-            "capabilities": ["fetch_logs", "firewall_ban", "firewall_unban"],
+            "capabilities": [
+                "fetch_logs", "firewall_ban", "firewall_unban",
+                "local_cache", "asset_report", "remote_config", "self_upgrade",
+            ],
             "firewalls": sorted(firewalls),
             "privileged": _is_root(),
+            "assets": {},
+            "config_version": 0,
         }
         self.interval = max(1.0, interval)
         self._stop = threading.Event()
@@ -363,20 +381,58 @@ class ControlLoop:
 
     def tick(self) -> int:
         """执行一轮心跳/指令处理，返回本轮执行的指令数。"""
-        commands = self.client.heartbeat(self.info)
+        now = time.monotonic()
+        if now - self._assets_at > 30 or not self._assets_cache:
+            try:
+                self._assets_cache = self._collect_assets()
+                self._assets_at = now
+            except Exception as exc:  # noqa: BLE001 - 资产采集失败不影响心跳
+                print(f"[WARN] 资产/端口采集失败：{exc}")
+        self.info["assets"] = self._assets_cache
+        body = self.client.heartbeat(self.info)
+        # 远程配置：服务端下发时回调主循环热更新
+        remote = body.get("config") or {}
+        version = int(body.get("config_version") or 0)
+        if remote and version > int(self.info.get("config_version") or 0):
+            if callable(self._on_config):
+                try:
+                    self._on_config(remote, version)
+                    self.info["config_version"] = version
+                except Exception as exc:  # noqa: BLE001
+                    print(f"[WARN] 应用远程配置失败：{exc}")
+        commands = list(body.get("commands") or [])
         handled = 0
         for command in commands:
             cmd_id = str(command.get("id") or "")
             if not cmd_id:
                 continue
-            firewalls, chosen = available_firewalls()
-            ok, result = execute_command(command, chosen)
+            action = str(command.get("action") or "")
+            if action == "upgrade":
+                ok, result = self._do_upgrade(command)
+            else:
+                firewalls, chosen = available_firewalls()
+                ok, result = execute_command(command, chosen)
             handled += 1
             try:
                 self.client.report(cmd_id, self.agent_id, ok, result)
             except Exception as exc:  # noqa: BLE001 - 回报失败不影响下一轮心跳
                 print(f"[WARN] 回报指令 {cmd_id} 失败：{exc}")
         return handled
+
+    def _do_upgrade(self, command: dict[str, Any]) -> tuple[bool, dict[str, Any]]:
+        """执行自升级指令：下载校验后替换自身文件。"""
+        try:
+            from agent_extras import perform_upgrade
+        except ImportError:  # 包模式
+            from .agent_extras import perform_upgrade  # type: ignore
+
+        params = command.get("params") or {}
+        ok, message = perform_upgrade(
+            str(params.get("url") or ""),
+            str(params.get("sha256") or ""),
+            str(params.get("version") or ""),
+        )
+        return ok, {"ok": ok, "message": message, "restart_required": ok}
 
     def _run(self) -> None:
         while not self._stop.is_set():

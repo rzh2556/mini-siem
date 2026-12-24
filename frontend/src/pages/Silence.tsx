@@ -36,6 +36,7 @@ import {
 } from '../api/endpoints';
 import type { SilenceRule } from '../api/types';
 import { formatTime } from '../utils/format';
+import { usePermissions } from '../components/RequireAuth';
 
 /** 有效期选项 */
 const DURATION_OPTIONS = [
@@ -48,6 +49,7 @@ const DURATION_OPTIONS = [
 
 /** 渲染告警静默管理页面。 */
 export default function Silence() {
+  const { isAdmin, readOnly } = usePermissions();
   const [items, setItems] = useState<SilenceRule[]>([]);
   const [stats, setStats] = useState<{ total: number; active: number; expired: number; hits: number } | null>(
     null,
@@ -199,34 +201,43 @@ export default function Silence() {
       key: 'action',
       width: 150,
       fixed: 'right',
-      render: (_value, record) => (
-        <Space size={4}>
-          <Popconfirm
-            title="解除静默并恢复历史告警？"
-            description="此后同类告警会重新提醒，此前被静默的告警也会回到正常列表。"
-            okText="解除并恢复"
-            cancelText="取消"
-            onConfirm={() => handleRelease(record)}
-          >
-            <Tooltip title="解除并把历史告警恢复正常">
-              <Button size="small" type="primary" icon={<UndoOutlined />}>
-                恢复
-              </Button>
-            </Tooltip>
-          </Popconfirm>
-          <Popconfirm
-            title="解除静默？"
-            description="之后的同类告警会重新提醒；已静默的历史告警仍留在静默栏。"
-            okText="解除"
-            cancelText="取消"
-            onConfirm={() => handleDelete(record)}
-          >
-            <Tooltip title="仅解除规则">
-              <Button size="small" danger icon={<DeleteOutlined />} />
-            </Tooltip>
-          </Popconfirm>
-        </Space>
-      ),
+      render: (_value, record) => {
+        // 只读账号不能解除；非管理员不能解除全局（无主机）规则
+        if (readOnly) {
+          return <Typography.Text type="secondary">只读</Typography.Text>;
+        }
+        if (!isAdmin && !record.host) {
+          return <Typography.Text type="secondary">全局规则由管理员解除</Typography.Text>;
+        }
+        return (
+          <Space size={4}>
+            <Popconfirm
+              title="解除静默并恢复历史告警？"
+              description="此后同类告警会重新提醒，此前被静默的告警也会回到正常列表。"
+              okText="解除并恢复"
+              cancelText="取消"
+              onConfirm={() => handleRelease(record)}
+            >
+              <Tooltip title="解除并把历史告警恢复正常">
+                <Button size="small" type="primary" icon={<UndoOutlined />}>
+                  恢复
+                </Button>
+              </Tooltip>
+            </Popconfirm>
+            <Popconfirm
+              title="解除静默？"
+              description="之后的同类告警会重新提醒；已静默的历史告警仍留在静默栏。"
+              okText="解除"
+              cancelText="取消"
+              onConfirm={() => handleDelete(record)}
+            >
+              <Tooltip title="仅解除规则">
+                <Button size="small" danger icon={<DeleteOutlined />} />
+              </Tooltip>
+            </Popconfirm>
+          </Space>
+        );
+      },
     },
   ];
 
@@ -243,9 +254,11 @@ export default function Silence() {
           <Button icon={<ReloadOutlined />} onClick={load}>
             刷新
           </Button>
-          <Button type="primary" icon={<PlusOutlined />} onClick={() => setCreateOpen(true)}>
-            新增规则
-          </Button>
+          {isAdmin ? (
+            <Button type="primary" icon={<PlusOutlined />} onClick={() => setCreateOpen(true)}>
+              新增规则
+            </Button>
+          ) : null}
         </div>
       </div>
 

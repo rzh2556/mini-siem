@@ -28,6 +28,27 @@ export function useAuthUser(): AuthUser | null {
   return useContext(AuthContext);
 }
 
+/** 当前账号的权限视图：管理员全部；operator 可处置自己主机；viewer 只读。 */
+export interface Permissions {
+  role: 'admin' | 'operator' | 'viewer';
+  isAdmin: boolean;
+  /** 能否执行处置类写操作（确认/关闭告警、建工单、封禁、静默、漏洞处置等） */
+  canOperate: boolean;
+  /** 只读观察者：所有写操作按钮应隐藏或禁用 */
+  readOnly: boolean;
+}
+
+export function usePermissions(): Permissions {
+  const user = useAuthUser();
+  const role = (user?.role ?? 'viewer') as Permissions['role'];
+  return {
+    role,
+    isAdmin: role === 'admin',
+    canOperate: role === 'admin' || role === 'operator',
+    readOnly: role === 'viewer',
+  };
+}
+
 interface RequireAuthProps {
   children: ReactNode;
 }

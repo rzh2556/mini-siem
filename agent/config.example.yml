@@ -36,8 +36,12 @@ server:
   # ---- 控制通道（C/S 拆分：服务端下发封禁/解封指令，由 Agent 在本机执行）----
   # 控制通道默认开启：Agent 每 control_interval 秒向服务端心跳一次并拉取待执行指令。
   # 本机执行防火墙封禁/解封通常需要 root / 管理员权限；权限不足时指令会回报失败。
+  # 心跳同时上报：Agent 版本、可用防火墙、本机资产与监听端口；并接收服务端下发的远程配置
+  # （采集源启停/采集间隔）与自升级指令；断网时上报失败的日志落盘到 state/outbox.jsonl，恢复后补传。
   control_enabled: true
   control_interval: 5
+  # 可选：上报的 Agent 版本号（留空则用内置 AGENT_VERSION）
+  # version: "2.0.0"
 
 sources:
   # ---------------- Linux 示例 ----------------

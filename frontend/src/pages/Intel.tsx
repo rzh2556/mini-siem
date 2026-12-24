@@ -36,10 +36,12 @@ import {
 import { IOC_TYPE_LABELS, IOC_TYPE_OPTIONS, THREAT_LABELS, THREAT_OPTIONS } from '../api/constants';
 import type { IntelStats, Ioc } from '../api/types';
 import SeverityTag from '../components/SeverityTag';
+import { usePermissions } from '../components/RequireAuth';
 import { formatNumber, formatTime } from '../utils/format';
 
 /** 渲染威胁情报页面。 */
 export default function Intel() {
+  const { isAdmin } = usePermissions();
   const [items, setItems] = useState<Ioc[]>([]);
   const [total, setTotal] = useState(0);
   const [stats, setStats] = useState<IntelStats | null>(null);
@@ -187,29 +189,32 @@ export default function Intel() {
         key: 'actions',
         width: 80,
         fixed: 'right',
-        render: (_value, record) => (
-          <Popconfirm
-            title="删除这条 IOC？"
-            okText="删除"
-            okButtonProps={{ danger: true }}
-            cancelText="取消"
-            onConfirm={() => {
-              deleteIoc(record.id)
-                .then(() => {
-                  message.success('已删除');
-                  load();
-                })
-                .catch(() => undefined);
-            }}
-          >
-            <Tooltip title="删除">
-              <Button size="small" danger icon={<DeleteOutlined />} />
-            </Tooltip>
-          </Popconfirm>
-        ),
+        render: (_value, record) =>
+          isAdmin ? (
+            <Popconfirm
+              title="删除这条 IOC？"
+              okText="删除"
+              okButtonProps={{ danger: true }}
+              cancelText="取消"
+              onConfirm={() => {
+                deleteIoc(record.id)
+                  .then(() => {
+                    message.success('已删除');
+                    load();
+                  })
+                  .catch(() => undefined);
+              }}
+            >
+              <Tooltip title="删除">
+                <Button size="small" danger icon={<DeleteOutlined />} />
+              </Tooltip>
+            </Popconfirm>
+          ) : (
+            <Typography.Text type="secondary">只读</Typography.Text>
+          ),
       },
     ],
-    [load],
+    [load, isAdmin],
   );
 
   return (
@@ -226,12 +231,16 @@ export default function Intel() {
           <Button icon={<ReloadOutlined />} onClick={load}>
             刷新
           </Button>
-          <Button icon={<ImportOutlined />} onClick={() => setImportOpen(true)}>
-            批量导入
-          </Button>
-          <Button type="primary" icon={<PlusOutlined />} onClick={() => setCreateOpen(true)}>
-            添加 IOC
-          </Button>
+          {isAdmin ? (
+            <>
+              <Button icon={<ImportOutlined />} onClick={() => setImportOpen(true)}>
+                批量导入
+              </Button>
+              <Button type="primary" icon={<PlusOutlined />} onClick={() => setCreateOpen(true)}>
+                添加 IOC
+              </Button>
+            </>
+          ) : null}
         </div>
       </div>
 
