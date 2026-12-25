@@ -40,7 +40,7 @@ def canonical_json(value: Any) -> bytes:
 
 
 def key_fingerprint(public_pem: bytes) -> str:
-    return "sha256:" + hashlib.sha256(public_pem).hexdigest()[:16]
+    return "sha256:" + hashlib.sha256(public_pem.strip()).hexdigest()[:16]
 
 
 def resolve_public_key(server: dict[str, Any], config_dir: Path | None = None) -> tuple[str, str] | None:

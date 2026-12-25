@@ -78,7 +78,8 @@ class KeyMaterial:
 
 
 def _fingerprint(public_pem: bytes) -> str:
-    return "sha256:" + hashlib.sha256(public_pem).hexdigest()[:16]
+    # 指纹按去掉首尾空白后的 PEM 计算，与 Agent 端（读取公钥文件后 strip）保持一致。
+    return "sha256:" + hashlib.sha256(public_pem.strip()).hexdigest()[:16]
 
 
 class IngestCrypto:
