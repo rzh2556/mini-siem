@@ -43,11 +43,24 @@ DEFAULT_STATE_DIR = Path(__file__).resolve().parent / "state"
 try:
     from agent_control import ControlLoop, _load_agent_id
     from agent_extras import AGENT_VERSION, Outbox, apply_remote_config
-    from ingest_crypto import IngestCryptoError, IngestEnveloper, resolve_public_key
 except ImportError:  # 作为包/不同工作目录运行时
     from .agent_control import ControlLoop, _load_agent_id  # type: ignore
     from .agent_extras import AGENT_VERSION, Outbox, apply_remote_config  # type: ignore
-    from .ingest_crypto import IngestCryptoError, IngestEnveloper, resolve_public_key  # type: ignore
+
+# 加密上报模块是新增文件：只替换 siem_agent.py 的旧主机上可能不存在，缺失时自动禁用加密上报。
+try:
+    from ingest_crypto import IngestCryptoError, IngestEnveloper, resolve_public_key
+except ImportError:
+    try:
+        from .ingest_crypto import IngestCryptoError, IngestEnveloper, resolve_public_key  # type: ignore
+    except ImportError:
+        class IngestCryptoError(RuntimeError):  # type: ignore[no-redef]
+            """加密上报模块不可用时的占位异常。"""
+
+        IngestEnveloper = None  # type: ignore[assignment,misc]
+
+        def resolve_public_key(server: dict, config_dir: Path | None = None):  # type: ignore[misc]
+            return None
 
 # 单轮从单个日志文件最多读取的字节数：停机数日后 offset 与 EOF 之间可能
 # 差出几个 GB，一次读完会让 lines/offsets/payload 三份数据同时驻留内存。
@@ -827,7 +840,11 @@ def main() -> int:
         # 复用/预生成 Agent ID，与随后启动的控制通道保持同一标识
         (config.get("server") or {})["agent_id"] = _load_agent_id(state_dir)
         reporter = build_reporter(config, config_dir)
-        outbox = Outbox(state_dir, seal_secret=str(server.get("token") or "") or None)
+        try:
+            outbox = Outbox(state_dir, seal_secret=str(server.get("token") or "") or None)
+        except TypeError:
+            # 旧版 agent_extras.Outbox 只接受 state_dir：明文缓存继续工作
+            outbox = Outbox(state_dir)
         backoffs = SourceBackoff(interval)
         # 可被远程配置热更新的运行态（控制线程写、采集主循环读）
         runtime = {"config": config, "interval": interval}
