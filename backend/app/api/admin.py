@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query
+from pydantic import BaseModel
 
 from app.api.utils import require_admin
 from app.config import settings
@@ -321,6 +322,60 @@ def _require_firewall() -> FirewallManager:
     if state.firewall is None:
         raise HTTPException(status_code=503, detail="系统尚未初始化完成，请稍后重试")
     return state.firewall
+
+
+@router.get("/ingest-encryption", summary="获取加密上报配置与公钥")
+async def get_ingest_encryption() -> dict[str, Any]:
+    """返回 RSA 公钥（PEM）与指纹，以及是否已强制要求加密上报。"""
+    if state.ingest_crypto is None:
+        raise HTTPException(status_code=503, detail="加密上报模块尚未就绪")
+    try:
+        info = state.ingest_crypto.info()
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(status_code=500, detail=f"加密密钥不可用：{exc}") from exc
+    info["enabled"] = bool(settings.agent_ingest_encryption_required)
+    info["stats"] = state.system.ingest_envelope_stats(7) if state.system else {}
+    return info
+
+
+class IngestEncryptionToggle(BaseModel):
+    enabled: bool
+
+
+@router.put("/ingest-encryption", summary="开启或关闭强制加密上报")
+async def update_ingest_encryption(payload: IngestEncryptionToggle) -> dict[str, Any]:
+    """开启后明文 /ingest 与 /ingest/raw 返回 426，Agent 必须走 /ingest/encrypted。"""
+    assert state.system is not None
+    if state.ingest_crypto is None:
+        raise HTTPException(status_code=503, detail="加密上报模块尚未就绪")
+    settings.agent_ingest_encryption_required = bool(payload.enabled)
+    state.system.set_value("agent_ingest_encryption_required", bool(payload.enabled))
+    logger.warning("加密上报要求已%s", "开启" if payload.enabled else "关闭")
+    return {
+        "message": "已开启强制加密上报（旧版明文 Agent 将被拒绝）" if payload.enabled else "已关闭强制加密上报（仍支持 /ingest/encrypted）",
+        "enabled": bool(payload.enabled),
+    }
+
+
+@router.post("/ingest-encryption/rotate", summary="重新生成加密密钥对")
+async def rotate_ingest_encryption() -> dict[str, Any]:
+    """重生成 RSA 密钥对；所有 Agent 必须更新为新公钥后才能继续上报。"""
+    if state.ingest_crypto is None:
+        raise HTTPException(status_code=503, detail="加密上报模块尚未就绪")
+    try:
+        info = state.ingest_crypto.rotate()
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(status_code=500, detail=f"密钥轮换失败：{exc}") from exc
+    logger.warning("加密上报密钥已轮换，新指纹 %s", info.get("kid"))
+    return {"message": "密钥已重新生成，请立即把新公钥更新到各主机 Agent 的 config.yml", **info}
+
+
+@router.get("/ingest-encryption/envelopes", summary="最近加密上报的完整性记录")
+async def list_ingest_envelopes(limit: int = 100) -> dict[str, Any]:
+    """查看每封信封的四份哈希与校验结果（h_plain / h_cipher / h_recv / h_dec）。"""
+    assert state.system is not None
+    items = state.system.recent_ingest_envelopes(limit)
+    return {"total": len(items), "items": items, "stats": state.system.ingest_envelope_stats(7)}
 
 
 @router.get("/firewall", summary="获取防火墙封禁状态")

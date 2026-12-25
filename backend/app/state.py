@@ -7,6 +7,7 @@ from app.engine.ai import AIConfig, AnalysisGate
 from app.engine.aggregator import AlertAggregator
 from app.engine.firewall import FirewallManager
 from app.engine.geoip import GeoIPResolver
+from app.engine.ingest_envelope import IngestCrypto
 from app.engine.matcher import RuleEngine
 from app.engine.notify import Notifier
 from app.engine.pipeline import IngestPipeline
@@ -30,6 +31,7 @@ class AppState:
     geoip: GeoIPResolver | None = None
     pipeline: IngestPipeline | None = None
     firewall: FirewallManager | None = None
+    ingest_crypto: IngestCrypto | None = None
     ai: AIConfig | None = None
     ai_gate: AnalysisGate | None = None
     assets: AssetStore | None = None

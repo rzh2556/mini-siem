@@ -4,11 +4,13 @@ from __future__ import annotations
 import logging
 import uuid
 from datetime import datetime, timezone
+from typing import Any
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, UploadFile
 
 from app.api.utils import require_admin, require_agent_token, require_api_token
 from app.config import settings
+from app.engine.ingest_envelope import EnvelopeError, sha256_hex
 from app.models.schemas import (
     IngestEvent,
     IngestRequest,
@@ -48,6 +50,11 @@ RAW_SOURCE_TYPES = {
 async def ingest_batch(
     payload: IngestRequest, _: None = Depends(require_agent_token)
 ) -> IngestResponse:
+    if settings.agent_ingest_encryption_required:
+        raise HTTPException(
+            status_code=426,
+            detail="服务端已开启加密上报：请升级 Agent 并改走 /api/v1/ingest/encrypted 数字信封上报",
+        )
     if len(payload.events) > MAX_EVENTS_PER_REQUEST:
         # 明确报错而不是静默截断：采集方能据此拆批重发，而不是永远丢掉尾部数据
         raise HTTPException(
@@ -62,6 +69,69 @@ async def ingest_batch(
     )
 
 
+@router.post("/encrypted", response_model=IngestResponse, summary="加密上报日志（数字信封）")
+async def ingest_encrypted(
+    envelope: dict[str, Any], _: None = Depends(require_agent_token)
+) -> IngestResponse:
+    """接收 RSA-OAEP + AES-256-GCM 数字信封，校验四份哈希后解密入库。
+
+    任一步失败（密文哈希、RSA 密钥、GCM 标签、明文哈希、时间窗、重放）都会返回 4xx
+    并记录失败原因；只有全部校验通过才会调用 pipeline.process 入库。
+    """
+    crypto = state.ingest_crypto
+    if crypto is None:
+        raise HTTPException(status_code=503, detail="加密上报模块尚未就绪")
+    record: dict[str, Any] = {"agent_id": str(envelope.get("agent_id") or "")}
+    try:
+        payload, record = crypto.open_envelope(envelope)
+    except EnvelopeError as exc:
+        record.update({"status": "failed", "error": f"{exc.code}: {exc}"})
+        if state.system is not None:
+            state.system.record_ingest_envelope(record)
+        logger.warning("加密上报校验失败：%s", exc)
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:  # noqa: BLE001
+        record.update({"status": "failed", "error": str(exc)[:300]})
+        if state.system is not None:
+            state.system.record_ingest_envelope(record)
+        raise HTTPException(status_code=400, detail=f"加密上报处理失败：{exc}") from exc
+
+    events = payload.get("events")
+    host = str(payload.get("host") or "unknown")
+    source_type = str(payload.get("source_type") or "unknown")
+    if not isinstance(events, list) or not events:
+        record.update({"status": "failed", "error": "events_missing"})
+        if state.system is not None:
+            state.system.record_ingest_envelope(record)
+        raise HTTPException(status_code=400, detail="加密载荷缺少 events 列表")
+    if len(events) > MAX_EVENTS_PER_REQUEST:
+        record.update({"status": "failed", "error": "too_many_events"})
+        if state.system is not None:
+            state.system.record_ingest_envelope(record)
+        raise HTTPException(status_code=413, detail=f"单次上报事件数 {len(events)} 超过上限 {MAX_EVENTS_PER_REQUEST}，请拆分后重试")
+    try:
+        parsed_payload = IngestRequest.model_validate(
+            {"host": host, "source_type": source_type, "events": events}
+        )
+    except Exception as exc:  # noqa: BLE001
+        record.update({"status": "failed", "error": "payload_invalid"})
+        if state.system is not None:
+            state.system.record_ingest_envelope(record)
+        raise HTTPException(status_code=400, detail=f"加密载荷事件格式错误：{exc}") from exc
+    result = await state.pipeline.process(
+        parsed_payload.host, parsed_payload.source_type, parsed_payload.events, realtime=True
+    )
+    record.update({
+        "accepted": result.accepted,
+        "alerts": result.alerts,
+        "status": "ok",
+        "error": "",
+    })
+    if state.system is not None:
+        state.system.record_ingest_envelope(record)
+    return result
+
+
 @router.post("/raw", response_model=IngestResponse, summary="上报原始文本日志")
 async def ingest_raw(
     request: Request,
@@ -69,6 +139,11 @@ async def ingest_raw(
     source_type: str = Query(default="syslog", description="日志类型: nginx/apache/ssh/windows/syslog"),
     _: None = Depends(require_agent_token),
 ) -> IngestResponse:
+    if settings.agent_ingest_encryption_required:
+        raise HTTPException(
+            status_code=426,
+            detail="服务端已开启加密上报：明文 /ingest/raw 已停用，请使用 /api/v1/ingest/encrypted 或页面手动上传",
+        )
     if source_type not in RAW_SOURCE_TYPES:
         raise HTTPException(
             status_code=400,

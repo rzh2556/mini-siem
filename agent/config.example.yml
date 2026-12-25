@@ -42,6 +42,16 @@ server:
   control_interval: 5
   # 可选：上报的 Agent 版本号（留空则用内置 AGENT_VERSION）
   # version: "2.0.0"
+  # ---- 加密上报（可选，需安装 cryptography；服务端为 RSA-2048 + AES-256-GCM 数字信封）----
+  # 在服务端「系统设置 → 加密上报」复制公钥（PEM）粘贴到下面，或指定公钥文件路径；
+  # 填好后 Agent 会自动改走 /api/v1/ingest/encrypted（服务端开启强制加密后必须配置）。
+  # ingest_public_key: |
+  #   -----BEGIN PUBLIC KEY-----
+  #   ...
+  #   -----END PUBLIC KEY-----
+  # ingest_public_key_file: /opt/siem-agent/ingest_public.pem
+  # 仅服务端开启强制加密时保留 true 可强制走加密端点（未配公钥时发送会被拒绝）
+  # ingest_encryption_required: false
 
 sources:
   # ---------------- Linux 示例 ----------------

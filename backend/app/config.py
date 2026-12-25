@@ -38,6 +38,9 @@ class Settings(BaseSettings):
     # 是否允许 Agent 自动采集上报；关闭后 /ingest 系列接口一律拒绝，
     # 只保留网页/API 手动上传日志（关闭状态可在后台热切换，无需重启）
     agent_ingest_enabled: bool = True
+    # 是否要求 Agent 上报日志时使用数字信封（RSA-OAEP + AES-256-GCM + 四份哈希校验）。
+    # 关闭时保留旧的明文 /ingest；开启后明文 /ingest 返回 426，只接受 /ingest/encrypted。
+    agent_ingest_encryption_required: bool = False
     api_token: str = ""
     log_level: str = "INFO"
     cors_origins: str = "*"

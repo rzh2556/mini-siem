@@ -37,6 +37,7 @@ EDITABLE_SETTINGS: dict[str, type] = {
     "api_token": str,
     "agent_token": str,
     "agent_ingest_enabled": bool,
+    "agent_ingest_encryption_required": bool,
     "rules_reload_interval": int,
     "max_upload_mb": int,
     "max_upload_lines": int,
@@ -84,6 +85,25 @@ CREATE TABLE IF NOT EXISTS host_firewall_settings (
     updated_by  TEXT,
     updated_at  TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS ingest_envelopes (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    received_at  TEXT NOT NULL,
+    agent_id     TEXT NOT NULL DEFAULT '',
+    kid          TEXT NOT NULL DEFAULT '',
+    nonce_id     TEXT NOT NULL DEFAULT '',
+    ts           INTEGER NOT NULL DEFAULT 0,
+    h_plain      TEXT NOT NULL DEFAULT '',
+    h_cipher     TEXT NOT NULL DEFAULT '',
+    h_recv       TEXT NOT NULL DEFAULT '',
+    h_dec        TEXT NOT NULL DEFAULT '',
+    cipher_hash_ok INTEGER NOT NULL DEFAULT 0,
+    plain_hash_ok  INTEGER NOT NULL DEFAULT 0,
+    accepted     INTEGER NOT NULL DEFAULT 0,
+    alerts       INTEGER NOT NULL DEFAULT 0,
+    status       TEXT NOT NULL DEFAULT 'ok',
+    error        TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_ingest_envelopes_received ON ingest_envelopes (received_at DESC);
 CREATE TABLE IF NOT EXISTS firewall_bans (
     id            INTEGER PRIMARY KEY AUTOINCREMENT,
     ip            TEXT NOT NULL,
@@ -612,6 +632,70 @@ class SystemStore:
                 (key, json.dumps(value, ensure_ascii=False)),
             )
             self._conn.commit()
+
+    # ---------------- 加密上报信封完整性记录 ----------------
+
+    def record_ingest_envelope(self, record: dict[str, Any]) -> int:
+        """保存一次加密上报的四份哈希与校验结果，供事后审计追溯。"""
+        with self._lock:
+            cursor = self._conn.execute(
+                "INSERT INTO ingest_envelopes "
+                "(received_at, agent_id, kid, nonce_id, ts, h_plain, h_cipher, h_recv, h_dec, "
+                " cipher_hash_ok, plain_hash_ok, accepted, alerts, status, error) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    datetime.now(timezone.utc).isoformat(),
+                    str(record.get("agent_id") or ""),
+                    str(record.get("kid") or ""),
+                    str(record.get("nonce_id") or ""),
+                    int(record.get("ts") or 0),
+                    str(record.get("h_plain") or ""),
+                    str(record.get("h_cipher") or ""),
+                    str(record.get("h_recv") or ""),
+                    str(record.get("h_dec") or ""),
+                    1 if record.get("cipher_hash_ok") else 0,
+                    1 if record.get("plain_hash_ok") else 0,
+                    int(record.get("accepted") or 0),
+                    int(record.get("alerts") or 0),
+                    str(record.get("status") or "ok"),
+                    str(record.get("error") or ""),
+                ),
+            )
+            self._conn.commit()
+            return int(cursor.lastrowid)
+
+    def recent_ingest_envelopes(self, limit: int = 100) -> list[dict[str, Any]]:
+        """最近的信封完整性记录（最新在前）。"""
+        limit = max(1, min(int(limit), 1000))
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM ingest_envelopes ORDER BY id DESC LIMIT ?", (limit,)
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def ingest_envelope_stats(self, days: int = 7) -> dict[str, Any]:
+        """近 N 天加密上报统计：成功/失败/哈希不匹配次数。"""
+        since = (datetime.now(timezone.utc) - timedelta(days=max(1, int(days)))).isoformat()
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT COUNT(*) total, "
+                "SUM(CASE WHEN status = 'ok' THEN 1 ELSE 0 END) ok, "
+                "SUM(CASE WHEN status != 'ok' THEN 1 ELSE 0 END) failed, "
+                "SUM(CASE WHEN cipher_hash_ok = 0 THEN 1 ELSE 0 END) cipher_mismatch, "
+                "SUM(CASE WHEN plain_hash_ok = 0 THEN 1 ELSE 0 END) plain_mismatch, "
+                "COALESCE(SUM(accepted), 0) events "
+                "FROM ingest_envelopes WHERE received_at >= ?",
+                (since,),
+            ).fetchone()
+        return {
+            "days": int(days),
+            "total": int(row["total"] or 0),
+            "ok": int(row["ok"] or 0),
+            "failed": int(row["failed"] or 0),
+            "cipher_mismatch": int(row["cipher_mismatch"] or 0),
+            "plain_mismatch": int(row["plain_mismatch"] or 0),
+            "events": int(row["events"] or 0),
+        }
 
 
     def get_host_firewall_provider(self, hostname: str) -> str | None:

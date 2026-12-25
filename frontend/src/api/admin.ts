@@ -19,6 +19,8 @@ import type {
   GeoConfigUpdate,
   GeoTestRequest,
   GeoTestResponse,
+  IngestEncryptionInfo,
+  IngestEnvelopeRecord,
   SettingsResponse,
   SettingsSaveResponse,
   SystemInfo,
@@ -43,6 +45,43 @@ export async function regenerateAgentToken(): Promise<{ agent_token: string; mes
   const { data } = await client.post<{ agent_token: string; message: string }>(
     '/admin/agent-token/regenerate',
   );
+  return data;
+}
+
+/** 获取加密上报配置与服务端 RSA 公钥。 */
+export async function fetchIngestEncryption(): Promise<IngestEncryptionInfo> {
+  const { data } = await client.get<IngestEncryptionInfo>('/admin/ingest-encryption');
+  return data;
+}
+
+/** 开启/关闭强制加密上报（开启后明文 /ingest 与 /ingest/raw 返回 426）。 */
+export async function toggleIngestEncryption(
+  enabled: boolean,
+): Promise<{ message: string; enabled: boolean }> {
+  const { data } = await client.put<{ message: string; enabled: boolean }>(
+    '/admin/ingest-encryption',
+    { enabled },
+  );
+  return data;
+}
+
+/** 重新生成服务端加密密钥对（所有 Agent 需更新公钥）。 */
+export async function rotateIngestEncryption(): Promise<IngestEncryptionInfo & { message: string }> {
+  const { data } = await client.post<IngestEncryptionInfo & { message: string }>(
+    '/admin/ingest-encryption/rotate',
+  );
+  return data;
+}
+
+/** 查询最近加密上报的四份哈希完整性记录与统计。 */
+export async function fetchIngestEnvelopes(
+  limit = 100,
+): Promise<{ total: number; items: IngestEnvelopeRecord[]; stats: IngestEncryptionInfo['stats'] }> {
+  const { data } = await client.get<{
+    total: number;
+    items: IngestEnvelopeRecord[];
+    stats: IngestEncryptionInfo['stats'];
+  }>('/admin/ingest-encryption/envelopes', { params: { limit } });
   return data;
 }
 

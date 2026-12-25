@@ -26,6 +26,7 @@ import AISettingsCard from '../components/AISettingsCard';
 import AuditLogCard from '../components/AuditLogCard';
 import FirewallSettingsCard from '../components/FirewallSettingsCard';
 import GeoSettingsCard from '../components/GeoSettingsCard';
+import IngestEncryptionCard from '../components/IngestEncryptionCard';
 import NotifySettingsCard from '../components/NotifySettingsCard';
 import {
   fetchSettings,
@@ -51,6 +52,7 @@ const SETTING_TABS = [
   'firewall',
   'geoip',
   'ai',
+  'encryption',
   'maintenance',
 ];
 
@@ -537,6 +539,7 @@ export default function AdminSettings() {
             { key: 'firewall', label: '防火墙封禁', children: <FirewallSettingsCard /> },
             { key: 'geoip', label: 'IP 定位与系统', children: geoipTab },
             { key: 'ai', label: 'AI 分析', children: <AISettingsCard /> },
+          { key: 'encryption', label: '加密上报', children: <IngestEncryptionCard /> },
             { key: 'notify', label: '预警通知', children: <NotifySettingsCard /> },
             { key: 'audit', label: '操作审计', children: <AuditLogCard /> },
             { key: 'maintenance', label: '数据维护', children: maintenanceTab },

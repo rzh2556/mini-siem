@@ -465,6 +465,47 @@ export interface SystemInfo {
   server_time: string;
 }
 
+/** 加密上报（数字信封）配置与公钥 */
+export interface IngestEncryptionInfo {
+  enabled: boolean;
+  algorithm: string;
+  version: number;
+  kid: string;
+  public_key_pem: string;
+  private_key_path: string;
+  stats: IngestEncryptionStats;
+}
+
+export interface IngestEncryptionStats {
+  days: number;
+  total: number;
+  ok: number;
+  failed: number;
+  cipher_mismatch: number;
+  plain_mismatch: number;
+  events: number;
+}
+
+/** 一次加密上报信封的四份哈希与校验结果 */
+export interface IngestEnvelopeRecord {
+  id: number;
+  received_at: string;
+  agent_id: string;
+  kid: string;
+  nonce_id: string;
+  ts: number;
+  h_plain: string;
+  h_cipher: string;
+  h_recv: string;
+  h_dec: string;
+  cipher_hash_ok: number;
+  plain_hash_ok: number;
+  accepted: number;
+  alerts: number;
+  status: string;
+  error: string;
+}
+
 export type AlertSortField = 'last_seen' | 'first_seen' | 'count' | 'risk_score';
 
 export interface AlertQuery {

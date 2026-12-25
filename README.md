@@ -249,6 +249,25 @@ Docker：`git pull && docker compose up -d --build`。
 - 研判优先级：**个人 API（启用且完整）→ 管理员 AI（仅管理员或被授权 `admin_ai` 的账号）→ 提示去配置**。
 - 管理员在「用户与权限」可勾选「可使用管理员 AI」授权某账号使用全局 AI。
 
+## 加密上报（数字信封，可选）
+
+没有 HTTPS 时，Agent 可用**服务端 RSA 公钥 + AES-256-GCM 混合加密**传输日志：Agent 每次生成临时 AES 密钥与 IV，用服务端公钥（RSA-OAEP-SHA256）加密临时密钥，再用 AES-256-GCM 加密日志载荷；**明文/密文共四份哈希**参与完整性校验：
+
+- 加密前哈希 `h_plain`（原始明文载荷的 SHA-256，随载荷一起被加密）；
+- 加密后哈希 `h_cipher`（密文字节 SHA-256，与信封一起传输）；
+- 接收密文哈希 `h_recv`（服务端对收到的密文重算，与 `h_cipher` 比对）；
+- 解密后明文哈希 `h_dec`（服务端解密后重算，与 `h_plain` 比对）。
+
+两对哈希都必须一致才会入库；另有 GCM 认证标签、时间窗（±300 秒）与 nonce 去重防重放。每次信封的四份哈希与校验结果都会记录到系统库 `ingest_envelopes`，可在「系统设置 → 加密上报」查看。
+
+启用步骤：
+1. 服务端「系统设置 → 加密上报」复制 **RSA 公钥（PEM）** 与公钥指纹；
+2. 每台 Agent 的 `config.yml` 中配置 `server.ingest_public_key`（PEM）或 `server.ingest_public_key_file`（文件路径），并安装 `cryptography`（`pip install cryptography`）；
+3. 在「加密上报」页开启**强制加密上报**：之后明文 `/api/v1/ingest` 与 `/ingest/raw` 返回 426，只接受 `/api/v1/ingest/encrypted`；
+4. 可随时轮换服务端密钥对（旧公钥立即失效，需同步更新所有 Agent 的公钥）。
+
+私钥保存在 `data/ingest_private.pem`（0600），接口不会返回私钥。Agent 断网缓存的 `outbox.jsonl` 也会用由 `AGENT_TOKEN` 派生的本机密钥加密落盘。
+
 ## API
 
 | 方法 | 路径 | 说明 |
@@ -263,6 +282,8 @@ Docker：`git pull && docker compose up -d --build`。
 | GET/PUT/POST/DELETE | `/api/v1/admin/settings`、`/admin/firewall`、`/admin/firewall/bans`、`/admin/geoip`、`/admin/ai`、`/admin/audit` | 后台配置与审计（仅管理员） |
 | GET/POST/PATCH/DELETE | `/api/v1/admin/users` | 账号与主机范围管理（仅管理员） |
 | GET/PUT/POST/DELETE | `/api/v1/my/ai`、`/my/ai/test` | 个人 AI 配置 |
+| POST | `/api/v1/ingest/encrypted` | 加密上报（数字信封） |
+| GET/PUT/POST | `/api/v1/admin/ingest-encryption`、`/admin/ingest-encryption/rotate`、`/admin/ingest-encryption/envelopes` | 加密上报设置/公钥/轮换/完整性记录（仅管理员） |
 | GET/POST/PUT/DELETE | `/api/v1/firewall/status`、`/firewall/bans`、`/firewall/hosts/{host}/provider` | 负责人主机防火墙与实现选择 |
 | GET | `/api/v1/user-options` | 用户下拉选项（分配人） |
 | GET/POST/PUT/DELETE | `/api/v1/assets`、`/assets/ignored` | 资产库与忽略列表 |

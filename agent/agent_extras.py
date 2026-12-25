@@ -32,9 +32,60 @@ MAX_OUTBOX_ITEMS = 5000
 
 
 class Outbox:
+    """断网本地缓存：配置了 seal_secret 时，落盘的日志行用 AES-256-GCM 加密（本机密钥派生），
+    避免 outbox.jsonl 在磁盘上以明文残留；旧的明文行仍可读取。"""
 
-    def __init__(self, state_dir: Path) -> None:
+    def __init__(self, state_dir: Path, seal_secret: str | None = None) -> None:
         self.path = Path(state_dir) / "outbox.jsonl"
+        self._aes_key = self._derive_key(seal_secret)
+
+    @staticmethod
+    def _derive_key(secret: str | None) -> bytes | None:
+        if not secret:
+            return None
+        try:
+            from cryptography.hazmat.primitives.ciphers.aead import AESGCM  # noqa: F401
+        except Exception:  # noqa: BLE001 - 缺少依赖时退回明文缓存
+            return None
+        return hashlib.sha256(("minisiem-outbox:" + secret).encode("utf-8")).digest()
+
+    def _encode_line(self, item: dict) -> str:
+        text = json.dumps(item, ensure_ascii=False)
+        if self._aes_key is None:
+            return text
+        try:
+            from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+            iv = os.urandom(12)
+            data = AESGCM(self._aes_key).encrypt(iv, text.encode("utf-8"), b"minisiem-outbox")
+            import base64
+
+            return json.dumps(
+                {"enc": "aes-256-gcm-local", "iv": base64.b64encode(iv).decode(), "data": base64.b64encode(data).decode()}
+            )
+        except Exception:  # noqa: BLE001
+            return text
+
+    def _decode_line(self, line: str) -> dict | None:
+        try:
+            obj = json.loads(line)
+        except ValueError:
+            return None
+        if isinstance(obj, dict) and obj.get("enc") == "aes-256-gcm-local":
+            if self._aes_key is None:
+                return None
+            try:
+                import base64
+
+                from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+                iv = base64.b64decode(obj["iv"])
+                data = base64.b64decode(obj["data"])
+                plain = AESGCM(self._aes_key).decrypt(iv, data, b"minisiem-outbox")
+                return json.loads(plain.decode("utf-8"))
+            except Exception:  # noqa: BLE001
+                return None
+        return obj if isinstance(obj, dict) else None
 
     def append(self, source_type: str, events: list[dict]) -> int:
         if not events:
@@ -42,7 +93,7 @@ class Outbox:
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             with self.path.open("a", encoding="utf-8") as handle:
-                handle.write(json.dumps({"source_type": source_type, "events": events}, ensure_ascii=False))
+                handle.write(self._encode_line({"source_type": source_type, "events": events}))
                 handle.write("\n")
         except OSError as exc:
             print(f"[WARN] 写入本地缓存失败：{exc}", file=sys.stderr)
@@ -58,10 +109,9 @@ class Outbox:
                     line = line.strip()
                     if not line:
                         continue
-                    try:
-                        items.append(json.loads(line))
-                    except ValueError:
-                        continue
+                    item = self._decode_line(line)
+                    if item is not None:
+                        items.append(item)
         except OSError:
             return []
         return items
@@ -92,7 +142,7 @@ class Outbox:
                 tmp = self.path.with_suffix(".tmp")
                 with tmp.open("w", encoding="utf-8") as handle:
                     for item in remaining:
-                        handle.write(json.dumps(item, ensure_ascii=False))
+                        handle.write(self._encode_line(item))
                         handle.write("\n")
                 os.replace(tmp, self.path)
             else:

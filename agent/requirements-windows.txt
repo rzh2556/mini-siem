@@ -3,3 +3,4 @@
 # 建议同时安装 PyYAML 以便使用 YAML 配置
 pywin32>=306
 PyYAML>=6.0
+cryptography>=42.0

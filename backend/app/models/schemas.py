@@ -294,6 +294,7 @@ class SettingsUpdate(BaseModel):
     api_token: str | None = None
     agent_token: str | None = None
     agent_ingest_enabled: bool | None = None
+    agent_ingest_encryption_required: bool | None = None
     rules_reload_interval: int | None = Field(default=None, ge=5, le=3600)
     max_upload_mb: int | None = Field(default=None, ge=1, le=4096)
     max_upload_lines: int | None = Field(default=None, ge=10_000, le=2_000_000)

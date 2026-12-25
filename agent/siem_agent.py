@@ -41,11 +41,13 @@ except ImportError:  # pragma: no cover
 DEFAULT_STATE_DIR = Path(__file__).resolve().parent / "state"
 
 try:
-    from agent_control import ControlLoop
+    from agent_control import ControlLoop, _load_agent_id
     from agent_extras import AGENT_VERSION, Outbox, apply_remote_config
+    from ingest_crypto import IngestCryptoError, IngestEnveloper, resolve_public_key
 except ImportError:  # 作为包/不同工作目录运行时
-    from .agent_control import ControlLoop  # type: ignore
+    from .agent_control import ControlLoop, _load_agent_id  # type: ignore
     from .agent_extras import AGENT_VERSION, Outbox, apply_remote_config  # type: ignore
+    from .ingest_crypto import IngestCryptoError, IngestEnveloper, resolve_public_key  # type: ignore
 
 # 单轮从单个日志文件最多读取的字节数：停机数日后 offset 与 EOF 之间可能
 # 差出几个 GB，一次读完会让 lines/offsets/payload 三份数据同时驻留内存。
@@ -257,8 +259,14 @@ class Reporter:
         host: str,
         batch_size: int = 500,
         timeout: float = DEFAULT_TIMEOUT_SECONDS,
+        *,
+        enveloper: IngestEnveloper | None = None,
+        force_encrypted: bool = False,
     ) -> None:
-        self.endpoint = url.rstrip("/") + "/api/v1/ingest"
+        base = url.rstrip("/")
+        self.encrypted = enveloper is not None or force_encrypted
+        self.enveloper = enveloper
+        self.endpoint = base + ("/api/v1/ingest/encrypted" if self.encrypted else "/api/v1/ingest")
         self.token = token
         self.host = host
         self.batch_size = batch_size
@@ -269,13 +277,20 @@ class Reporter:
     def close(self) -> None:
         """预留的收尾钩子（urllib 无连接池，无需额外释放）。"""
 
+    def _build_body(self, source_type: str, events: list[dict]) -> bytes:
+        payload = {"host": self.host, "source_type": source_type, "events": events}
+        if self.enveloper is not None:
+            envelope = self.enveloper.seal(payload)
+            return json.dumps(envelope, ensure_ascii=False).encode("utf-8")
+        return json.dumps(payload, ensure_ascii=False).encode("utf-8")
+
     def send(self, source_type: str, events: list[dict]) -> int:
         if not events:
             return 0
-        payload = json.dumps(
-            {"host": self.host, "source_type": source_type, "events": events},
-            ensure_ascii=False,
-        ).encode("utf-8")
+        try:
+            payload = self._build_body(source_type, events)
+        except IngestCryptoError as exc:
+            raise SendError(f"加密上报失败：{exc}", retryable=False) from exc
         request = urllib.request.Request(
             self.endpoint,
             data=payload,
@@ -291,6 +306,12 @@ class Reporter:
             if exc.code == 413:
                 # 单批体积/条数超限：拆成两半重发，而不是整批永远失败
                 raise SendError(f"单批体积超限（413）：{detail}", retryable=False, split=True) from exc
+            if exc.code == 426:
+                # 服务端要求加密上报但当前 Reporter 仍是明文模式：不重试，提示升级配置
+                raise SendError(
+                    f"服务端要求加密上报（426）：{detail}；请更新 Agent 并在 config.yml 配置服务端公钥",
+                    retryable=False,
+                ) from exc
             if exc.code == 429:
                 # 429 是可重试的：服务端只是暂时限流。若带 Retry-After 就照它等待，
                 # 否则固定 5 秒重试会在限流窗口内空转。
@@ -711,15 +732,30 @@ def collect_once(
     return -1 if failed and total == 0 else total
 
 
-def build_reporter(config: dict) -> Reporter:
+def build_reporter(config: dict, config_dir: Path | None = None) -> Reporter:
     server = config.get("server") or {}
     host = server.get("host") or socket.gethostname()
+    enveloper: IngestEnveloper | None = None
+    try:
+        resolved = resolve_public_key(server, config_dir)
+    except IngestCryptoError as exc:
+        raise SendError(str(exc), retryable=False) from exc
+    if resolved is not None:
+        pem, _fingerprint = resolved
+        agent_id = str(server.get("agent_id") or host or "agent")
+        try:
+            enveloper = IngestEnveloper(pem, agent_id)
+        except IngestCryptoError as exc:
+            raise SendError(str(exc), retryable=False) from exc
+    force_encrypted = bool(server.get("ingest_encryption_required", False))
     return Reporter(
         url=str(server.get("url") or ""),
         token=str(server.get("token") or ""),
         host=host,
         batch_size=_as_int(server.get("batch_size", 500), 500, 1),
         timeout=server.get("timeout_seconds", DEFAULT_TIMEOUT_SECONDS),
+        enveloper=enveloper,
+        force_encrypted=force_encrypted,
     )
 
 
@@ -787,15 +823,18 @@ def main() -> int:
     control = None
     try:
         state = AgentState(state_dir)
-        reporter = build_reporter(config)
-        outbox = Outbox(state_dir)
+        config_dir = Path(args.config).resolve().parent
+        # 复用/预生成 Agent ID，与随后启动的控制通道保持同一标识
+        (config.get("server") or {})["agent_id"] = _load_agent_id(state_dir)
+        reporter = build_reporter(config, config_dir)
+        outbox = Outbox(state_dir, seal_secret=str(server.get("token") or "") or None)
         backoffs = SourceBackoff(interval)
         # 可被远程配置热更新的运行态（控制线程写、采集主循环读）
         runtime = {"config": config, "interval": interval}
         print(
             f"[INFO] Agent 启动: 上报地址={reporter.endpoint} 主机={reporter.host} "
             f"间隔={interval}s 单轮上限={max_bytes} 字节/{max_events} 事件 "
-            f"HTTP 超时={reporter.timeout}s 版本={AGENT_VERSION}"
+            f"HTTP 超时={reporter.timeout}s 版本={AGENT_VERSION} 加密上报={'开启' if reporter.enveloper is not None else '关闭'}"
         )
         print(f"[INFO] 单实例锁：{lock.path}")
 

@@ -46,6 +46,7 @@ from app.engine.ai import AnalysisGate, load_config as load_ai_config
 from app.engine.aggregator import AlertAggregator
 from app.engine.firewall import FirewallError, FirewallManager
 from app.engine.geoip import GeoIPResolver, load_config as load_geo_config
+from app.engine.ingest_envelope import IngestCrypto
 from app.engine.matcher import RuleEngine
 from app.engine.notify import Notifier, load_config as load_notify_config
 from app.engine.pipeline import IngestPipeline
@@ -373,6 +374,11 @@ async def lifespan(app: FastAPI):
         prefer_online=settings.geoip_prefer_online,
     )
     firewall = FirewallManager(system)
+    ingest_crypto = IngestCrypto(Path(settings.system_db_path).resolve().parent)
+    try:
+        ingest_crypto.ensure_keys()
+    except Exception as exc:  # noqa: BLE001 - 缺少 cryptography 不阻塞旧版明文上报
+        logger.warning("加密上报密钥初始化失败：%s", exc)
     pipeline = IngestPipeline(
         storage,
         loader,
@@ -395,6 +401,7 @@ async def lifespan(app: FastAPI):
     state.geoip = geoip
     state.pipeline = pipeline
     state.firewall = firewall
+    state.ingest_crypto = ingest_crypto
     state.assets = asset_store
     state.asset_discovery = asset_discovery
     state.tickets = ticket_store
