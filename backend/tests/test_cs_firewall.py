@@ -191,6 +191,26 @@ def test_provider_invalid_rejected(manager):
         manager.save_config({"provider": "nope"})
 
 
+def test_host_provider_overrides_global_provider(system, manager):
+    """主机负责人单独选择的防火墙实现覆盖管理员全局默认，且持久化可读。"""
+    _register(system)
+    manager.save_config({"provider": "auto"})
+    assert system.get_host_firewall_provider("web-01") is None
+    system.set_host_firewall_provider("web-01", "iptables", updated_by="op1")
+    assert system.get_host_firewall_provider("web-01") == "iptables"
+    assert system.host_firewall_providers() == {"web-01": "iptables"}
+    asyncio.run(manager.request_ban("web-01", "8.8.8.8"))
+    commands = system.pending_agent_commands("agent-1")
+    assert commands[0]["params"].get("provider") == "iptables"
+    # 状态里也带上每台主机的选择
+    status = asyncio.run(manager.status())
+    assert status["agents"][0]["host_provider"] == "iptables"
+    assert manager.provider_param("web-01") == {"provider": "iptables"}
+    # 未单独配置的主机走全局默认
+    _register(system, "agent-2", "db-01")
+    assert manager.provider_param("db-01") == {}
+
+
 def test_agent_execute_respects_provider_choice():
     import sys
     from pathlib import Path

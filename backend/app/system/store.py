@@ -84,6 +84,12 @@ CREATE TABLE IF NOT EXISTS user_ai_configs (
     config        TEXT NOT NULL DEFAULT '{}',
     updated_at    TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS host_firewall_settings (
+    hostname    TEXT PRIMARY KEY,
+    provider    TEXT NOT NULL DEFAULT 'auto',
+    updated_by  TEXT,
+    updated_at  TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS firewall_bans (
     id            INTEGER PRIMARY KEY AUTOINCREMENT,
     ip            TEXT NOT NULL,
@@ -675,6 +681,46 @@ class SystemStore:
                 (key, json.dumps(value, ensure_ascii=False)),
             )
             self._conn.commit()
+
+    # ---------------- 每台主机自己的防火墙实现（由该主机负责人配置） ----------------
+
+    def get_host_firewall_provider(self, hostname: str) -> str | None:
+        """读取某主机负责人配置的防火墙实现；未配置返回 None（回落到全局默认）。"""
+        host = str(hostname or "").strip()
+        if not host:
+            return None
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT provider FROM host_firewall_settings WHERE hostname = ?", (host,)
+            ).fetchone()
+        return str(row["provider"]) if row and row["provider"] else None
+
+    def host_firewall_providers(self) -> dict[str, str]:
+        """返回 hostname -> 负责人配置的防火墙实现 的映射。"""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT hostname, provider FROM host_firewall_settings"
+            ).fetchall()
+        return {row["hostname"]: row["provider"] for row in rows if row["provider"]}
+
+    def set_host_firewall_provider(self, hostname: str, provider: str, updated_by: str | None = None) -> str:
+        """保存某主机负责人选择的防火墙实现（auto 表示由该主机 Agent 自选）。
+
+        这里的“防火墙实现偏好”按主机维度保存：负责人只能为自己负责的主机设置，
+        目录下发指令时优先使用主机偏好，其次才是管理员配置的全局默认。
+        """
+        host = str(hostname or "").strip()
+        if not host:
+            raise ValueError("主机名不能为空")
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO host_firewall_settings (hostname, provider, updated_by, updated_at) "
+                "VALUES (?, ?, ?, ?) ON CONFLICT(hostname) DO UPDATE SET "
+                "provider = excluded.provider, updated_by = excluded.updated_by, updated_at = excluded.updated_at",
+                (host, provider, updated_by, datetime.now(timezone.utc).isoformat()),
+            )
+            self._conn.commit()
+        return provider
 
     # ---------------- 防火墙封禁记录（按主机/Agent 维度） ----------------
 

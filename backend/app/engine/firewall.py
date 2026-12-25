@@ -157,9 +157,19 @@ class FirewallManager:
             self.system.set_value(FIREWALL_CONFIG_KEY, dict(self.config))
         return dict(self.config)
 
-    def provider_param(self) -> dict[str, Any]:
-        """当前选择下发给 Agent 的防火墙实现参数（auto 表示不限制，由 Agent 自选）。"""
-        provider = str(self.config.get("provider") or "auto")
+    def provider_param(self, hostname: str | None = None) -> dict[str, Any]:
+        """当前选择下发给 Agent 的防火墙实现参数（auto 表示不限制，由 Agent 自选）。
+
+        优先级：该主机负责人配置的实现（host_firewall_settings）→ 管理员全局默认 provider。
+        """
+        provider = ""
+        if hostname and self.system is not None:
+            try:
+                provider = str(self.system.get_host_firewall_provider(hostname) or "")
+            except Exception:  # noqa: BLE001 - 读取失败回落到全局
+                provider = ""
+        if not provider or provider == "auto":
+            provider = str(self.config.get("provider") or "auto")
         return {"provider": provider} if provider and provider != "auto" else {}
 
     # ---------------- 状态 ----------------
@@ -167,8 +177,15 @@ class FirewallManager:
     async def status(self) -> dict[str, Any]:
         """返回配置、Agent 列表与封禁统计（服务端不再探测本机防火墙）。"""
         agents = self.system.list_agents() if self.system else []
+        host_providers: dict[str, str] = {}
+        if self.system is not None:
+            try:
+                host_providers = self.system.host_firewall_providers()
+            except Exception:  # noqa: BLE001
+                host_providers = {}
         for agent in agents:
             agent["online"] = not _offline(agent)
+            agent["host_provider"] = host_providers.get(agent.get("hostname") or "") or "auto"
         active = self.system.active_firewall_bans() if self.system else []
         history = self.system.firewall_ban_history(limit=50) if self.system else []
         return {
@@ -271,7 +288,7 @@ class FirewallManager:
                     "seconds": ttl,
                     "reason": reason or "防火墙封禁",
                     "alert_id": alert_id,
-                    **self.provider_param(),
+                    **self.provider_param(host),
                 },
                 operator,
             )
@@ -325,7 +342,7 @@ class FirewallManager:
         agent = self._target_agent(host)
         command = self.system.enqueue_agent_command(
             agent["agent_id"], host, "firewall_unban",
-            {"ip": ip, "reason": reason, **self.provider_param()}, operator,
+            {"ip": ip, "reason": reason, **self.provider_param(host)}, operator,
         )
         return {
             "mode": "agent",

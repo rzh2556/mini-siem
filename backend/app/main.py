@@ -36,6 +36,7 @@ from app.api import (
     stats,
     tickets,
     trace,
+    user_options,
     vulns,
 )
 from app.assets.discovery import AssetDiscovery
@@ -491,6 +492,7 @@ for module in (
         assets,
         tickets,
         trace,
+        user_options,
         intel,
         vulns,
         compliance,

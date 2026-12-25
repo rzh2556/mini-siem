@@ -29,6 +29,7 @@ import {
   fetchMyFirewall,
   myFirewallBan,
   myFirewallUnban,
+  setMyFirewallProvider,
   type MyFirewallStatus,
 } from '../api/endpoints';
 import type { FirewallBanRow } from '../api/types';
@@ -54,6 +55,7 @@ export default function HostFirewall() {
   const [manualReason, setManualReason] = useState('手动封禁');
   const [banning, setBanning] = useState(false);
   const [unbanning, setUnbanning] = useState<string | null>(null);
+  const [savingProvider, setSavingProvider] = useState<string | null>(null);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -77,6 +79,13 @@ export default function HostFirewall() {
     value: item.hostname,
     label: `${item.hostname}（${item.firewalls.join('/')}${item.privileged ? '' : '，无权限'}）`,
   }));
+  const selectedAgent = manualHost ? agents.find((item) => item.hostname === manualHost) : undefined;
+  /** 该主机负责人自己保存的选择（auto 表示未单独指定） */
+  const selectedHostProvider = selectedAgent?.host_provider || 'auto';
+  /** 实际下发给该主机 Agent 的实现：负责人选择 → 管理员全局默认 */
+  const selectedEffectiveProvider = selectedHostProvider !== 'auto'
+    ? selectedHostProvider
+    : String(status?.config?.provider || 'auto');
 
   const handleBan = async () => {
     if (!manualHost) {
@@ -123,6 +132,23 @@ export default function HostFirewall() {
     }
   };
 
+  /** 负责人为指定主机选择防火墙实现 */
+  const handleProviderChange = async (hostname: string, provider: string) => {
+    setSavingProvider(hostname);
+    try {
+      const result = await setMyFirewallProvider(hostname, provider);
+      message.success(result.message);
+      await load();
+    } catch {
+      // 错误提示由 axios 拦截器统一处理
+    } finally {
+      setSavingProvider(null);
+    }
+  };
+
+  const providerLabel = (value: string) =>
+    value === 'auto' ? '自动（Agent 自选）' : value;
+
   const agentColumns: ColumnsType<MyFirewallStatus['agents'][number]> = [
     {
       title: '主机',
@@ -140,6 +166,31 @@ export default function HostFirewall() {
       dataIndex: 'firewalls',
       render: (value: string[]) =>
         value && value.length ? value.map((v) => <Tag key={v}>{v}</Tag>) : <Tag>未探测到</Tag>,
+    },
+    {
+      title: '使用的防火墙实现',
+      key: 'host_provider',
+      width: 230,
+      render: (_: unknown, record) => {
+        const current = record.host_provider || 'auto';
+        const options = [
+          { value: 'auto', label: '自动（Agent 自选第一个可用）' },
+          ...(record.firewalls || []).map((v) => ({ value: v, label: v })),
+        ];
+        if (!canOperate || readOnly) {
+          return <Tag color="blue">{providerLabel(current)}</Tag>;
+        }
+        return (
+          <Select
+            size="small"
+            style={{ width: 200 }}
+            value={current}
+            options={options}
+            loading={savingProvider === record.hostname}
+            onChange={(value) => handleProviderChange(record.hostname, value)}
+          />
+        );
+      },
     },
     {
       title: '权限',
@@ -233,15 +284,18 @@ export default function HostFirewall() {
       <Row gutter={[16, 16]} style={{ marginBottom: 16 }}>
         <Col xs={24} md={8}>
           <Card size="small">
-            <Typography.Text type="secondary">当前防火墙实现</Typography.Text>
+            <Typography.Text type="secondary">管理员全局默认实现（未单独设置的主机使用）</Typography.Text>
             <div style={{ marginTop: 4 }}>
-              <Tag color="blue">{String(status?.config?.provider || 'auto')}</Tag>
+              <Tag color="blue">{providerLabel(String(status?.config?.provider || 'auto'))}</Tag>
               {status?.enabled ? (
                 <Tag color={status.dry_run ? 'gold' : 'red'}>{status.dry_run ? '演练中' : '自动封禁已启用'}</Tag>
               ) : (
                 <Tag>自动封禁关闭</Tag>
               )}
             </div>
+            <Typography.Paragraph type="secondary" style={{ fontSize: 12, marginTop: 8, marginBottom: 0 }}>
+              你可以在下方 Agent 表格里为每台自己负责的主机单独选择防火墙实现。
+            </Typography.Paragraph>
           </Card>
         </Col>
         <Col xs={24} md={8}>
@@ -285,7 +339,14 @@ export default function HostFirewall() {
       </Card>
 
       {canOperate && !readOnly ? (
-        <Card type="inner" title="手动封禁（仅限我负责的主机）" size="small" style={{ marginBottom: 16 }}>
+        <Card
+          type="inner"
+          title={`手动封禁（仅限我负责的主机；当前生效防火墙实现：${
+            manualHost ? providerLabel(selectedEffectiveProvider) : '请先选择主机'
+          }）`}
+          size="small"
+          style={{ marginBottom: 16 }}
+        >
           <Space wrap>
             <Select
               placeholder="选择我负责的主机（在线 Agent）"
@@ -297,6 +358,19 @@ export default function HostFirewall() {
               optionFilterProp="label"
               notFoundContent="没有我负责的在线 Agent"
             />
+            {manualHost ? (
+              <Select
+                size="small"
+                style={{ width: 160 }}
+                value={selectedHostProvider}
+                options={[
+                  { value: 'auto', label: '自动（Agent 自选）' },
+                  ...(selectedAgent?.firewalls || []).map((v) => ({ value: v, label: v })),
+                ]}
+                loading={savingProvider === manualHost}
+                onChange={(value) => handleProviderChange(manualHost, value)}
+              />
+            ) : null}
             <Input
               placeholder="要封禁的 IP，例如 45.33.32.156"
               value={manualIp}

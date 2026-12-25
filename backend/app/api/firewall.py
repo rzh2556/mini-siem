@@ -3,7 +3,9 @@
 与管理员接口 ``/admin/firewall`` 的区别：
 - 这里的读接口对所有登录账号开放，但只返回账号负责主机（``user_hosts``）的 Agent、封禁记录与指令；
 - 封禁/解封（``POST /firewall/bans``、``DELETE /firewall/bans/{ip}``）允许 operator 操作**自己负责的主机**；
-- 策略配置（开关/等级/时长/实现等）仍只有管理员能改（``/admin/firewall``）。
+- **每台主机使用哪种防火墙实现，由该主机的负责人自己选择**
+  （``PUT /firewall/hosts/{hostname}/provider``）；管理员仍可在系统设置里配置全局默认值；
+- 策略配置（开关/等级/时长等）仍只有管理员能改（``/admin/firewall``）。
 """
 from __future__ import annotations
 
@@ -11,12 +13,19 @@ import logging
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query
+from pydantic import BaseModel, Field
 
 from app.api.utils import require_api_token, require_operator
 from app.api.scope import require_host_access, visible_hosts
 from app.engine.firewall import FirewallError, FirewallManager, format_ban_row, PROVIDER_CHOICES
 from app.models.schemas import FirewallBanRequest
 from app.state import state
+
+
+class HostFirewallProviderUpdate(BaseModel):
+    """负责人为自己主机选择防火墙实现（需该主机 Agent 上报可用该实现）。"""
+
+    provider: str = Field(min_length=1, max_length=32)
 
 logger = logging.getLogger(__name__)
 
@@ -65,6 +74,9 @@ async def firewall_status(operator: str = Depends(require_api_token)) -> dict[st
         "history": history_rows[:50],
         "commands": commands[:50],
         "managed_hosts": hosts,
+        "host_providers": {
+            a.get("hostname"): a.get("host_provider", "auto") for a in agents if a.get("hostname")
+        },
     }
 
 
@@ -113,4 +125,41 @@ async def firewall_unban(
     return {
         "message": f"已向主机 {hostname} 的 Agent 下发解封指令（{ip}）",
         "command_id": result.get("command_id"),
+    }
+
+
+@router.put("/hosts/{hostname}/provider", summary="负责人选择自己主机的防火墙实现")
+async def set_host_provider(
+    hostname: str,
+    payload: HostFirewallProviderUpdate,
+    operator: str = Depends(require_operator),
+) -> dict[str, Any]:
+    """负责人为自己负责的主机选择封禁/解封使用哪种防火墙实现。
+
+    只能设置自己负责的主机；`auto` 表示由该主机 Agent 自选；其余实现必须是该主机
+    Agent 之前上报过的可用防火墙之一（Agent 心跳上报 firewalls 列表）。
+    """
+    require_host_access(operator, hostname)
+    assert state.system is not None
+    provider = payload.provider.strip().lower()
+    if provider not in PROVIDER_CHOICES:
+        raise HTTPException(
+            status_code=400,
+            detail=f"不支持的防火墙实现：{provider}（可选：{' / '.join(PROVIDER_CHOICES)}）",
+        )
+    agent = state.system.agent_for_host(hostname) or {}
+    available = [str(item) for item in (agent.get("firewalls") or [])]
+    if provider != "auto" and available and provider not in available:
+        raise HTTPException(
+            status_code=400,
+            detail=f"主机 {hostname} 的 Agent 未报告可用 {provider}（当前可用：{'、'.join(available)}）",
+        )
+    if provider != "auto" and not available and agent:
+        raise HTTPException(status_code=400, detail=f"主机 {hostname} 的 Agent 未上报任何可用防火墙")
+    saved = state.system.set_host_firewall_provider(hostname, provider, updated_by=operator)
+    logger.info("%s 将主机 %s 的防火墙实现设置为 %s", operator, hostname, saved)
+    return {
+        "message": f"主机 {hostname} 的防火墙实现已设置为 {saved}",
+        "hostname": hostname,
+        "provider": saved,
     }

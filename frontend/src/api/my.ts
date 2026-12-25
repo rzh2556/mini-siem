@@ -8,6 +8,20 @@ import type {
   MyAIConfigSaveResponse,
 } from './types';
 
+/** 用户下拉选项（工单分配人、指派处理人） */
+export interface UserOption {
+  username: string;
+  display_name?: string | null;
+  role: string;
+  label: string;
+}
+
+/** 获取可选用户列表：管理员为全部启用账号，非管理员为与自己负责主机相关的账号 + 自己。 */
+export async function fetchUserOptions(): Promise<{ total: number; items: UserOption[] }> {
+  const { data } = await client.get<{ total: number; items: UserOption[] }>('/user-options');
+  return data;
+}
+
 /** 我的主机防火墙状态（按负责主机范围过滤）。 */
 export interface MyFirewallStatus {
   config: Record<string, unknown>;
@@ -22,6 +36,8 @@ export interface MyFirewallStatus {
     privileged: boolean;
     online: boolean;
     last_seen: string;
+    /** 该主机负责人配置的防火墙实现（auto 表示未单独设置，走全局默认） */
+    host_provider?: string;
   }>;
   bans: FirewallBanRow[];
   history: FirewallBanRow[];
@@ -35,6 +51,20 @@ export interface MyFirewallStatus {
     issued_at: string;
   }>;
   managed_hosts: string[] | null;
+  /** hostname -> 该主机负责人配置的防火墙实现（auto 或具体实现） */
+  host_providers?: Record<string, string>;
+}
+
+/** 负责人设置自己主机的防火墙实现（auto 或该主机 Agent 上报的可用实现之一）。 */
+export async function setMyFirewallProvider(
+  hostname: string,
+  provider: string,
+): Promise<{ message: string; hostname: string; provider: string }> {
+  const { data } = await client.put<{ message: string; hostname: string; provider: string }>(
+    `/firewall/hosts/${encodeURIComponent(hostname)}/provider`,
+    { provider },
+  );
+  return data;
 }
 
 /** 获取我负责主机的防火墙状态与封禁记录。 */

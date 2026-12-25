@@ -24,9 +24,11 @@ import {
   fetchAlertAnalysis,
   fetchAlertFirewall,
   fetchTicketByAlert,
+  fetchUserOptions,
   fetchVulns,
   unbanAlertSource,
   updateAlert,
+  type UserOption,
 } from '../api/endpoints';
 import type {
   AIAnalysisResult,
@@ -95,8 +97,11 @@ export default function AlertDetailDrawer({
   onClose,
   onUpdated,
 }: AlertDetailDrawerProps) {
-  const { readOnly } = usePermissions();
+  const { readOnly, isAdmin } = usePermissions();
   const [submitting, setSubmitting] = useState(false);
+  // ---- 创建工单时指定分配人（仅管理员可指定；普通账号默认分配负责人）----
+  const [userOptions, setUserOptions] = useState<UserOption[]>([]);
+  const [ticketAssignee, setTicketAssignee] = useState<string | undefined>(undefined);
   // ---- AI 研判 ----
   const [analysis, setAnalysis] = useState<AIAnalysisResult | null>(null);
   const [analysisLoading, setAnalysisLoading] = useState(false);
@@ -166,6 +171,24 @@ export default function AlertDetailDrawer({
     };
   }, [open, alert?.id]);
 
+  /** 管理员打开告警详情时加载可选分配人 */
+  useEffect(() => {
+    if (!open || !isAdmin) {
+      return;
+    }
+    let cancelled = false;
+    fetchUserOptions()
+      .then((data) => {
+        if (!cancelled) {
+          setUserOptions(data.items);
+        }
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, [open, isAdmin]);
+
   /** 从当前告警创建工单（后端会按 alert_id 自动补齐上下文） */
   const handleCreateTicket = async () => {
     if (!alert?.id) {
@@ -184,9 +207,11 @@ export default function AlertDetailDrawer({
         priority: (alert.severity === 'critical' || alert.severity === 'high'
           ? alert.severity
           : 'medium') as Ticket['priority'],
+        ...(isAdmin && ticketAssignee ? { assignee: ticketAssignee } : {}),
       });
       setTicket(created);
-      message.success(`已创建工单 #${created.id}`);
+      setTicketAssignee(undefined);
+      message.success(`已创建工单 #${created.id}${created.assignee ? `（分配人：${created.assignee}）` : ''}`);
     } catch {
       // 错误提示由 axios 拦截器统一处理
     } finally {
@@ -438,9 +463,26 @@ export default function AlertDetailDrawer({
             <Space wrap>
               <Typography.Text type="secondary">还没有关联工单</Typography.Text>
               {readOnly ? null : (
-                <Button size="small" loading={ticketCreating} onClick={handleCreateTicket}>
-                  从这条告警创建工单
-                </Button>
+                <>
+                  {isAdmin ? (
+                    <Select
+                      size="small"
+                      allowClear
+                      showSearch
+                      optionFilterProp="label"
+                      style={{ width: 220 }}
+                      placeholder="分配人（留空默认分配给负责人）"
+                      value={ticketAssignee}
+                      options={userOptions.map((item) => ({ value: item.username, label: item.label }))}
+                      onChange={(value) => setTicketAssignee(value)}
+                      disabled={ticketCreating}
+                      notFoundContent="暂无可选用户"
+                    />
+                  ) : null}
+                  <Button size="small" loading={ticketCreating} onClick={handleCreateTicket}>
+                    从这条告警创建工单
+                  </Button>
+                </>
               )}
             </Space>
           )}

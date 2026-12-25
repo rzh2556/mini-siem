@@ -33,7 +33,9 @@ import {
   fetchTicket,
   fetchTickets,
   fetchTicketStats,
+  fetchUserOptions,
   updateTicket,
+  type UserOption,
 } from '../api/endpoints';
 import {
   TICKET_PRIORITY_COLORS,
@@ -58,7 +60,8 @@ const NEXT_STATUSES: Record<TicketStatus, TicketStatus[]> = {
 
 /** 渲染工单中心页面。 */
 export default function Tickets() {
-  const { readOnly } = usePermissions();
+  const { readOnly, isAdmin } = usePermissions();
+  const [userOptions, setUserOptions] = useState<UserOption[]>([]);
   const [items, setItems] = useState<Ticket[]>([]);
   const [total, setTotal] = useState(0);
   const [stats, setStats] = useState<TicketStats | null>(null);
@@ -105,6 +108,26 @@ export default function Tickets() {
   useEffect(() => {
     load();
   }, [load]);
+
+  /** 加载可选用户（分配人 / 处理人下拉框） */
+  useEffect(() => {
+    let cancelled = false;
+    fetchUserOptions()
+      .then((data) => {
+        if (!cancelled) {
+          setUserOptions(data.items);
+        }
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const assigneeOptions = useMemo(
+    () => userOptions.map((item) => ({ value: item.username, label: item.label })),
+    [userOptions],
+  );
 
   /** 打开详情并拉取完整数据（含处置记录） */
   const openDetail = (ticket: Ticket) => {
@@ -400,14 +423,18 @@ export default function Tickets() {
               <Select
                 size="small"
                 placeholder="指派处理人"
-                style={{ width: 160 }}
+                style={{ width: 190 }}
                 showSearch
+                optionFilterProp="label"
                 value={detail.assignee ?? undefined}
-                options={[{ value: 'admin', label: 'admin' }]}
-                onSelect={(value) => assign(detail, value)}
-                mode="tags"
-                maxCount={1}
+                options={
+                  detail.assignee && !assigneeOptions.some((item) => item.value === detail.assignee)
+                    ? [{ value: detail.assignee, label: detail.assignee }, ...assigneeOptions]
+                    : assigneeOptions
+                }
+                onChange={(value) => assign(detail, value)}
                 disabled={readOnly}
+                notFoundContent="暂无可选用户"
               />
             </Space>
 
@@ -481,8 +508,27 @@ export default function Tickets() {
           <Form.Item name="priority" label="优先级">
             <Select allowClear options={TICKET_PRIORITY_OPTIONS} placeholder="留空按风险自动推断" />
           </Form.Item>
-          <Form.Item name="assignee" label="处理人">
-            <Input placeholder="如 张三" maxLength={128} />
+          <Form.Item
+            name="assignee"
+            label="分配人"
+            extra={isAdmin ? '留空则自动分配给该工单受影响主机的负责人' : undefined}
+          >
+            {isAdmin ? (
+              <Select
+                allowClear
+                showSearch
+                optionFilterProp="label"
+                placeholder="留空自动分配给负责人，或选择指定用户"
+                options={assigneeOptions}
+                notFoundContent="暂无可选用户"
+              />
+            ) : (
+              <Input
+                placeholder="默认自动分配给该主机的负责人"
+                maxLength={128}
+                disabled
+              />
+            )}
           </Form.Item>
         </Form>
       </Modal>

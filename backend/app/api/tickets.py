@@ -99,11 +99,39 @@ async def create_ticket(payload: TicketCreate, operator: str = Depends(require_o
             data.setdefault("severity", alert.get("severity"))
             data["risk_score"] = data.get("risk_score") or alert.get("risk_score") or 0.0
             data["title"] = data.get("title") or f"{alert.get('rule_name')} · {alert.get('host') or ''}"
-    # 非管理员只能在可见主机范围内创建工单
+    is_admin = True
     if operator != "__api_token__" and state.system is not None:
-        if state.system.role_of(operator) != "admin":
+        is_admin = state.system.role_of(operator) == "admin"
+        # 非管理员只能在可见主机范围内创建工单
+        if not is_admin:
             if not can_access_host(operator, data.get("host")):
                 raise HTTPException(status_code=403, detail="无权为该主机的告警创建工单")
+
+    # 分配人规则：
+    # - 未指定分配人时，默认分配给该工单主机（host）对应的负责人账号；
+    #   该主机没有负责人时，非管理员创建的工单默认分配给创建人自己，管理员创建则留空；
+    # - 管理员创建时可以显式指定分配人（前端用用户下拉框选择，服务端校验账号存在）；
+    # - 非管理员创建时不能指定他人，固定为默认负责人（只能处理自己负责的主机）。
+    requested_assignee = str(data.get("assignee") or "").strip()
+    assignee = ""
+    if state.system is not None:
+        owner = ""
+        host = str(data.get("host") or "").strip()
+        if host:
+            try:
+                owner = str(state.system.host_owners().get(host) or "").strip()
+            except Exception:  # noqa: BLE001 - 查询失败按无负责人处理
+                owner = ""
+        if requested_assignee and is_admin:
+            assignee = requested_assignee
+        elif owner:
+            assignee = owner
+        elif not is_admin and operator != "__api_token__":
+            assignee = operator
+        if requested_assignee and is_admin and state.system.get_user(requested_assignee) is None:
+            raise HTTPException(status_code=400, detail=f"指定的分配人账号不存在：{requested_assignee}")
+    else:
+        assignee = requested_assignee
     try:
         ticket = await asyncio.to_thread(
             store.create,
@@ -115,7 +143,7 @@ async def create_ticket(payload: TicketCreate, operator: str = Depends(require_o
             severity=data.get("severity"),
             risk_score=float(data.get("risk_score") or 0),
             priority=data.get("priority"),
-            assignee=data.get("assignee"),
+            assignee=assignee or None,
             creator=operator,
         )
     except TicketError as exc:
