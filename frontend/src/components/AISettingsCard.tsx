@@ -1,8 +1,4 @@
-/**
- * AI 分析设置卡片：开关、服务商与密钥配置、连通性测试。
- *
- * 只做配置，不自动分析任何日志：分析动作始终由管理员在「告警中心 → 单条告警」里手动触发。
- */
+/** AI 分析只做配置，研判始终在告警详情中手动触发。 */
 import { useCallback, useEffect, useState } from 'react';
 import {
   Alert,
@@ -23,7 +19,6 @@ import { ApiOutlined, RobotOutlined } from '@ant-design/icons';
 import { fetchAIConfig, resetAIConfig, saveAIConfig, testAIConfig } from '../api/endpoints';
 import type { AIConfig, AIProvider } from '../api/types';
 
-/** 表单字段（与后端 AIConfigUpdate 对应） */
 interface AIFormValues {
   enabled: boolean;
   provider: string;
@@ -37,7 +32,6 @@ interface AIFormValues {
   system_prompt?: string;
 }
 
-/** 渲染 AI 分析配置卡片。 */
 export default function AISettingsCard() {
   const [form] = Form.useForm<AIFormValues>();
   const [providers, setProviders] = useState<AIProvider[]>([]);
@@ -47,7 +41,6 @@ export default function AISettingsCard() {
   const [testing, setTesting] = useState(false);
   const [testResult, setTestResult] = useState<string | null>(null);
 
-  /** 拉取 AI 配置与服务商预设 */
   const load = useCallback(async () => {
     setLoading(true);
     try {
@@ -68,7 +61,7 @@ export default function AISettingsCard() {
         system_prompt: data.config.system_prompt,
       });
     } catch {
-      // 错误提示由 axios 拦截器统一处理
+      // 错误由 axios 拦截器统一提示
     } finally {
       setLoading(false);
     }
@@ -78,7 +71,6 @@ export default function AISettingsCard() {
     load();
   }, [load]);
 
-  /** 切换服务商时自动填入该服务商的默认接口地址与模型 */
   const handleProviderChange = (value: string) => {
     const preset = providers.find((item) => item.key === value);
     if (preset) {
@@ -86,13 +78,13 @@ export default function AISettingsCard() {
     }
   };
 
-  /** 保存 AI 配置：只提交发生变化且非空的字段，避免把掩码当成密钥写回 */
+  // 避免把密钥掩码当成新密钥写回
   const handleSave = async () => {
     let values: AIFormValues;
     try {
       values = await form.validateFields();
     } catch {
-      // 校验失败是 reject 而非业务错误，单独接住并给提示，避免 unhandled rejection
+      // validateFields 校验失败会 reject，需要自行接住
       message.warning('请检查表单中标记为红字的必填项');
       return;
     }
@@ -107,7 +99,7 @@ export default function AISettingsCard() {
       max_sample_events: values.max_sample_events,
       system_prompt: values.system_prompt ?? '',
     };
-    // 只有在用户真正输入了新密钥时才提交 api_key，否则保持后端原值
+    // 只在新密钥非空时提交，否则保持后端原值
     const typedKey = values.api_key?.trim();
     if (typedKey) {
       payload.api_key = typedKey;
@@ -119,13 +111,13 @@ export default function AISettingsCard() {
       form.setFieldValue('api_key', undefined);
       message.success(result.message);
     } catch {
-      // 错误提示由 axios 拦截器统一处理
+      // 错误由 axios 拦截器统一提示
     } finally {
       setSaving(false);
     }
   };
 
-  /** 用当前表单值测试连通性（不需要先保存） */
+  // 直接使用未保存的表单值测试
   const handleTest = async () => {
     const values = form.getFieldsValue();
     const preset = providers.find((item) => item.key === values.provider);
@@ -141,13 +133,13 @@ export default function AISettingsCard() {
       });
       setTestResult(`✅ ${result.message}｜模型回复：${result.reply}`);
     } catch {
-      // 错误提示由 axios 拦截器统一处理
+      // 错误由 axios 拦截器统一提示
     } finally {
       setTesting(false);
     }
   };
 
-  /** 清空 AI 配置与历史分析结果 */
+  // 同时清空历史分析结果
   const handleReset = async () => {
     try {
       const result = await resetAIConfig();
@@ -156,11 +148,10 @@ export default function AISettingsCard() {
       await load();
       message.success(result.message);
     } catch {
-      // 错误提示由 axios 拦截器统一处理
+      // 错误由 axios 拦截器统一提示
     }
   };
 
-  /** 已保存的密钥状态提示 */
   const keyStatus = () => {
     if (!config) {
       return null;

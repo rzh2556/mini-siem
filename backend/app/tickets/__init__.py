@@ -1,4 +1,3 @@
-"""工单协同处置。"""
 from app.tickets.store import (
     PRIORITIES,
     SLA_HOURS,

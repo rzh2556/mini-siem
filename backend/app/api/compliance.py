@@ -19,7 +19,6 @@ router = APIRouter(prefix="/compliance", tags=["合规"], dependencies=[Depends(
 
 
 def _store():
-    """取运营台账库。"""
     if state.ops is None:
         raise HTTPException(status_code=503, detail="合规模块尚未就绪")
     return state.ops
@@ -27,7 +26,6 @@ def _store():
 
 @router.get("/baselines", summary="可用基线列表")
 async def list_baselines() -> dict[str, Any]:
-    """返回全部内置基线及其检查项。"""
     return {
         "items": [
             {
@@ -51,10 +49,7 @@ async def list_baselines() -> dict[str, Any]:
 async def run_check(
     payload: ComplianceRun, operator: str = Depends(require_admin)
 ) -> dict[str, Any]:
-    """基于近期告警推断各主机的配置合规情况。
-
-    检查结果覆盖保存：同一基线每次检查都以最新结果为准，避免历史结果混在一起。
-    """
+    """基于近期告警推断各主机的配置合规情况（覆盖保存最近一次结果）。"""
     if payload.baseline and not baseline_by_key(payload.baseline):
         raise HTTPException(status_code=400, detail=f"未知基线：{payload.baseline}")
     if state.storage is None:
@@ -85,12 +80,10 @@ async def run_check(
 async def compliance_results(
     baseline: str | None = None, operator: str = Depends(require_api_token)
 ) -> dict[str, Any]:
-    """返回最近一次检查的明细结果（非管理员只看自己负责主机）。"""
     items = await asyncio.to_thread(_store().list_compliance, baseline, visible_hosts(operator))
     return {"total": len(items), "items": items}
 
 
 @router.get("/stats", summary="合规统计")
 async def compliance_stats(operator: str = Depends(require_api_token)) -> dict[str, Any]:
-    """整体通过率与各检查项的通过情况（按账号可见主机统计）。"""
     return await asyncio.to_thread(_store().compliance_stats, visible_hosts(operator))

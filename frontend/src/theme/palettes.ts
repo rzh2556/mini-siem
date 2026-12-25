@@ -1,17 +1,8 @@
-/**
- * 主题调色板：把「一套界面配色」抽象成可计算的数据。
- *
- * 设计思路：
- * 1. 每个预设只声明「表面色调（hue/sat）+ 主色 + 强调色」，其余中性色由 HSL 阶梯推导，
- *    这样新增一套配色只需要几行数据，且各层级明度关系始终一致；
- * 2. 用户自定义主色时，只替换 primary，强调色自动按色环旋转得到，保证不会撞色；
- * 3. 所有颜色统一输出十六进制/ rgba 字符串，既能喂给 CSS 变量，也能喂给 antd 令牌与 ECharts。
- */
+// 预设只声明表面 hue/sat、主色与强调色；中性色由 HSL 推导，自定义主色时强调色按色环旋转
 
-/** 主题明暗模式 */
 export type ThemeMode = 'dark' | 'light';
 
-/** 严重等级配色（跨主题保持语义一致，只调整明度） */
+/** 严重等级配色在各主题保持色相语义一致，仅调整明度。 */
 export interface SeverityColors {
   critical: string;
   high: string;
@@ -19,7 +10,6 @@ export interface SeverityColors {
   low: string;
 }
 
-/** 一套完整的调色板 */
 export interface Palette {
   id: string;
   name: string;
@@ -48,7 +38,7 @@ export interface Palette {
   primaryGlow: string;
   accent: string;
   accentSoft: string;
-  /** 压在实心主色/强调色上的文字与图标颜色（浅色主色配深墨，深色主色配白） */
+  /** 实心主色上的文字与图标：浅色主色配深墨，深色主色配白。 */
   onPrimary: string;
 
   success: string;
@@ -57,7 +47,7 @@ export interface Palette {
 
   gradient: string;
   gradientSoft: string;
-  /** 背景极光光斑的三层颜色 */
+  /** 背景极光的三层颜色。 */
   aurora: [string, string, string];
 
   codeBg: string;
@@ -71,21 +61,19 @@ export interface Palette {
   severity: SeverityColors;
 }
 
-/** 预设的种子数据：只描述「个性」，其余交给 buildPalette 推导 */
+/** 只声明预设种子，其余颜色交给 buildPalette 推导。 */
 export interface PaletteSeed {
   id: string;
   name: string;
   tagline: string;
   mode: ThemeMode;
-  /** 表面色调（0-360） */
   hue: number;
-  /** 表面饱和度（0-100），越低越接近中性灰 */
+  /** 0-100，越低越接近中性灰。 */
   sat: number;
   primary: string;
   accent: string;
 }
 
-/** 内置配色预设 */
 export const PALETTE_SEEDS: PaletteSeed[] = [
   {
     id: 'nebula',
@@ -139,7 +127,7 @@ export const PALETTE_SEEDS: PaletteSeed[] = [
   },
 ];
 
-/** 自定义主色的候选色板（覆盖冷暖两端的常用色相） */
+/** 自定义主色的候选色板。 */
 export const ACCENT_SWATCHES: Array<{ name: string; value: string }> = [
   { name: '紫罗兰', value: '#a78bfa' },
   { name: '靛青', value: '#818cf8' },
@@ -153,12 +141,11 @@ export const ACCENT_SWATCHES: Array<{ name: string; value: string }> = [
   { name: '石墨', value: '#94a3b8' },
 ];
 
-/** 把 0-255 通道钳制到合法区间 */
 function clamp(value: number, min = 0, max = 255): number {
   return Math.min(max, Math.max(min, value));
 }
 
-/** #rrggbb → [r, g, b] */
+/** 输入可省略 #，3 位色值会展开为 6 位。 */
 export function hexToRgb(hex: string): [number, number, number] {
   const normalized = hex.replace('#', '');
   const full =
@@ -175,13 +162,12 @@ export function hexToRgb(hex: string): [number, number, number] {
   ];
 }
 
-/** [r, g, b] → #rrggbb */
 export function rgbToHex(r: number, g: number, b: number): string {
   const toHex = (value: number) => clamp(Math.round(value)).toString(16).padStart(2, '0');
   return `#${toHex(r)}${toHex(g)}${toHex(b)}`;
 }
 
-/** HSL（h: 0-360，s/l: 0-100）→ #rrggbb */
+/** h 为 0-360，s/l 为 0-100。 */
 export function hslToHex(h: number, s: number, l: number): string {
   const hue = ((h % 360) + 360) % 360;
   const sat = Math.min(100, Math.max(0, s)) / 100;
@@ -206,13 +192,12 @@ export function hslToHex(h: number, s: number, l: number): string {
   return rgbToHex((rgb[0] + m) * 255, (rgb[1] + m) * 255, (rgb[2] + m) * 255);
 }
 
-/** 取带透明度的 rgba 字符串 */
 export function alpha(hex: string, opacity: number): string {
   const [r, g, b] = hexToRgb(hex);
   return `rgba(${r}, ${g}, ${b}, ${Math.min(1, Math.max(0, opacity)).toFixed(3)})`;
 }
 
-/** 按比例把颜色与目标色混合（ratio 为 0-1） */
+/** ratio 为 0-1。 */
 export function mix(from: string, to: string, ratio: number): string {
   const [r1, g1, b1] = hexToRgb(from);
   const [r2, g2, b2] = hexToRgb(to);
@@ -220,17 +205,15 @@ export function mix(from: string, to: string, ratio: number): string {
   return rgbToHex(r1 + (r2 - r1) * t, g1 + (g2 - g1) * t, b1 + (b2 - b1) * t);
 }
 
-/** 调亮（与白色混合） */
 export function lighten(hex: string, ratio: number): string {
   return mix(hex, '#ffffff', ratio);
 }
 
-/** 调暗（与黑色混合） */
 export function darken(hex: string, ratio: number): string {
   return mix(hex, '#000000', ratio);
 }
 
-/** WCAG 相对亮度（0~1） */
+// WCAG 相对亮度
 export function relativeLuminance(hex: string): number {
   const [r, g, b] = hexToRgb(hex).map((value) => {
     const channel = value / 255;
@@ -239,17 +222,13 @@ export function relativeLuminance(hex: string): number {
   return 0.2126 * r + 0.7152 * g + 0.0722 * b;
 }
 
-/** WCAG 对比度（1~21），1.0 表示完全相同 */
+// WCAG 对比度，1.0 表示颜色完全相同
 export function contrastRatio(a: string, b: string): number {
   const [high, low] = [relativeLuminance(a), relativeLuminance(b)].sort((x, y) => y - x);
   return (high + 0.05) / (low + 0.05);
 }
 
-/**
- * 把前景色推向白或黑，直到与背景的对比度达到目标值。
- * 主要给「提示文字」「语义色」用：预设只声明色相与明度阶梯，
- * 深浅模式的实际可读性靠这里兜底，避免出现 3:1 以下的灰字。
- */
+/** 将前景色向白或黑推到目标对比度；无法达标时返回对比度最高的候选色。 */
 export function ensureContrast(
   foreground: string,
   background: string,
@@ -275,7 +254,7 @@ export function ensureContrast(
   return best;
 }
 
-/** 按色环旋转色相，保持饱和度与明度不变 */
+// 保持饱和度与明度不变
 export function rotateHue(hex: string, degrees: number): string {
   const [r, g, b] = hexToRgb(hex).map((value) => value / 255) as [number, number, number];
   const max = Math.max(r, g, b);
@@ -297,18 +276,13 @@ export function rotateHue(hex: string, degrees: number): string {
   return hslToHex(hue + degrees, s * 100, l * 100);
 }
 
-/** 判断颜色是否偏亮（用于决定叠加白还是黑） */
 export function isLightColor(hex: string): boolean {
   const [r, g, b] = hexToRgb(hex);
   // ITU-R BT.601 亮度权重
   return (r * 299 + g * 587 + b * 114) / 1000 > 150;
 }
 
-/**
- * 由种子数据推导出完整调色板。
- * @param seed 预设种子
- * @param accentOverride 用户自定义主色（十六进制），为空表示用预设值
- */
+/** accentOverride 为用户自定义的十六进制主色，为空时使用预设值。 */
 export function buildPalette(seed: PaletteSeed, accentOverride?: string | null): Palette {
   const dark = seed.mode === 'dark';
   const { hue, sat } = seed;
@@ -396,8 +370,7 @@ export function buildPalette(seed: PaletteSeed, accentOverride?: string | null):
     severity,
   };
 
-  // 对比度兜底：预设只管色相与明度阶梯，真正落地时再按 WCAG 把
-  // 提示文字与语义色推到可读区间，避免不同预设下出现看不清的灰字/橙字。
+  // 按 WCAG 调整提示文字与语义色的明度，确保各预设下可读
   const prefer = dark ? 'lighter' : 'darker';
   const readable = (color: string, target: number) =>
     ensureContrast(ensureContrast(color, palette.bgCard, target, prefer), palette.bg, target, prefer);
@@ -428,10 +401,9 @@ export function buildPalette(seed: PaletteSeed, accentOverride?: string | null):
   return palette;
 }
 
-/** 按 id 取预设种子（找不到时回退到第一套） */
+/** id 未知时回退到第一套预设。 */
 export function findSeed(id: string | undefined | null): PaletteSeed {
   return PALETTE_SEEDS.find((seed) => seed.id === id) ?? PALETTE_SEEDS[0];
 }
 
-/** 默认主题 id */
 export const DEFAULT_PALETTE_ID = 'nebula';

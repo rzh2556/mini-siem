@@ -1,25 +1,17 @@
-/** 指标卡组件：用于仪表盘顶部展示关键指标数值。 */
 import type { ReactNode } from 'react';
 import { Card } from 'antd';
 import { formatNumber } from '../utils/format';
 
-/** 指标卡属性 */
 interface StatCardProps {
-  /** 指标名称 */
   title: string;
-  /** 指标数值 */
   value: number;
-  /** 左侧图标 */
   icon: ReactNode;
-  /** 图标与强调色 */
   color: string;
-  /** 数值下方的补充说明 */
   hint?: string;
-  /** 自定义数值文案：用于评分这类带小数的指标（传入时忽略 value 的默认格式化） */
+  /** 传入时跳过 value 的默认格式化，用于评分等需要自定义小数位的指标。 */
   valueText?: string;
 }
 
-/** 渲染单个指标卡（图标 + 数值 + 说明）。 */
 export default function StatCard({ title, value, icon, color, hint, valueText }: StatCardProps) {
   return (
     <Card className="stat-card">

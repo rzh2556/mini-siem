@@ -1,8 +1,4 @@
-/**
- * 漏洞生命周期管理：发现 → 评估 → 修复中 → 已修复 → 已复核。
- *
- * 漏洞都挂在资产上：主机名与资产库的 hostname 一致，点击可跳转到资产管理页核对。
- */
+/** 漏洞通过主机名关联资产库的 hostname。 */
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Button,
@@ -38,7 +34,6 @@ import SeverityTag from '../components/SeverityTag';
 import { usePermissions } from '../components/RequireAuth';
 import { formatNumber, formatTime } from '../utils/format';
 
-/** 渲染漏洞管理页面。 */
 export default function Vulnerabilities() {
   const { isAdmin, readOnly } = usePermissions();
   const [items, setItems] = useState<Vulnerability[]>([]);
@@ -53,7 +48,6 @@ export default function Vulnerabilities() {
   const [createOpen, setCreateOpen] = useState(false);
   const [form] = Form.useForm();
 
-  /** 加载列表与统计 */
   const load = useCallback(async () => {
     setLoading(true);
     try {
@@ -71,7 +65,7 @@ export default function Vulnerabilities() {
       setTotal(list.total);
       setStats(stat);
     } catch {
-      // 错误提示由 axios 拦截器统一处理
+      // 错误由 axios 拦截器统一提示
     } finally {
       setLoading(false);
     }
@@ -81,7 +75,7 @@ export default function Vulnerabilities() {
     load();
   }, [load]);
 
-  /** 状态流转：只允许后端状态机认可的下一步 */
+  // 仅提供后端状态机允许的下一步
   const handleTransition = (vuln: Vulnerability, status: string) => {
     updateVuln(vuln.id, { status })
       .then(() => {
@@ -91,7 +85,6 @@ export default function Vulnerabilities() {
       .catch(() => undefined);
   };
 
-  /** 新建漏洞 */
   const handleCreate = async () => {
     const values = await form.validateFields();
     createVuln(values)
@@ -104,7 +97,6 @@ export default function Vulnerabilities() {
       .catch(() => undefined);
   };
 
-  /** 表格列 */
   const columns: ColumnsType<Vulnerability> = useMemo(
     () => [
       {
@@ -212,7 +204,7 @@ export default function Vulnerabilities() {
         },
       },
     ],
-    // handleTransition 依赖 load，items 刷新即可
+    // 依赖数组按现有刷新策略固定，显式豁免 lint
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [readOnly, isAdmin],
   );

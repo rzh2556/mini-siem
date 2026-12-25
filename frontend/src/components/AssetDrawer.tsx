@@ -1,9 +1,4 @@
-/**
- * 资产详情抽屉：展示资产属性、日志量趋势与该资产关联的告警。
- *
- * 趋势与告警都按主机名向后端反查，而不是在资产库里冗余存一份统计，
- * 避免双写导致「资产页显示 12 条、告警页实有 8 条」这类口径不一致。
- */
+/** 趋势与关联告警按主机名向后端反查，不在资产库里冗余存储统计。 */
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Button, Descriptions, Drawer, Empty, Segmented, Space, Spin, Table, Tag, Typography } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
@@ -23,7 +18,6 @@ import SeverityTag from './SeverityTag';
 import { formatNumber, formatTime } from '../utils/format';
 import { useTheme } from '../theme';
 
-/** 抽屉属性 */
 interface AssetDrawerProps {
   asset: Asset | null;
   open: boolean;
@@ -31,13 +25,11 @@ interface AssetDrawerProps {
   onEdit: (asset: Asset) => void;
 }
 
-/** 趋势可选时间范围 */
 const TREND_RANGES: { label: string; value: number }[] = [
   { label: '24 小时', value: 24 },
   { label: '7 天', value: 168 },
 ];
 
-/** 渲染资产详情抽屉。 */
 export default function AssetDrawer({ asset, open, onClose, onEdit }: AssetDrawerProps) {
   const { chart } = useTheme();
   const [trend, setTrend] = useState<AssetTrendResponse | null>(null);
@@ -47,7 +39,7 @@ export default function AssetDrawer({ asset, open, onClose, onEdit }: AssetDrawe
   const [alertTotal, setAlertTotal] = useState(0);
   const [alertLoading, setAlertLoading] = useState(false);
 
-  /** 拉取趋势数据 */
+  /** 拉取趋势数据；失败时清空旧资产的图表。 */
   const loadTrend = useCallback((id: string, hours: number) => {
     setTrendLoading(true);
     fetchAssetTrend(id, hours)
@@ -56,7 +48,7 @@ export default function AssetDrawer({ asset, open, onClose, onEdit }: AssetDrawe
       .finally(() => setTrendLoading(false));
   }, []);
 
-  /** 拉取该资产的告警 */
+  /** 取近 7 天告警，最多展示 10 条。 */
   const loadAlerts = useCallback((id: string) => {
     setAlertLoading(true);
     fetchAssetAlerts(id, 168, 1, 10)
@@ -71,7 +63,6 @@ export default function AssetDrawer({ asset, open, onClose, onEdit }: AssetDrawe
       .finally(() => setAlertLoading(false));
   }, []);
 
-  // 打开抽屉（或切换资产）时拉取两部分数据
   useEffect(() => {
     if (!open || !asset) {
       return;
@@ -81,7 +72,7 @@ export default function AssetDrawer({ asset, open, onClose, onEdit }: AssetDrawe
     loadAlerts(asset.id);
   }, [open, asset, loadTrend, loadAlerts]);
 
-  /** 趋势折线图配置：复用全局主题色，与仪表盘风格保持一致 */
+  // 图表颜色取自当前主题，canvas 无法直接使用 CSS 变量
   const trendOption = useMemo(() => {
     const points = trend?.points ?? [];
     return {
@@ -116,7 +107,6 @@ export default function AssetDrawer({ asset, open, onClose, onEdit }: AssetDrawe
     };
   }, [trend, chart]);
 
-  /** 告警列表列定义 */
   const alertColumns: ColumnsType<AssetAlertItem> = [
     {
       title: '规则',

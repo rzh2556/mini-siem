@@ -1,22 +1,4 @@
-"""Sigma 规则（YAML）到内部检测规则的转换器。
-
-支持 Sigma 规范的常用子集：
-- detection 块的 selection/filter 命名与 ``condition`` 表达式（and/or/not、括号、
-  ``1/all of them``、``1/all of selection*`` 通配）；
-- 字段修饰符：contains(|all)、startswith、endswith、re、base64/base64offset、
-  windash、gt/gte/lt/lte、nocase（引擎本身大小写不敏感，自动忽略）；
-- logsource 到内部日志类型的映射、level 到 severity 的映射、字段名映射；
-- 列表型 selection（组内 AND、组间 OR）与 OR 条件自动拆分为多条内部规则。
-
-内部规则模型为“all_of 全满足 AND any_of 任一满足”的两层结构，无法表达任意
-布尔表达式，因此转换器先把 condition 化为析取范式（DNF），每个合取项生成一条
-内部规则（OR 的每个分支一条）。
-
-暂不支持（对应规则会被标记为 error 并跳过，不会静默放宽）：
-- 聚合/近邻表达式（``| count(...) ...``、``near ...``）——可在后台用阈值规则手动创建；
-- cidr、null、expand 等修饰符；
-- “N 选 M”量化（仅支持 1/all）。
-"""
+"""Sigma 规则（YAML）到内部检测规则的转换器；不支持的写法标记为 error 跳过，不静默放宽。"""
 from __future__ import annotations
 
 import base64
@@ -33,11 +15,8 @@ from app.models.constants import SIGMA_LEVEL_MAP
 
 logger = logging.getLogger(__name__)
 
-# ---------------------------------------------------------------------------
 # 字段映射：Sigma 字段名（小写） -> 归一化 LogEvent 字段
-# ---------------------------------------------------------------------------
 SIGMA_FIELD_MAP: dict[str, str] = {
-    # Windows 事件通用
     "eventid": "event_id",
     "eventcode": "event_id",
     "eventtype": "event_id",
@@ -46,7 +25,6 @@ SIGMA_FIELD_MAP: dict[str, str] = {
     "logname": "channel",
     "computername": "host",
     "workstationname": "host",
-    # 账号
     "subjectusername": "user",
     "targetusername": "user",
     "newtargetusername": "user",
@@ -56,7 +34,6 @@ SIGMA_FIELD_MAP: dict[str, str] = {
     "user": "user",
     "username": "user",
     "cs-username": "user",
-    # 网络
     "ipaddress": "src_ip",
     "clientaddress": "src_ip",
     "sourcenetworkaddress": "src_ip",
@@ -68,7 +45,6 @@ SIGMA_FIELD_MAP: dict[str, str] = {
     "destaddress": "dst_ip",
     "destinationip": "dst_ip",
     "destinationhostname": "host",
-    # 进程/服务
     "newprocessname": "process",
     "imagepath": "process",
     "processname": "process",
@@ -82,7 +58,6 @@ SIGMA_FIELD_MAP: dict[str, str] = {
     "commandline": "command",
     "parentcommandline": "command",
     "servicestartname": "command",
-    # Web 访问日志
     "method": "method",
     "requestmethod": "method",
     "cs-method": "method",
@@ -100,17 +75,13 @@ SIGMA_FIELD_MAP: dict[str, str] = {
     "cs-user-agent": "user_agent",
 }
 
-# 可识别的修饰符（其中 utf16/wide/ascii 仅作降级提示）
 _KNOWN_MODIFIERS = {
     "contains", "all", "startswith", "endswith", "re", "base64", "base64offset",
     "windash", "gt", "gte", "lt", "lte", "nocase",
     "utf16le", "utf16be", "utf16", "wide", "ascii",
 }
-# 明确不支持、需要报错的修饰符
 _UNSUPPORTED_MODIFIERS = {"cidr", "null", "expand", "gt_field", "lt_field"}
 
-# 单条 condition 展开成 DNF 后允许生成的最大内部规则数（每个析取分支一条规则）。
-# 展开过程本身也受该上限约束，见 _dnf()。
 MAX_DNF_TERMS = 16
 
 
@@ -120,7 +91,6 @@ class SigmaComplexityError(ValueError):
 
 @dataclass
 class SigmaItemResult:
-    """单条 Sigma 文档的转换结果。"""
 
     title: str
     sigma_id: str = ""
@@ -133,25 +103,19 @@ class SigmaItemResult:
 
 @dataclass
 class SigmaConvertResult:
-    """整份 YAML（可能含多条文档）的转换结果。"""
 
     rules: list[Rule] = field(default_factory=list)
     items: list[SigmaItemResult] = field(default_factory=list)
 
 
-# ---------------------------------------------------------------------------
-# 工具函数
-# ---------------------------------------------------------------------------
 
 def _slugify_id(sigma_id: str, title: str) -> str:
-    """根据 Sigma UUID/标题生成符合内部 ID 规范（小写字母数字）的规则 ID 前缀。"""
     hexpart = re.sub(r"[^a-z0-9]", "", str(sigma_id or "").lower())
     digest = hexpart[:12] if hexpart else hashlib.md5(title.encode("utf-8")).hexdigest()[:12]
     return f"sigma-{digest}"
 
 
 def _map_field(field_name: str) -> tuple[str, str | None]:
-    """把 Sigma 字段名映射为内部字段，返回 (内部字段, 降级警告或 None)。"""
     name = field_name.strip().lower()
     if "\\" in name:  # 形如 SubjectDomainName\\SubjectUserName，取最后一段
         name = name.rsplit("\\", 1)[1]
@@ -162,12 +126,10 @@ def _map_field(field_name: str) -> tuple[str, str | None]:
 
 
 def _as_list(value: Any) -> list[Any]:
-    """标量包装为单元素列表，列表原样返回。"""
     return value if isinstance(value, list) else [value]
 
 
 def _b64_variants(text: str) -> list[str]:
-    """生成字符串的 base64 三偏移变体（同时覆盖 UTF-8 与 UTF-16LE，Windows 命令行常见）。"""
     variants: list[str] = []
     for raw in (text.encode("utf-8"), text.encode("utf-16le")):
         variants.append(base64.b64encode(raw).decode("ascii"))
@@ -177,43 +139,32 @@ def _b64_variants(text: str) -> list[str]:
 
 
 def _windash_pattern(text: str) -> str:
-    """把命令行参数值转成同时匹配 - 与 / 前缀的正则片段，如 -enc -> [-/]enc。"""
     escaped = re.escape(text)
     return "[-/]" + escaped[1:] if text.startswith("-") else escaped
 
 
 def _join_regex(patterns: list[str]) -> str:
-    """把多个子串匹配模式合并为一个 OR 正则。"""
     return "(?:" + "|".join(patterns) + ")"
 
 
 def _stringify(value: Any) -> str:
-    """把 Sigma 标量值转成字符串（布尔/数字统一口径与引擎 str() 比较一致）。"""
     if isinstance(value, bool):
         return "true" if value else "false"
     return str(value)
 
 
-# ---------------------------------------------------------------------------
-# 单个字段条件转换
-# ---------------------------------------------------------------------------
 
-# 编码类修饰符：只能近似为明文匹配，需要提示
 _ENCODING_MODIFIERS = frozenset({"utf16le", "utf16be", "utf16", "wide", "ascii"})
-# 走“正则模式”的修饰符（会把值转成 regex 片段）
 _REGEX_PATTERN_MODIFIERS = frozenset({"re", "startswith", "endswith", "base64", "base64offset"})
-# 需要拆成多条 contains 的 AND 语义修饰符
 _NUMERIC_MODIFIERS = frozenset({"gt", "gte", "lt", "lte"})
 
 
 def _parse_field_spec(key: str) -> tuple[str, set[str]]:
-    """把 ``字段|修饰符|修饰符`` 拆成 (原始字段名, 修饰符集合)。"""
     raw_field, *modifier_list = key.split("|")
     return raw_field, {m.strip().lower() for m in modifier_list if m.strip()}
 
 
 def _validate_modifiers(raw_field: str, mods: set[str], warnings: list[str]) -> list[str]:
-    """校验修饰符是否受支持，返回错误说明列表（空列表表示通过）。"""
     unsupported = mods & _UNSUPPORTED_MODIFIERS
     if unsupported:
         return [f"字段「{raw_field}」使用了暂不支持的修饰符：{', '.join(sorted(unsupported))}"]
@@ -228,10 +179,7 @@ def _validate_modifiers(raw_field: str, mods: set[str], warnings: list[str]) -> 
 def _numeric_conditions(
     field_name: str, raw_field: str, values: list[Any], mods: set[str]
 ) -> tuple[list[RuleCondition], list[str]]:
-    """数值比较修饰符（gt/gte/lt/lte）→ 条件列表。
-
-    注：``gte`` 目前与 ``gt`` 同为严格大于，``lte`` 与 ``lt`` 同理（沿用既有口径）。
-    """
+    """数值比较修饰符（gt/gte/lt/lte）→ 条件列表；gte 与 gt、lte 与 lt 目前同为严格比较。"""
     conditions: list[RuleCondition] = []
     for item in values:
         try:
@@ -248,7 +196,6 @@ def _numeric_conditions(
 def _equality_conditions(
     field_name: str, values: list[Any], negated: bool
 ) -> list[RuleCondition]:
-    """裸等值（无匹配类修饰符）：单值 equals、多值 in、取反 not_in。"""
     if negated:
         return [RuleCondition(field=field_name, not_in=list(values))]
     if len(values) == 1:
@@ -257,7 +204,6 @@ def _equality_conditions(
 
 
 def _is_bare_equality(mods: set[str]) -> bool:
-    """判断该键是否走裸等值路径（无任何匹配类修饰符，且不含单独的 windash）。"""
     is_regex_kind = bool(mods & _REGEX_PATTERN_MODIFIERS)
     is_contains = "contains" in mods or "base64" in mods or "base64offset" in mods
     return not is_regex_kind and not is_contains and "windash" not in mods
@@ -266,7 +212,6 @@ def _is_bare_equality(mods: set[str]) -> bool:
 def _classify_values(
     values: list[Any], mods: set[str], raw_field: str, warnings: list[str]
 ) -> tuple[list[str], list[str], list[str]]:
-    """按修饰符把每个值归类，返回 (regex 模式, AND 语义子串, 普通子串)。"""
     regex_patterns: list[str] = []
     and_contains: list[str] = []
     plain_contains: list[str] = []
@@ -299,7 +244,6 @@ def _classify_values(
 def _negated_regex_conditions(
     field_name: str, raw_field: str, regex_patterns: list[str], warnings: list[str]
 ) -> list[RuleCondition]:
-    """否定正则：拆成对每个去锚转子串的 not_contains（近似）。"""
     warnings.append(f"字段「{raw_field}」的否定正则已近似为多个“不包含”条件")
     conditions: list[RuleCondition] = []
     for pattern in regex_patterns:
@@ -316,11 +260,9 @@ def _and_contains_conditions(
     negated: bool,
     warnings: list[str],
 ) -> list[RuleCondition]:
-    """contains|all 的 AND 语义条件；取反时保守地排除第一个子串。"""
     conditions: list[RuleCondition] = []
     for text_value in and_contains:
         if negated:
-            # NOT(全部包含) 无法用 AND 条件精确表达，保守地排除第一个子串
             warnings.append(f"字段「{raw_field}」的否定 contains|all 已近似为排除第一个子串")
             conditions.append(RuleCondition(field=field_name, not_contains=text_value))
         else:
@@ -337,14 +279,8 @@ def _assemble_pattern_conditions(
     plain_contains: list[str],
     warnings: list[str],
 ) -> list[RuleCondition]:
-    """把归类好的模式片段组装成最终条件列表。
-
-    单个普通子串优先用 contains 算子（界面上更易读），多值时并入 regex 做 OR；
-    AND 语义（contains|all）拆成多条 contains。
-    """
     result: list[RuleCondition] = []
 
-    # 单个普通 contains 子串直接保留为 contains 算子；多个值（OR 语义）合并进 regex
     if len(plain_contains) == 1 and not regex_patterns:
         single_contains = plain_contains[0]
     else:
@@ -379,12 +315,6 @@ def _convert_field(
     negated: bool,
     warnings: list[str],
 ) -> tuple[list[RuleCondition], list[str]]:
-    """转换 detection 块中的一个键值对，返回 (条件列表, 错误列表)。
-
-    块内多个键为 AND；单个键的列表值默认 OR（contains|all 时为 AND）。
-    具体分支委托给 ``_numeric_conditions`` / ``_equality_conditions`` /
-    ``_classify_values`` + ``_assemble_pattern_conditions``。
-    """
     raw_field, mods = _parse_field_spec(key)
     field_name, warn = _map_field(raw_field)
     if warn:
@@ -396,15 +326,12 @@ def _convert_field(
 
     values = _as_list(value)
 
-    # 1) 数值比较
     if mods & _NUMERIC_MODIFIERS:
         return _numeric_conditions(field_name, raw_field, values, mods)
 
-    # 2) 裸等值
     if _is_bare_equality(mods):
         return _equality_conditions(field_name, values, negated), []
 
-    # 3) 匹配类：归类后组装
     regex_patterns, and_contains, plain_contains = _classify_values(
         values, mods, raw_field, warnings
     )
@@ -417,16 +344,12 @@ def _convert_field(
     )
 
 
-# ---------------------------------------------------------------------------
-# detection 块转换
-# ---------------------------------------------------------------------------
 
 def _convert_block(
     block: dict[str, Any],
     negated: bool,
     item_result: SigmaItemResult,
 ) -> tuple[list[RuleCondition], list[str]]:
-    """把一个 selection/filter 块（dict 形态）转换为 AND 条件列表。"""
     conditions: list[RuleCondition] = []
     errors: list[str] = []
     for key, value_raw in block.items():
@@ -434,14 +357,10 @@ def _convert_block(
         conditions.extend(conds)
         errors.extend(key_errors)
     if negated and conditions:
-        # filter 块按字段逐项排除（比严格的 NOT(A and B) 更保守、更贴合 Sigma 使用惯例）
         item_result.warnings.append("含排除条件（not filter），已按字段逐项排除近似转换")
     return conditions, errors
 
 
-# ---------------------------------------------------------------------------
-# condition 表达式解析（递归下降），list 型块在引用时展开为 OR 合成叶子
-# ---------------------------------------------------------------------------
 
 @dataclass
 class _Token:
@@ -454,7 +373,6 @@ _SYNTH_SEP = "#"
 
 
 def _tokenize_condition(condition: str) -> list[_Token]:
-    """把 condition 字符串切分为记号流。"""
     tokens: list[_Token] = []
     for raw in _TOKEN_RE.findall(condition):
         low = raw.lower()
@@ -474,7 +392,6 @@ def _tokenize_condition(condition: str) -> list[_Token]:
 
 
 def _expand_ref(name: str, flat_blocks: dict[str, dict[str, Any]]) -> dict[str, Any]:
-    """把块引用展开为 AST 叶子；列表型块（组内 AND、组间 OR）展开为 OR 节点。"""
     leaf: dict[str, Any] = {"op": "leaf", "name": name, "negated": False}
     if not name.startswith("__list"):
         return leaf
@@ -486,10 +403,8 @@ def _expand_ref(name: str, flat_blocks: dict[str, dict[str, Any]]) -> dict[str, 
 
 
 class _ConditionParser:
-    """解析 Sigma condition 为 AST，叶子引用展开后的合成块名。"""
 
     def __init__(self, tokens: list[_Token], block_names: set[str], flat_blocks: dict[str, dict[str, Any]]) -> None:
-        """记录记号流、原始块名与展开后的合成块。"""
         self.tokens = tokens
         self.pos = 0
         self.block_names = block_names
@@ -504,7 +419,6 @@ class _ConditionParser:
         return token
 
     def parse(self) -> dict[str, Any]:
-        """解析完整表达式。"""
         node = self._parse_or()
         if self.pos != len(self.tokens):
             raise ValueError(f"condition 存在无法解析的片段：{self._peek() and self._peek().value}")
@@ -544,7 +458,6 @@ class _ConditionParser:
             raise ValueError(f"condition 存在非法记号：{token.value}")
         self._next()
 
-        # 量化表达式：1/all of them|pattern|(a,b)
         if self._peek() and self._peek().kind == "name" and self._peek().value.lower() == "of":
             self._next()
             target = self._next().value
@@ -556,11 +469,9 @@ class _ConditionParser:
         return _expand_ref(self._flat_name(name), self.flat_blocks)
 
     def _flat_name(self, original: str) -> str:
-        """返回原始块名对应的合成名（dict 型同名，list 型为 __list 前缀）。"""
         return original if original in self.flat_blocks else f"__list{original}"
 
     def _all_flat_refs(self, original_names: list[str]) -> list[str]:
-        """把原始块名列表展开为全部合成叶子名。"""
         refs: list[str] = []
         for name in original_names:
             flat = self._flat_name(name)
@@ -571,13 +482,11 @@ class _ConditionParser:
         return refs
 
     def _build_quantifier(self, wanted: str, target: str) -> dict[str, Any]:
-        """处理 1/all of them|pattern|(a,b) 形式。"""
         if target == "them":
             names = sorted(self.block_names)
         elif "*" in target or "?" in target:
             pattern = re.compile("^" + re.escape(target).replace(r"\*", ".*").replace(r"\?", ".") + "$")
             names = sorted(n for n in self.block_names if pattern.match(n))
-            # 消费可能残留的右括号前记号（通配形式一般没有）
         else:
             names = [target.lstrip("$")]
             while self._peek() and self._peek().kind == "name":
@@ -595,7 +504,6 @@ class _ConditionParser:
 
 
 def _nnf(node: dict[str, Any], negated: bool = False) -> dict[str, Any]:
-    """把 AST 化为否定范式（NOT 只出现在叶子）。"""
     op = node["op"]
     if op == "leaf":
         return {"op": "leaf", "name": node["name"], "negated": negated ^ node.get("negated", False)}
@@ -615,12 +523,7 @@ def _too_complex_message(count: int) -> str:
 
 
 def _dnf(node: dict[str, Any], limit: int = MAX_DNF_TERMS) -> list[list[dict[str, Any]]]:
-    """把 NNF 展开为析取范式：返回若干合取项，每项为叶子列表。
-
-    展开过程受 ``limit`` 约束：一旦中间结果的合取项数量可能超过上限就立即抛
-    ``SigmaComplexityError``。如果只在上层检查最终数量，``(a or b) and (c or d) and ...``
-    这类规则会先真的生成 2^N 个合取项——几十个块的规则足以在报错前耗尽进程内存。
-    """
+    """把 NNF 展开为析取范式；展开过程中受 limit 约束，超限立即抛 SigmaComplexityError，防止 2^N 分支耗尽内存。"""
     if node["op"] == "leaf":
         return [[node]]
     children_terms = [_dnf(child, limit) for child in node["children"]]
@@ -629,7 +532,6 @@ def _dnf(node: dict[str, Any], limit: int = MAX_DNF_TERMS) -> list[list[dict[str
         if len(merged) > limit:
             raise SigmaComplexityError(_too_complex_message(len(merged)))
         return merged
-    # AND：笛卡尔积（先用尺寸预估拦截，避免分配完才发现超限）
     result: list[list[dict[str, Any]]] = [[]]
     for group in children_terms:
         if len(result) * len(group) > limit:
@@ -638,12 +540,8 @@ def _dnf(node: dict[str, Any], limit: int = MAX_DNF_TERMS) -> list[list[dict[str
     return result
 
 
-# ---------------------------------------------------------------------------
-# logsource 映射
-# ---------------------------------------------------------------------------
 
 def _map_log_types(logsource: dict[str, Any] | None, warnings: list[str]) -> list[str]:
-    """根据 Sigma logsource 判断内部日志类型范围。"""
     if not isinstance(logsource, dict):
         return ["any"]
     product = str(logsource.get("product", "")).lower()
@@ -665,15 +563,8 @@ def _map_log_types(logsource: dict[str, Any] | None, warnings: list[str]) -> lis
     return ["any"]
 
 
-# ---------------------------------------------------------------------------
-# 单文档 / 多文档转换
-# ---------------------------------------------------------------------------
 
 def _flatten_blocks(detection: dict[str, Any]) -> tuple[dict[str, dict[str, Any]], list[str]]:
-    """把 detection 块展开为 合成名 -> dict 组 的扁平表。
-
-    dict 型块保持原名；list 型块（组内 AND、组间 OR）展开为 ``__list<名>#序号``。
-    """
     flat: dict[str, dict[str, Any]] = {}
     errors: list[str] = []
     for name, spec in detection.items():
@@ -694,7 +585,6 @@ def _flatten_blocks(detection: dict[str, Any]) -> tuple[dict[str, dict[str, Any]
 
 
 def _convert_document(doc: dict[str, Any]) -> SigmaConvertResult:
-    """转换单条 Sigma 规则文档（可能展开为多条内部规则）。"""
     result = SigmaConvertResult()
     item = SigmaItemResult(title=str(doc.get("title") or "未命名 Sigma 规则"), sigma_id=str(doc.get("id") or ""))
     result.items.append(item)
@@ -796,7 +686,6 @@ def _convert_document(doc: dict[str, Any]) -> SigmaConvertResult:
 
 
 def convert_sigma_content(content: str) -> SigmaConvertResult:
-    """解析 Sigma YAML 文本（支持 ``---`` 多文档）并转换为内部规则。"""
     result = SigmaConvertResult()
     try:
         documents = list(yaml.safe_load_all(content))

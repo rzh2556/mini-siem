@@ -1,4 +1,3 @@
-/** 告警中心页面：按条件筛选告警，支持详情查看、状态流转与批量关闭。 */
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import {
@@ -33,14 +32,12 @@ import { usePermissions } from '../components/RequireAuth';
 import { useTheme } from '../theme';
 import { formatTime } from '../utils/format';
 
-/** 状态下拉选项 */
 const STATUS_OPTIONS = [
   { label: '未处理', value: 'open' },
   { label: '已处理', value: 'acknowledged' },
   { label: '已关闭', value: 'closed' },
 ];
 
-/** 排序字段的展示名（用于表格上方的排序提示） */
 const SORT_LABELS: Record<AlertSortField, string> = {
   last_seen: '最近发现',
   first_seen: '首次发现',
@@ -48,7 +45,6 @@ const SORT_LABELS: Record<AlertSortField, string> = {
   risk_score: '风险分',
 };
 
-/** 渲染告警中心页面。 */
 export default function Alerts() {
   const navigate = useNavigate();
   const { chart } = useTheme();
@@ -71,11 +67,9 @@ export default function Alerts() {
   const [detailLoading, setDetailLoading] = useState(false);
   // 详情请求序号：先点 A 再点 B 时，A 的迟到响应不允许覆盖 B 的内容
   const detailRequestSeq = useRef(0);
-  // 静默对话框：记录待静默的告警与用户填写的理由
   const [silenceTarget, setSilenceTarget] = useState<Alert | null>(null);
   const [silenceForm] = Form.useForm<{ reason?: string; duration?: string; user?: string }>();
 
-  /** 按当前条件加载告警列表 */
   const load = useCallback(async () => {
     setLoading(true);
     try {
@@ -83,7 +77,7 @@ export default function Alerts() {
       setItems(data.items);
       setTotal(data.total);
     } catch {
-      // 错误提示已由 axios 拦截器统一处理
+      // 错误由 axios 拦截器统一提示
     } finally {
       setLoading(false);
     }
@@ -93,7 +87,6 @@ export default function Alerts() {
     load();
   }, [load]);
 
-  /** 提交筛选条件，重置到第一页（保留当前排序方式） */
   const handleSearch = (values: AlertQuery) => {
     setQuery((prev) => ({
       ...values,
@@ -104,7 +97,6 @@ export default function Alerts() {
     }));
   };
 
-  /** 重置筛选条件（排序也回到默认的「最近发现」倒序） */
   const handleReset = () => {
     form.resetFields();
     // 保留当前的静默栏视图：重置筛选不应把用户踢回正常列表
@@ -117,19 +109,16 @@ export default function Alerts() {
     }));
   };
 
-  /** 切换「正常告警 / 静默栏」视图 */
   const switchView = (silenced: boolean) => {
     setQuery((prev) => ({ ...prev, page: 1, silenced }));
     setSelectedKeys([]);
   };
 
-  /** 打开静默对话框（默认按「规则 + 来源 IP」静默） */
   const openSilence = (record: Alert) => {
     setSilenceTarget(record);
     silenceForm.setFieldsValue({ reason: '', duration: '7d', user: undefined });
   };
 
-  /** 提交静默：之后的同类告警只进静默栏 */
   const submitSilence = async () => {
     if (!silenceTarget?.id) {
       return;
@@ -146,21 +135,17 @@ export default function Alerts() {
       setSilenceTarget(null);
       load();
     } catch {
-      // 错误提示由 axios 拦截器统一处理
+      // 错误由 axios 拦截器统一提示
     }
   };
 
-  /**
-   * 表头排序：交给后端执行，保证跨页有序。
-   * 前端排序只能排当前这一页，翻页后顺序就乱了。
-   */
+  // 排序交给后端执行，保证跨页有序
   const handleTableChange: TableProps<Alert>['onChange'] = (_pagination, _filters, sorter, extra) => {
     if (extra.action !== 'sort' || Array.isArray(sorter)) {
       return;
     }
     const field = sorter.columnKey as AlertSortField | undefined;
     if (!sorter.order || !field) {
-      // 第三次点击取消排序，回到默认
       setQuery((prev) => ({ ...prev, page: 1, sort: 'last_seen', order: 'desc' }));
       return;
     }
@@ -172,7 +157,6 @@ export default function Alerts() {
     }));
   };
 
-  /** 某一列当前的排序态（受控，保证图标与后端顺序一致） */
   const sortOrderOf = (field: AlertSortField) => {
     if (query.sort !== field) {
       return null;
@@ -180,7 +164,6 @@ export default function Alerts() {
     return query.order === 'asc' ? ('ascend' as const) : ('descend' as const);
   };
 
-  /** 打开告警详情抽屉，并拉取最新详情数据 */
   const openDetail = (record: Alert) => {
     setDetail(record);
     setDrawerOpen(true);
@@ -195,7 +178,6 @@ export default function Alerts() {
     setDetailLoading(true);
     fetchAlertDetail(record.id)
       .then((data) => {
-        // 只有最新一次请求的响应才允许写 state，否则会串数据
         if (detailRequestSeq.current === seq) {
           setDetail(data);
         }
@@ -208,14 +190,12 @@ export default function Alerts() {
       });
   };
 
-  /** 关闭详情抽屉；同时作废在途请求，避免已关闭的抽屉再被异步结果写回 */
   const closeDetail = () => {
     detailRequestSeq.current += 1;
     setDrawerOpen(false);
     setDetailLoading(false);
   };
 
-  /** 单条告警状态变更 */
   const changeStatus = (record: Alert, status: 'acknowledged' | 'closed') => {
     if (!record.id) {
       return;
@@ -229,7 +209,6 @@ export default function Alerts() {
       .catch(() => undefined);
   };
 
-  /** 批量关闭选中的告警 */
   const handleBulkClose = () => {
     if (selectedKeys.length === 0) {
       message.warning('请先选择需要关闭的告警');
@@ -244,12 +223,10 @@ export default function Alerts() {
       .catch(() => undefined);
   };
 
-  /** 跳转到日志检索页并带上源 IP 条件 */
   const gotoLogs = (srcIp: string) => {
     navigate(`/logs?src_ip=${encodeURIComponent(srcIp)}`);
   };
 
-  /** 表格列定义 */
   const columns: ColumnsType<Alert> = [
     {
       title: '等级',
@@ -259,7 +236,6 @@ export default function Alerts() {
       render: (severity: Alert['severity']) => <SeverityTag severity={severity} />,
     },
     {
-      // 风险分综合了资产重要性、时间新近度与命中次数，比单纯的规则等级更能反映优先级
       title: '风险分',
       dataIndex: 'risk_score',
       key: 'risk_score',
@@ -368,7 +344,6 @@ export default function Alerts() {
       key: 'count',
       width: 110,
       align: 'right',
-      // 服务端排序：跨页也保持有序
       sorter: true,
       sortOrder: sortOrderOf('count'),
     },

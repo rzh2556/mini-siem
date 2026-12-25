@@ -1,9 +1,4 @@
-/**
- * 在线 IP 解析设置卡片：选择 / 自定义在线解析接口，并当场测试字段映射。
- *
- * 解析优先级固定为「本地离线库优先 → 在线接口 → 不解析」，这里只配置在线这一段；
- * 在线接口的地址模板与返回字段都可以改，方便接自建服务或第三方 IP 定位 API。
- */
+/** 配置在线 IP 解析接口；解析优先级为本地离线库 → 在线接口 → 不解析。 */
 import { useCallback, useEffect, useState } from 'react';
 import type { ReactNode } from 'react';
 import {
@@ -30,7 +25,6 @@ import {
 } from '../api/endpoints';
 import type { GeoConfig, GeoConfigUpdate, GeoProvider, GeoTestResponse } from '../api/types';
 
-/** 表单字段（与后端 GeoConfigUpdate 对应） */
 interface GeoFormValues {
   enabled: boolean;
   provider: string;
@@ -55,7 +49,6 @@ const COORD_OPTIONS = [
   { value: 'lonlat', label: '经度,纬度（如高德 rectangle）' },
 ];
 
-/** 渲染在线 IP 解析配置卡片。 */
 export default function GeoSettingsCard() {
   const [form] = Form.useForm<GeoFormValues>();
   const [providers, setProviders] = useState<GeoProvider[]>([]);
@@ -65,7 +58,7 @@ export default function GeoSettingsCard() {
   const [testing, setTesting] = useState(false);
   const [testIp, setTestIp] = useState('45.33.32.156');
   const [testResult, setTestResult] = useState<GeoTestResponse | null>(null);
-  // 默认跳过离线库：这一页测的是「在线接口」能不能用，命中离线库等于没测
+  // 默认跳过离线库，确保测试真正请求在线接口
   const [skipOffline, setSkipOffline] = useState(true);
   const [advanced, setAdvanced] = useState<string[]>([]);
   const [cacheSize, setCacheSize] = useState(0);
@@ -75,7 +68,6 @@ export default function GeoSettingsCard() {
   const enabled = Form.useWatch('enabled', form);
   const providerInfo = providers.find((item) => item.name === provider);
 
-  /** 拉取配置与预设接口 */
   const load = useCallback(async () => {
     setLoading(true);
     try {
@@ -104,7 +96,7 @@ export default function GeoSettingsCard() {
         cache_seconds: data.config.cache_seconds,
       });
     } catch {
-      // 错误提示由 axios 拦截器统一处理
+      // 错误由 axios 拦截器统一提示
     } finally {
       setLoading(false);
     }
@@ -114,7 +106,6 @@ export default function GeoSettingsCard() {
     load();
   }, [load]);
 
-  /** 切换服务商时自动填入该预设的地址模板与字段映射 */
   const handleProviderChange = (value: string) => {
     const preset = providers.find((item) => item.name === value);
     if (!preset) {
@@ -137,7 +128,6 @@ export default function GeoSettingsCard() {
     }
   };
 
-  /** 把当前表单值整理成接口入参 */
   const buildPayload = (): GeoConfigUpdate => {
     const values = form.getFieldsValue(true) as GeoFormValues;
     return {
@@ -161,7 +151,6 @@ export default function GeoSettingsCard() {
     };
   };
 
-  /** 保存在线解析配置 */
   const handleSave = async () => {
     try {
       await form.validateFields(['url_template', 'provider']);
@@ -175,13 +164,13 @@ export default function GeoSettingsCard() {
       message.success(result.message);
       await load();
     } catch {
-      // 错误提示由 axios 拦截器统一处理
+      // 错误由 axios 拦截器统一提示
     } finally {
       setSaving(false);
     }
   };
 
-  /** 用当前表单配置测试解析一个 IP */
+  // 直接使用当前表单配置测试
   const handleTest = async () => {
     const ip = testIp.trim();
     if (!ip) {
@@ -205,7 +194,7 @@ export default function GeoSettingsCard() {
         message.warning(result.message);
       }
     } catch {
-      // 错误提示由 axios 拦截器统一处理
+      // 错误由 axios 拦截器统一提示
     } finally {
       setTesting(false);
     }
@@ -452,7 +441,6 @@ export default function GeoSettingsCard() {
   );
 }
 
-/** 一行放多个表单项的简易容器（避免为了排版引入额外栅格嵌套）。 */
 function Row3({ children }: { children: ReactNode }) {
   return <Space size={12} wrap align="start">{children}</Space>;
 }

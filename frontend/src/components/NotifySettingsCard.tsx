@@ -1,8 +1,3 @@
-/**
- * 预警通知设置：配置 Webhook / 邮件 / 钉钉 / 企业微信渠道。
- *
- * 通知按风险等级与风险分触发；同一规则同一主机在静默期内只推一次，避免攻击持续时刷屏。
- */
 import { useCallback, useEffect, useState } from 'react';
 import {
   Alert,
@@ -26,7 +21,6 @@ import { fetchNotifyConfig, saveNotifyConfig, testNotifyChannel } from '../api/e
 import type { NotifyChannel, NotifyResponse } from '../api/types';
 import { formatTime } from '../utils/format';
 
-/** 各渠道需要填写的字段 */
 const CHANNEL_FIELDS: Record<string, Array<'url' | 'smtp' | 'mail'>> = {
   webhook: ['url'],
   generic: ['url'],
@@ -35,7 +29,6 @@ const CHANNEL_FIELDS: Record<string, Array<'url' | 'smtp' | 'mail'>> = {
   email: ['smtp', 'mail'],
 };
 
-/** 渲染预警通知设置卡片。 */
 export default function NotifySettingsCard() {
   const [data, setData] = useState<NotifyResponse | null>(null);
   const [loading, setLoading] = useState(false);
@@ -43,7 +36,6 @@ export default function NotifySettingsCard() {
   const [editing, setEditing] = useState<NotifyChannel | null>(null);
   const [testing, setTesting] = useState<string | null>(null);
 
-  /** 加载配置 */
   const load = useCallback(() => {
     setLoading(true);
     fetchNotifyConfig()
@@ -56,7 +48,6 @@ export default function NotifySettingsCard() {
     load();
   }, [load]);
 
-  /** 保存总开关与阈值 */
   const saveSettings = (changes: Partial<NotifyResponse['config']>) => {
     setSaving(true);
     saveNotifyConfig(changes)
@@ -68,7 +59,6 @@ export default function NotifySettingsCard() {
       .finally(() => setSaving(false));
   };
 
-  /** 保存渠道列表（整体提交） */
   const saveChannels = (channels: NotifyChannel[]) => {
     setSaving(true);
     saveNotifyConfig({ channels })
@@ -81,7 +71,6 @@ export default function NotifySettingsCard() {
       .finally(() => setSaving(false));
   };
 
-  /** 测试单个渠道 */
   const testChannel = (channel: NotifyChannel) => {
     setTesting(channel.name);
     testNotifyChannel(channel)
@@ -99,7 +88,6 @@ export default function NotifySettingsCard() {
   const config = data?.config;
   const channels = config?.channels ?? [];
 
-  /** 渠道表格列 */
   const columns: ColumnsType<NotifyChannel> = [
     {
       title: '名称',
@@ -272,7 +260,6 @@ export default function NotifySettingsCard() {
   );
 }
 
-/** 渠道编辑器（内嵌弹窗） */
 function ChannelEditor({
   channel,
   channelTypes,
@@ -290,9 +277,7 @@ function ChannelEditor({
   // 编辑已存在的渠道时允许同名；新增时名称不能与已有渠道冲突
   const isNew = !existingNames.includes(channel.name);
 
-  // 类型必须用本地 state 驱动字段渲染：此前直接用 props 的 channel.type，
-  // 下拉框切换的只是表单内部值，props 不会更新，导致选中「邮件」也看不到
-  // SMTP 输入框（界面一直停留在「推送地址」）。初始值取该渠道的类型。
+  // 切换类型时 props 不会更新，必须用本地 state 驱动字段渲染
   const [channelType, setChannelType] = useState<string>(channel.type);
 
   useEffect(() => {
@@ -331,10 +316,9 @@ function ChannelEditor({
               style={{ width: 160 }}
               options={channelTypes}
               onChange={(value) => {
-                // 同步到本地 state 以切换下方字段（SMTP / 推送地址 / 收件人）
                 form.setFieldValue('type', value);
                 setChannelType(value);
-                // 切换类型后清空另一类字段，避免把 A 类型的值残留在 B 类型里提交
+                // 清空另一类字段，避免残留字段随新类型一起提交
                 if (value === 'email') {
                   form.setFieldValue('url', undefined);
                 } else {

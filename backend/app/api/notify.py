@@ -15,7 +15,6 @@ from app.utils.outbound import UrlNotSafeError, validate_outbound_url
 
 router = APIRouter(prefix="/notify", tags=["预警通知"], dependencies=[Depends(require_admin)])
 
-# 渠道类型 -> 中文名
 CHANNEL_LABELS = {
     "webhook": "通用 Webhook",
     "email": "邮件",
@@ -26,11 +25,7 @@ CHANNEL_LABELS = {
 
 
 async def _check_urls(channels: list[dict[str, Any]]) -> None:
-    """保存前校验推送地址，把 SSRF 问题挡在配置阶段而不是发送阶段。
-
-    只在保存时提示会让人以为「保存成功了就能用」，实际每次发送都失败；
-    提前拦截能给出明确原因与解法。
-    """
+    """保存前校验推送地址，把 SSRF 问题挡在配置阶段。"""
     for channel in channels:
         url = channel.get("url")
         if not url:
@@ -55,10 +50,8 @@ def _notifier():
 
 @router.get("", summary="获取通知配置")
 async def get_config() -> dict[str, Any]:
-    """返回当前通知配置（邮件密码打码）与运行统计。"""
     notifier = _notifier()
     config = notifier.config.to_dict()
-    # 只回掩码；前端保存时若未修改密码则原样提交掩码，后端会保留原值
     return {
         "config": config,
         "stats": notifier.stats,
@@ -68,7 +61,6 @@ async def get_config() -> dict[str, Any]:
 
 @router.put("", summary="保存通知配置")
 async def update_config(payload: NotifyConfigUpdate, operator: str = Depends(require_admin)) -> dict[str, Any]:
-    """保存通知配置并立即生效（无需重启）。"""
     notifier = _notifier()
     current = notifier.config
     changes = payload.model_dump(exclude_none=True)
@@ -93,7 +85,6 @@ async def update_config(payload: NotifyConfigUpdate, operator: str = Depends(req
 
 
 def _merge_channels(old: list[dict[str, Any]], new: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """合并渠道配置：前端提交的打码密码视为「未修改」，沿用旧密码。"""
     by_name = {str(item.get("name")): item for item in old}
     merged: list[dict[str, Any]] = []
     for item in new:
@@ -108,16 +99,7 @@ def _merge_channels(old: list[dict[str, Any]], new: list[dict[str, Any]]) -> lis
 
 @router.post("/test", summary="测试通知渠道")
 async def test_channel(payload: NotifyChannel) -> dict[str, Any]:
-    """向指定渠道真实发送一条测试消息（地址同样经过 SSRF 校验）。
-
-    **密码回填**：GET /notify 返回的 smtp_password 是打码的（如 ``18****tT8q``），
-    前端把渠道对象原样 POST 回来时，打码值会被当成真实密码去登录，
-    邮箱必然回 535 authentication failed——看起来像配置错了，实际是打码串被拿去认证。
-
-    保存接口（PUT /notify）有 _merge_channels 做「含 * 视为未修改」的合并，
-    这里漏了同样的处理。测试与保存必须用同一套语义，否则会出现
-    「保存能成功、点测试却失败」的矛盾现象。
-    """
+    """测试指定渠道发送；打码密码回填为库里的真实密码，与保存接口语义一致。"""
     data = payload.model_dump()
     # 打码密码回填为库里该渠道的真实密码（按名称匹配，与保存逻辑一致）
     password = data.get("smtp_password")
@@ -129,17 +111,7 @@ async def test_channel(payload: NotifyChannel) -> dict[str, Any]:
 
 
 def _stored_password(name: str) -> str | None:
-    """取出库里同名渠道的明文密码；找不到返回 None。
-
-    找不到时保持 None 而不是空串：``_send_email`` 只有 user 与 password 都非空
-    才登录，None 会让它跳过 login 直接 sendmail，从而给出更准确的失败信息
-    （多数服务器会回 530 Authentication required，而不是含糊的 535）。
-
-    匹配策略：
-    1. 按渠道名精确匹配（与保存逻辑一致，最常见）；
-    2. 名字对不上（用户在编辑框里改了名）且库里只有一个渠道时，直接复用那一个——
-       典型场景是「新建渠道前先点测试」，此时按名字必然匹配不到。
-    """
+    """取出库里同名渠道的明文密码（找不到返回 None）；库里仅有一个渠道时复用其密码。"""
     if state.notifier is None:
         return None
     channels = state.notifier.config.channels or []

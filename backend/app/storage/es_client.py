@@ -100,12 +100,7 @@ ALERT_MAPPING: dict[str, Any] = {
 
 
 def _stable_doc_id(index_name: str, doc: dict[str, Any]) -> str:
-    """为日志文档生成确定性 `_id`，让超时重试覆盖同一文档而不是重复写一条。
-
-    优先使用文档自带的 `id` / `_id`；没有时用「索引名 + event_id + 时间 + 主机 + message」
-    做 sha1（取前 32 位）。同一篇文档重试会得到同一个 `_id`，ES 按覆盖写入；
-    只有完全相同的事件才会被合并，不同事件仍各自独立。
-    """
+    """为日志文档生成确定性 _id，超时重试覆盖同一文档而不是重复写一条。"""
     existing = doc.get("id") or doc.get("_id")
     if existing not in (None, ""):
         return str(existing)
@@ -120,7 +115,6 @@ def _stable_doc_id(index_name: str, doc: dict[str, Any]) -> str:
 
 
 def _doc_size(doc: dict[str, Any]) -> int:
-    """粗略估算单条文档序列化后的大小（用于按字节数分块）。"""
     try:
         return len(json.dumps(doc, ensure_ascii=False, default=str).encode("utf-8")) + 64
     except (TypeError, ValueError):
@@ -128,35 +122,28 @@ def _doc_size(doc: dict[str, Any]) -> int:
 
 
 def _bulk_action(index_name: str, doc: dict[str, Any]) -> dict[str, Any]:
-    """构造 bulk 的 action 行：带上确定性 `_id`，文档正文保持 es_doc() 原样。"""
     return {"index": {"_index": index_name, "_id": _stable_doc_id(index_name, doc)}}
 
 
 class ESStorage:
-    """Elasticsearch 异步客户端封装。"""
 
     def __init__(self, url: str, prefix: str, retention_days: int = 30) -> None:
-        """初始化客户端参数。"""
         self.url = url
         self.prefix = prefix
         self.retention_days = retention_days
         self.client = AsyncElasticsearch(hosts=[url], request_timeout=30, retry_on_timeout=True)
 
-    # ---------------- 生命周期 ----------------
 
     async def ping(self) -> bool:
-        """检查 Elasticsearch 是否可用。"""
         try:
             return bool(await self.client.ping())
         except Exception:  # 网络异常时视为不可用
             return False
 
     async def close(self) -> None:
-        """关闭客户端连接。"""
         await self.client.close()
 
     async def ensure_indices(self) -> None:
-        """创建日志索引模板、告警索引与生命周期策略（幂等）。"""
         await self.client.indices.put_index_template(
             name=f"{self.prefix}-logs-template",
             index_patterns=[f"{self.prefix}-logs-*"],
@@ -171,7 +158,6 @@ class ESStorage:
         logger.info("Elasticsearch 索引初始化完成")
 
     def _index_settings(self) -> dict[str, Any]:
-        """返回索引通用设置（分片、刷新间隔）。"""
         return {
             "number_of_shards": 1,
             "number_of_replicas": 0,
@@ -180,35 +166,22 @@ class ESStorage:
 
     @property
     def alert_index(self) -> str:
-        """告警索引名。"""
         return f"{self.prefix}-alerts"
 
     @property
     def log_index_pattern(self) -> str:
-        """日志索引通配符。"""
         return f"{self.prefix}-logs-*"
 
     def log_index_for(self, ts: datetime | None = None) -> str:
-        """按时间计算日志索引名（按天切分）。"""
         ts = ts or datetime.now(timezone.utc)
         return f"{self.prefix}-logs-{ts.strftime('%Y.%m.%d')}"
 
     @property
     def upload_index(self) -> str:
-        """日志上传批次索引名。"""
         return f"{self.prefix}-uploads"
 
-    # ---------------- 写入 ----------------
 
     async def bulk_index_logs(self, docs: list[tuple[str, dict[str, Any]]]) -> int:
-        """批量写入日志文档，参数为 (索引名, 文档) 列表，返回**真正成功**的条数。
-
-        - 每个文档都带确定性 `_id`（见 `_stable_doc_id`）：`retry_on_timeout=True` 时
-          超时重试会覆盖同一文档，不会写出重复日志；
-        - 按 `BULK_CHUNK_DOCS` / `BULK_CHUNK_BYTES` 分块提交，避免单次请求超过 ES 的
-          `http.max_content_length`（默认 100MB）导致整批失败；
-        - 失败条目不再计入返回值，只按错误类型汇总打一条 warning，避免逐条刷屏。
-        """
         if not docs:
             return 0
         total = len(docs)
@@ -223,7 +196,6 @@ class ESStorage:
             while pos < total:
                 index_name, doc = docs[pos]
                 size = _doc_size(doc)
-                # 先判断再放入：单个超大文档仍然独占一块提交，不会被静默丢弃
                 if chunk_docs and (
                     chunk_docs >= BULK_CHUNK_DOCS or chunk_bytes + size > BULK_CHUNK_BYTES
                 ):
@@ -255,7 +227,6 @@ class ESStorage:
     async def _bulk_chunk(
         self, operations: list[dict[str, Any]]
     ) -> tuple[int, dict[str, int]]:
-        """提交一块 bulk 操作，返回 (成功条数, {错误类型: 条数})。"""
         if not operations:
             return 0, {}
         resp = await self.client.bulk(operations=operations)
@@ -265,7 +236,6 @@ class ESStorage:
         for item in items:
             result: dict[str, Any] = {}
             if isinstance(item, dict):
-                # item 形如 {"index": {...}}（写失败时也可能是 create/update）
                 for value in item.values():
                     if isinstance(value, dict):
                         result = value
@@ -278,7 +248,6 @@ class ESStorage:
             else:
                 succeeded += 1
         if not items:
-            # 响应里没有 items（理论上不该发生）：有 errors 标记就按全失败上报，否则按全成功
             count = len(operations) // 2
             if resp.get("errors"):
                 errors["unknown"] = count
@@ -286,10 +255,8 @@ class ESStorage:
                 succeeded = count
         return succeeded, errors
 
-    # ---------------- 上传批次与删除 ----------------
 
     async def record_upload_batch(self, meta: dict[str, Any]) -> str:
-        """记录一次日志文件上传的批次信息，便于后续按批次查看与删除。"""
         await self.client.index(
             index=self.upload_index,
             id=meta["batch_id"],
@@ -301,7 +268,6 @@ class ESStorage:
     async def list_upload_batches(
         self, page: int = 1, size: int = 20, hostnames: list[str] | None = None
     ) -> dict[str, Any]:
-        """分页列出上传批次（按上传时间倒序），并附带当前实际留存的日志条数。"""
         query: dict[str, Any] = {"match_all": {}}
         if hostnames is not None:
             query = {
@@ -327,7 +293,6 @@ class ESStorage:
         return {"total": resp["hits"]["total"]["value"], "items": items}
 
     async def delete_upload_batch(self, batch_id: str) -> int:
-        """删除某次上传的全部日志与批次记录，返回删除的日志条数。"""
         resp = await self.client.delete_by_query(
             index=self.log_index_pattern,
             query={"term": {"batch_id": batch_id}},
@@ -342,7 +307,6 @@ class ESStorage:
         return removed
 
     async def delete_log(self, doc_id: str) -> bool:
-        """按 ID 删除单条日志，日志不存在时返回 False。"""
         try:
             await self.client.delete(index=self.log_index_pattern, id=doc_id, refresh=True)
             return True
@@ -350,7 +314,6 @@ class ESStorage:
             return False
 
     async def delete_logs(self, log_ids: list[str]) -> int:
-        """按 ID 列表批量删除日志，返回删除条数。"""
         if not log_ids:
             return 0
         resp = await self.client.delete_by_query(
@@ -362,7 +325,6 @@ class ESStorage:
         return int(resp.get("deleted", 0))
 
     async def purge_logs(self) -> int:
-        """清空全部日志与上传批次记录，返回被清除的日志条数（告警不受影响）。"""
         resp = await self.client.delete_by_query(
             index=self.log_index_pattern,
             query={"match_all": {}},
@@ -370,7 +332,6 @@ class ESStorage:
             conflicts="proceed",
         )
         removed = int(resp.get("deleted", 0))
-        # 上传批次记录一并清空，避免批次列表残留却查不到日志
         await self.client.delete_by_query(
             index=self.upload_index,
             query={"match_all": {}},
@@ -380,7 +341,6 @@ class ESStorage:
         return removed
 
     async def purge_alerts(self) -> int:
-        """清空全部告警，返回被清除的告警条数（日志不受影响）。"""
         if not await self.client.indices.exists(index=self.alert_index):
             return 0
         resp = await self.client.delete_by_query(
@@ -392,7 +352,6 @@ class ESStorage:
         return int(resp.get("deleted", 0))
 
     async def index_alert(self, doc: dict[str, Any], alert_id: str | None = None) -> str:
-        """写入或覆盖一条告警，返回告警 ID。"""
         resp = await self.client.index(
             index=self.alert_index,
             id=alert_id,
@@ -402,7 +361,6 @@ class ESStorage:
         return resp["_id"]
 
     async def update_alert(self, alert_id: str, doc: dict[str, Any]) -> bool:
-        """局部更新告警文档，文档不存在时返回 False。"""
         try:
             await self.client.update(
                 index=self.alert_index, id=alert_id, doc=doc, refresh="wait_for"
@@ -414,7 +372,6 @@ class ESStorage:
     async def increment_alert(
         self, alert_id: str, count: int, last_seen: datetime, sample: dict[str, Any] | None
     ) -> bool:
-        """对已有告警执行计数累加、刷新时间并追加样本（用于告警聚合）。"""
         script = {
             "source": (
                 "ctx._source.count += params.c;"
@@ -440,7 +397,6 @@ class ESStorage:
         except NotFoundError:
             return False
 
-    # ---------------- 查询 ----------------
 
     async def search(
         self,
@@ -452,12 +408,7 @@ class ESStorage:
         aggs: dict[str, Any] | None = None,
         source: list[str] | None = None,
     ) -> dict[str, Any]:
-        """通用检索，返回原始 ES 响应。
-
-        `from + size` 超过 `MAX_FROM` 时直接抛 ValueError：ES 的
-        `index.max_result_window` 默认就是 10000，超了只会得到一个 400 错误，
-        不如提前给出「请缩小时间范围」的可读提示。
-        """
+        """通用检索，返回原始 ES 响应；from+size 超过 MAX_FROM 时抛 ValueError（ES 默认上限 10000）。"""
         offset = max(0, (page - 1) * size)
         if offset + size > MAX_FROM:
             raise ValueError(
@@ -478,12 +429,10 @@ class ESStorage:
         return await self.client.search(index=index, **body)
 
     async def count(self, index: str, query: dict[str, Any] | None = None) -> int:
-        """统计满足条件的文档数。"""
         resp = await self.client.count(index=index, query=query or {"match_all": {}})
         return int(resp.get("count", 0))
 
     async def get_doc(self, index: str, doc_id: str) -> dict[str, Any] | None:
-        """按 ID 获取文档，不存在返回 None。"""
         try:
             resp = await self.client.get(index=index, id=doc_id)
             return {"id": resp["_id"], **resp["_source"]}
@@ -491,16 +440,13 @@ class ESStorage:
             return None
 
     async def update_by_query(self, index: str, query: dict[str, Any], script: dict[str, Any]) -> int:
-        """按条件批量更新，返回受影响条数。"""
         resp = await self.client.update_by_query(
             index=index, query=query, script=script, refresh=True, conflicts="proceed"
         )
         return int(resp.get("updated", 0))
 
-    # ---------------- 维护 ----------------
 
     async def cleanup_old_indices(self) -> list[str]:
-        """删除超过保留期的日志索引，返回被删除的索引名。"""
         if self.retention_days <= 0:
             return []
         indices = await self.client.indices.get(index=self.log_index_pattern, allow_no_indices=True)

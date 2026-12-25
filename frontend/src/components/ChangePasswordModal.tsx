@@ -1,4 +1,3 @@
-/** 修改密码弹窗：登录后用户自助修改当前账号密码。 */
 import { useState } from 'react';
 import { Form, Input, Modal, message } from 'antd';
 import { saveToken } from '../api/client';
@@ -20,7 +19,6 @@ interface FormValues {
   confirmPassword: string;
 }
 
-/** 渲染修改密码表单弹窗。 */
 export default function ChangePasswordModal({
   open,
   onClose,
@@ -29,13 +27,12 @@ export default function ChangePasswordModal({
   const [form] = Form.useForm<FormValues>();
   const [submitting, setSubmitting] = useState(false);
 
-  /** 提交修改：成功后先换上新令牌，再关闭弹窗并清空表单。 */
   const handleOk = async () => {
     let values: FormValues;
     try {
       values = await form.validateFields();
     } catch {
-      // validateFields 校验失败是 reject 而非业务错误，不接住就会变成 unhandled rejection
+      // validateFields 校验失败会 reject，需要自行接住
       message.warning('请检查表单中标记为红字的必填项');
       return;
     }
@@ -45,8 +42,7 @@ export default function ChangePasswordModal({
         old_password: values.oldPassword,
         new_password: values.newPassword,
       });
-      // 后端改密会递增 token_version，旧 JWT 立即失效；不换上新令牌的话，
-      // 下一个请求就会 401 把用户踢回登录页，看起来像是「改完密码就掉线」
+      // 改密会递增 token_version 使旧 JWT 立即失效，必须换上响应里的新令牌
       saveToken(result.access_token);
       message.success('密码修改成功，当前会话已使用新令牌');
       form.resetFields();

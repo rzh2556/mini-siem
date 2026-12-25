@@ -78,7 +78,6 @@ FIELD_MAP: dict[str, str] = {
     "batch_id": "batch_id",
 }
 
-# 日志表列定义（顺序即插入顺序）
 LOG_COLUMNS = (
     "ts", "ts_epoch", "host", "source_type", "level",
     "src_ip", "dst_ip", "src_port", "dst_port",
@@ -147,12 +146,10 @@ CREATE INDEX IF NOT EXISTS idx_alerts_src_ip ON alerts(src_ip);
 
 
 def chunked(items: list[Any], size: int = SQL_VAR_CHUNK) -> list[list[Any]]:
-    """把列表按固定长度切块，用于 SQL 参数分块绑定。"""
     return [items[i : i + size] for i in range(0, len(items), size)]
 
 
 def log_row_values(doc: dict[str, Any]) -> tuple[Any, ...]:
-    """把日志文档拆解成日志表的列值元组。"""
     ts = doc.get("@timestamp") or doc.get("timestamp")
     geo = doc.get("geo") or {}
     row = {
@@ -191,7 +188,6 @@ def log_row_values(doc: dict[str, Any]) -> tuple[Any, ...]:
 
 
 def alert_row_values(doc: dict[str, Any]) -> dict[str, Any]:
-    """把告警文档中用于索引与过滤的字段提取成字典。"""
     first_seen = doc.get("first_seen")
     last_seen = doc.get("last_seen")
     geo = doc.get("geo") or {}
@@ -225,7 +221,6 @@ def alert_row_values(doc: dict[str, Any]) -> dict[str, Any]:
 
 
 def row_to_log(row) -> dict[str, Any]:
-    """把日志表的一行还原成与 ES _source 一致的文档结构。"""
     doc: dict[str, Any] = {"@timestamp": row["ts"]}
     mapping = {
         "host": "host", "source_type": "source_type", "level": "level",
@@ -260,36 +255,21 @@ def row_to_log(row) -> dict[str, Any]:
 
 
 def init_schema(conn) -> None:
-    """创建日志表、告警表与索引（幂等），并补齐老库缺失的列。"""
     conn.executescript(SCHEMA_SQL)
     migrate(conn)
     conn.commit()
 
 
-# ---------------------------------------------------------------------------
-# 版本化迁移
-#
-# 用 SQLite 内置的 ``PRAGMA user_version`` 记录当前 schema 版本，每个版本对应
-# 一组前向变更。原先的做法是每次启动都把全部 ``ALTER TABLE ADD COLUMN`` 跑一遍，
-# 靠 ``PRAGMA table_info`` 逐列判断；随着版本增加这段代码只会越来越长，
-# 也看不出「这个库是从哪一版升上来的」。
-#
-# 约定：每条迁移函数必须**自身幂等**（先查列再 ALTER）。原因是老库的
-# ``user_version`` 可能为 0（历史版本从未写过该值），但列往往已经存在；
-# 只要幂等，重跑就不会触发 ``duplicate column name``。
-# ---------------------------------------------------------------------------
 
 # 当前 schema 版本：新增迁移时递增，并把新版本追加到 MIGRATIONS 末尾
 LATEST_SCHEMA_VERSION = 4
 
 
 def _table_columns(conn, table: str) -> set[str]:
-    """返回某张表现有的列名集合。"""
     return {row["name"] for row in conn.execute(f"PRAGMA table_info({table})")}
 
 
 def _add_column(conn, table: str, column: str, ddl: str) -> bool:
-    """幂等补列：列已存在时返回 False。"""
     if column in _table_columns(conn, table):
         return False
     conn.execute(ddl)
@@ -297,18 +277,13 @@ def _add_column(conn, table: str, column: str, ddl: str) -> bool:
 
 
 def _migrate_v2_upload_batch(conn) -> None:
-    """v2：日志表补 batch_id，用于按上传批次查看与删除。"""
     if _add_column(conn, "logs", "batch_id", "ALTER TABLE logs ADD COLUMN batch_id TEXT"):
         logger.info("日志库迁移 v2：logs 表新增 batch_id 列")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_logs_batch ON logs(batch_id)")
 
 
 def _migrate_v3_risk_score(conn) -> None:
-    """v3：告警表补风险量化字段。
-
-    索引必须在补列之后创建——老库的 alerts 表没有 risk_score 列，
-    若在 SCHEMA_SQL 里直接建该索引会因缺列导致整个初始化失败。
-    """
+    """v3：告警表补风险量化字段（索引必须在补列之后创建，否则老库初始化失败）。"""
     added = [
         column
         for column, ddl in (
@@ -323,11 +298,7 @@ def _migrate_v3_risk_score(conn) -> None:
 
 
 def _migrate_v4_silence(conn) -> None:
-    """v4：告警表补静默标记，并建索引供列表过滤。
-
-    少了这段迁移会「静默地失效」：查询里出现未知字段会被翻译成 1=1，
-    导致筛选静默告警时返回全部告警，看起来像功能没生效。
-    """
+    """v4：告警表补静默标记并建索引（缺少时筛选会退化为不过滤）。"""
     added = [
         column
         for column, ddl in (
@@ -350,22 +321,16 @@ MIGRATIONS: tuple[tuple[int, Callable[[Any], None]], ...] = (
 
 
 def _schema_version(conn) -> int:
-    """读取当前 schema 版本（历史老库为 0）。"""
     row = conn.execute("PRAGMA user_version").fetchone()
     return int(row[0]) if row else 0
 
 
 def _set_schema_version(conn, version: int) -> None:
-    """写入 schema 版本（PRAGMA 不支持参数绑定，版本号来自内部常量）。"""
     conn.execute(f"PRAGMA user_version = {int(version)}")
 
 
 def migrate(conn) -> list[int]:
-    """按版本号逐级应用迁移，返回本次实际执行的版本号列表。
-
-    全新库在 ``executescript(SCHEMA_SQL)`` 之后已具备全部列，各迁移函数会因
-    「列已存在」而空转，最后统一把版本号补到 ``LATEST_SCHEMA_VERSION``。
-    """
+    """按版本号逐级应用迁移，返回实际执行的版本号列表。"""
     current = _schema_version(conn)
     applied: list[int] = []
     for version, apply in MIGRATIONS:
@@ -374,7 +339,6 @@ def migrate(conn) -> list[int]:
         apply(conn)
         _set_schema_version(conn, version)
         applied.append(version)
-    # 没有待执行的迁移时也要补齐版本记录（全新库 / 已升级完成的老库）
     if not applied and current < LATEST_SCHEMA_VERSION:
         _set_schema_version(conn, LATEST_SCHEMA_VERSION)
     return applied

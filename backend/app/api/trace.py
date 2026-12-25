@@ -52,11 +52,9 @@ async def list_chains(
     status: str | None = Query(default=None, description="只看某状态的告警，如 open"),
     operator: str = Depends(require_api_token),
 ) -> dict[str, Any]:
-    """把同一源 IP 的多条规则命中按时间窗串成攻击链。"""
     alerts = await _load_alerts(hours, status, operator)
     chains = correlation.build_chains(alerts, window_minutes=window_minutes)
 
-    # 列表视图不返回逐条告警明细，避免响应过大
     items = []
     for chain in chains:
         item = {key: value for key, value in chain.items() if key != "alerts"}
@@ -79,7 +77,6 @@ async def chain_detail(
     window_minutes: int = Query(default=correlation.DEFAULT_CORRELATION_WINDOW_MINUTES, ge=5, le=1440),
     operator: str = Depends(require_api_token),
 ) -> dict[str, Any]:
-    """返回该攻击源的完整攻击链、逐步攻击路径与失陷资产判定。"""
     alerts = await _load_alerts(hours, None, operator)
     # include_single=True：详情页需要看到只有一条规则的攻击源，否则用户点了却拿到空态
     chains = correlation.build_chains(alerts, window_minutes=window_minutes, include_single=True)
@@ -104,7 +101,6 @@ async def impact_analysis(
     hours: int = Query(default=72, ge=1, le=720),
     operator: str = Depends(require_api_token),
 ) -> dict[str, Any]:
-    """判断某个攻击源影响到了哪些资产。"""
     alerts = [
         alert
         for alert in await _load_alerts(hours, None, operator)
@@ -119,7 +115,6 @@ async def impact_analysis(
 
 
 def _merge_chains(src_ip: str, chains: list[dict[str, Any]]) -> dict[str, Any]:
-    """把一个源的多个攻击链合并成一份用于影响范围分析的整体视图。"""
     if len(chains) == 1:
         return chains[0]
     merged = {
@@ -142,7 +137,6 @@ async def compromised_assets(
     hours: int = Query(default=72, ge=1, le=720),
     operator: str = Depends(require_api_token),
 ) -> dict[str, Any]:
-    """汇总窗口内所有疑似失陷的内网资产（按风险分排序）。"""
     alerts = await _load_alerts(hours, None, operator)
     # 失陷判定必须覆盖全部告警：只命中一条「命令执行」也足以说明问题
     chains = correlation.build_chains(alerts, include_single=True)
@@ -184,7 +178,6 @@ async def attack_timeline(
     limit: int = Query(default=50, ge=1, le=200),
     operator: str = Depends(require_api_token),
 ) -> dict[str, Any]:
-    """按时间顺序返回最新的攻击事件，用于溯源自上而下的时间线视图。"""
     alerts = await _load_alerts(hours, None, operator)
     views = [correlation._alert_view(alert) for alert in alerts]
     views = [view for view in views if view["moment"]]

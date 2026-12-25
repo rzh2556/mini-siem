@@ -1,4 +1,3 @@
-/** 应用入口：挂载 React 应用，套上主题提供者与路由容器。 */
 import ReactDOM from 'react-dom/client';
 import { BrowserRouter } from 'react-router-dom';
 import dayjs from 'dayjs';
@@ -7,14 +6,11 @@ import App from './App';
 import { ThemeProvider } from './theme';
 import './styles/global.css';
 
-// 统一使用中文日期格式
 dayjs.locale('zh-cn');
 
 const rootElement = document.getElementById('root');
 
-// 说明：此处未启用 React.StrictMode。开发模式下 StrictMode 会额外执行一次
-// 副作用清理，而 Leaflet 地图容器被销毁后不会在 StrictMode 的“二次挂载”中重建，
-// 会导致攻击地图空白，因此这里直接使用普通渲染。
+// 不启用 StrictMode：Leaflet 容器在二次挂载后不会重建，会导致攻击地图空白
 if (rootElement) {
   ReactDOM.createRoot(rootElement).render(
     <ThemeProvider>

@@ -1,14 +1,4 @@
-/**
- * 防火墙联动设置卡片（C/S 拆分后）。
- *
- * 服务端不再执行任何本机防火墙命令：被封禁 IP 的真正执行者是**目标主机上的 Agent**（在
- * 被监控主机本机运行 nftables / iptables / firewalld / ufw / Windows 防火墙）。
- * 因此这里展示：
- * - 已注册 Agent（在线状态、版本、本机可用防火墙、是否具备 root/管理员权限）；
- * - 自动封禁策略（触发等级、时长、规则范围、上限、忽略 IP）；
- * - 手动封禁：必须先选择执行封禁的主机（该主机需有在线 Agent）；
- * - 生效中的封禁记录（按主机归属，解包也要指定主机）。
- */
+/** 防火墙联动设置：服务端只下发指令，封禁与解封由目标主机上的 Agent 在本机执行。 */
 import { useCallback, useEffect, useState } from 'react';
 import {
   Alert,
@@ -81,7 +71,6 @@ const PROVIDER_OPTIONS = [
   { value: 'windows', label: 'Windows 防火墙（netsh）' },
 ];
 
-/** 渲染防火墙联动设置卡片。 */
 export default function FirewallSettingsCard() {
   const [form] = Form.useForm<FirewallFormValues>();
   const [status, setStatus] = useState<FirewallResponse | null>(null);
@@ -99,7 +88,6 @@ export default function FirewallSettingsCard() {
   const enabled = Form.useWatch('enabled', form) ?? false;
   const dryRun = Form.useWatch('dry_run', form) ?? true;
 
-  /** 拉取防火墙状态（Agent 列表、封禁记录）与指令记录 */
   const load = useCallback(async () => {
     setLoading(true);
     try {
@@ -120,7 +108,7 @@ export default function FirewallSettingsCard() {
       const cmds = await fetchAgentCommands(undefined, 20);
       setCommands(cmds.items);
     } catch {
-      // 错误提示由 axios 拦截器统一处理
+      // 错误由 axios 拦截器统一提示
     } finally {
       setLoading(false);
     }
@@ -130,7 +118,6 @@ export default function FirewallSettingsCard() {
     load();
   }, [load]);
 
-  /** 规则下拉数据：只列启用的规则 */
   useEffect(() => {
     let cancelled = false;
     fetchRules()
@@ -145,7 +132,6 @@ export default function FirewallSettingsCard() {
     };
   }, []);
 
-  /** 保存封禁策略 */
   const handleSave = async () => {
     let values: FirewallFormValues;
     try {
@@ -170,13 +156,13 @@ export default function FirewallSettingsCard() {
       message.success(result.message);
       await load();
     } catch {
-      // 错误提示由 axios 拦截器统一处理
+      // 错误由 axios 拦截器统一提示
     } finally {
       setSaving(false);
     }
   };
 
-  /** 手动封禁：必须指定执行主机（该主机需有在线 Agent） */
+  // 手动封禁必须指定有在线 Agent 的执行主机
   const handleBan = async () => {
     const ip = manualIp.trim();
     if (!manualHost) {
@@ -199,13 +185,13 @@ export default function FirewallSettingsCard() {
       setManualIp('');
       await load();
     } catch {
-      // 错误提示由 axios 拦截器统一处理
+      // 错误由 axios 拦截器统一提示
     } finally {
       setBanning(false);
     }
   };
 
-  /** 解封：按主机维度下发解封指令 */
+  // 解封也按主机维度下发
   const handleUnban = async (record: FirewallBanRow) => {
     if (!record.hostname) {
       message.warning('该封禁记录没有归属主机（旧版本遗留），无法下发解封');
@@ -217,7 +203,7 @@ export default function FirewallSettingsCard() {
       message.success(result.message);
       await load();
     } catch {
-      // 错误提示由 axios 拦截器统一处理
+      // 错误由 axios 拦截器统一提示
     } finally {
       setUnbanning(null);
     }

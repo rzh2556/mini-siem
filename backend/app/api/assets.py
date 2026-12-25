@@ -1,8 +1,4 @@
-"""资产管理接口：资产 CRUD、筛选分页、统计、关联告警与趋势、永久忽略列表。
-
-鉴权沿用项目约定：读接口用 ``require_api_token``（登录 JWT 或静态 API_TOKEN），
-写接口用 ``require_admin``（登录且已完成首次改密）。
-"""
+"""资产管理接口：资产 CRUD、筛选分页、统计、关联告警与趋势、永久忽略列表。"""
 from __future__ import annotations
 
 import asyncio
@@ -38,7 +34,6 @@ TREND_INTERVALS = ((6, "10m"), (24, "30m"), (72, "1h"), (168, "6h"))
 
 
 def _store():
-    """取资产库；未初始化时返回 503（多数情况下意味着服务正在启动）。"""
     if state.assets is None:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="资产库尚未就绪，请稍后重试"
@@ -47,7 +42,6 @@ def _store():
 
 
 def _discovery():
-    """取自动发现调度器（可能为 None，例如测试中单独构造路由）。"""
     return state.asset_discovery
 
 
@@ -56,12 +50,10 @@ async def _run(func, *args, **kwargs):
     return await asyncio.to_thread(func, *args, **kwargs)
 
 
-# ---------------- 统计与列表 ----------------
 
 
 @router.get("/stats", response_model=AssetStats, summary="资产统计")
 async def asset_stats(operator: str = Depends(require_api_token)) -> dict[str, Any]:
-    """返回资产总数、来源构成、待标注数量与各维度分布（按账号可见主机统计）。"""
     return await _run(_store().stats, visible_hosts(operator))
 
 
@@ -79,7 +71,6 @@ async def list_assets(
     order: str = Query(default="desc", pattern="^(asc|desc)$"),
     operator: str = Depends(require_api_token),
 ) -> dict[str, Any]:
-    """按重要性 / 类型 / 部门 / 状态 / 来源 / 关键词筛选并分页。"""
     scope_hosts = visible_hosts(operator)
     total, items = await _run(
         _store().list,
@@ -103,13 +94,11 @@ async def list_assets(
     }
 
 
-# ---------------- 忽略列表 ----------------
 # 注意：/ignored 相关路由必须声明在 /{asset_id} 之前，否则会被当成 ID 匹配
 
 
 @router.get("/ignored", response_model=list[IgnoredHost], summary="永久忽略的主机名")
 async def list_ignored(operator: str = Depends(require_api_token)) -> list[dict[str, Any]]:
-    """列出不再自动发现的主机名（非管理员只看自己负责的主机）。"""
     items = await _run(_store().list_ignored)
     hosts = visible_hosts(operator)
     if hosts is not None:
@@ -121,7 +110,6 @@ async def list_ignored(operator: str = Depends(require_api_token)) -> list[dict[
 async def add_ignored(
     payload: IgnoredHostCreate, operator: str = Depends(require_admin)
 ) -> list[dict[str, Any]]:
-    """登记一个永久忽略的主机名；若已存在同名资产会一并移除。"""
     store = _store()
     try:
         await _run(store.add_ignored, payload.hostname, payload.note, operator)
@@ -132,7 +120,6 @@ async def add_ignored(
 
 @router.delete("/ignored/{hostname}", summary="解除忽略")
 async def remove_ignored(hostname: str, _: str = Depends(require_admin)) -> dict[str, Any]:
-    """解除忽略，该主机名下一次采集时会被重新自动发现。"""
     store = _store()
     removed = await _run(store.remove_ignored, hostname)
     if not removed:
@@ -144,14 +131,12 @@ async def remove_ignored(hostname: str, _: str = Depends(require_admin)) -> dict
     return {"removed": True, "hostname": hostname}
 
 
-# ---------------- 单个资产 ----------------
 
 
 @router.get("/{asset_id}", response_model=Asset, summary="资产详情")
 async def get_asset(
     asset_id: str, operator: str = Depends(require_api_token)
 ) -> dict[str, Any]:
-    """按 ID 读取资产。"""
     asset = await _run(_store().get, asset_id)
     if not asset:
         raise HTTPException(status_code=404, detail="资产不存在")
@@ -217,7 +202,6 @@ async def asset_trend(
     hours: int = Query(default=24, ge=1, le=168),
     operator: str = Depends(require_api_token),
 ) -> dict[str, Any]:
-    """返回该资产按时间分桶的日志量与告警量，供详情抽屉画折线。"""
     store = _store()
     asset = await _run(store.get, asset_id)
     if not asset:
@@ -293,7 +277,6 @@ async def asset_trend(
     return {"hours": hours, "interval": interval, "hostname": asset["hostname"], "points": points}
 
 
-# ---------------- 写操作 ----------------
 
 
 def _sync_host_owner(hostname: str | None, owner: str | None) -> None:
@@ -314,7 +297,6 @@ def _sync_host_owner(hostname: str | None, owner: str | None) -> None:
 async def create_asset(
     payload: AssetCreate, operator: str = Depends(require_admin)
 ) -> dict[str, Any]:
-    """手工新建资产；主机名重复返回 409。"""
     store = _store()
     try:
         asset = await _run(store.create, payload.model_dump())
@@ -335,7 +317,6 @@ async def create_asset(
 async def update_asset(
     asset_id: str, payload: AssetUpdate, operator: str = Depends(require_admin)
 ) -> dict[str, Any]:
-    """增量更新资产属性（只提交需要修改的字段）。"""
     store = _store()
     changes = payload.model_dump(exclude_none=True)
     try:
@@ -354,7 +335,6 @@ async def update_asset(
 async def bulk_update_assets(
     payload: AssetBulkUpdate, operator: str = Depends(require_admin)
 ) -> dict[str, Any]:
-    """给选中的资产统一设置重要性 / 责任人 / 部门 / 类型 / 状态。"""
     changes = payload.model_dump(exclude={"ids"}, exclude_none=True)
     if not changes:
         raise HTTPException(status_code=400, detail="未提供任何要设置的字段")
@@ -374,7 +354,6 @@ async def delete_asset(
     ignore: bool = Query(default=True, description="是否加入永久忽略列表，避免下次采集重建"),
     operator: str = Depends(require_admin),
 ) -> dict[str, Any]:
-    """删除资产；默认把主机名加入忽略列表。"""
     removed = await _run(_store().delete, asset_id, ignore, operator)
     if not removed:
         raise HTTPException(status_code=404, detail="资产不存在")
@@ -391,7 +370,6 @@ async def bulk_delete_assets(
     ignore: bool = Query(default=True),
     operator: str = Depends(require_admin),
 ) -> dict[str, Any]:
-    """批量删除资产，默认全部加入忽略列表。"""
     if not ids:
         raise HTTPException(status_code=400, detail="未选择任何资产")
     removed = await _run(_store().delete_many, ids, ignore, operator)

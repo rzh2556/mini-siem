@@ -1,8 +1,4 @@
-"""告警静默规则接口：把「已确认无害」的重复告警移入静默栏，可随时解除。
-
-设计要点：静默不是删除。被静默的告警照常入库，只是不进默认列表、不触发通知与响应，
-因此在静默栏里仍能看到「哪些告警被忽略了、忽略了多少次」，避免形成监控盲区。
-"""
+"""告警静默规则接口：被静默的告警照常入库，但不进默认列表、不触发通知与响应，可随时解除。"""
 from __future__ import annotations
 
 import logging
@@ -24,7 +20,6 @@ router = APIRouter(prefix="/silence", tags=["告警静默"], dependencies=[Depen
 
 
 class SilenceCreate(BaseModel):
-    """新增静默规则入参。"""
 
     rule_id: str = Field(min_length=1, max_length=128, description="规则 ID，* 表示任意规则")
     src_ip: str | None = Field(default=None, max_length=64)
@@ -36,7 +31,6 @@ class SilenceCreate(BaseModel):
 
 
 class SilenceFromAlert(BaseModel):
-    """从已有告警一键生成静默规则。"""
 
     alert_id: str = Field(min_length=1, max_length=128)
     # 可选：额外限定账号，避免把同 IP 的其它账号登录也一起静默
@@ -70,7 +64,6 @@ def _parse_duration(value: str | None) -> datetime | None:
 
 
 def _visible(item: dict[str, Any], hosts: list[str] | None) -> bool:
-    """静默规则是否对当前账号可见：管理员全部；非管理员只看本主机规则与全局规则。"""
     if hosts is None:
         return True
     host = item.get("host")
@@ -78,7 +71,6 @@ def _visible(item: dict[str, Any], hosts: list[str] | None) -> bool:
 
 
 def _can_modify(item: dict[str, Any], hosts: list[str] | None) -> bool:
-    """非管理员只能解除明确挂在自己负责主机上的规则，不能解除全局/别的主机规则。"""
     if hosts is None:
         return True
     host = item.get("host")
@@ -119,7 +111,6 @@ def _expired(item: dict[str, Any], now: datetime) -> bool:
 async def list_silence(
     include_expired: bool = False, operator: str = Depends(require_api_token)
 ) -> dict[str, Any]:
-    """列出静默规则（默认不含已过期的；非管理员只看本主机与全局规则）。"""
     hosts = visible_hosts(operator)
     items = _store().list(include_expired=include_expired)
     if hosts is not None:
@@ -150,12 +141,6 @@ async def create_silence(payload: SilenceCreate, operator: str = Depends(require
 async def silence_from_alert(
     payload: SilenceFromAlert, operator: str = Depends(require_operator)
 ) -> dict[str, Any]:
-    """一键把某条告警的来源标记为静默（最常用的操作路径）。
-
-    默认同时锁定「规则 + 来源 IP」，因此同 IP 的同类告警不再提醒，
-    但其它 IP 的同类告警照常提醒。operator 只能对自己负责主机的告警一键静默，
-    且生成的静默规则会带上主机维度，只影响该主机。
-    """
     if state.storage is None:
         raise HTTPException(status_code=503, detail="存储后端尚未就绪")
     alert = await state.storage.get_doc(state.storage.alert_index, payload.alert_id)
@@ -198,7 +183,6 @@ async def silence_from_alert(
 async def _mark_existing(
     rule_id: str, src_ip: str, silence_id: str, reason: str, host: str | None = None
 ) -> None:
-    """把已存在的同类告警补上静默标记（只影响展示，不改状态）；给 host 时只标记该主机。"""
     if state.storage is None:
         return
     filters: list[dict[str, Any]] = [
@@ -223,12 +207,6 @@ async def _mark_existing(
 
 @router.delete("/{silence_id}", summary="解除静默")
 async def delete_silence(silence_id: str, operator: str = Depends(require_operator)) -> dict[str, Any]:
-    """删除静默规则，之后的同类告警恢复正常提醒。
-
-    非管理员（operator）只能解除明确挂在自己负责主机上的规则，不能解除全局规则。
-    历史告警上的 ``silenced`` 标记保留：它们确实是被静默过的，抹掉会失去审计意义；
-    但可以在告警列表用「静默」筛选查看。
-    """
     store = _store()
     record = store.get(silence_id)
     if not record:
@@ -244,11 +222,6 @@ async def delete_silence(silence_id: str, operator: str = Depends(require_operat
 async def release_silence(
     silence_id: str, operator: str = Depends(require_operator)
 ) -> dict[str, Any]:
-    """解除静默规则，并把此前被静默的告警恢复为正常告警。
-
-    与直接 DELETE 的区别：这里会把历史告警的 silenced 标记清掉，
-    适用于「误静默了、需要把那些告警重新捞回来处理」的场景。
-    """
     store = _store()
     record = store.get(silence_id)
     if not record:

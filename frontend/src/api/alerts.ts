@@ -1,4 +1,3 @@
-/** 告警 API：查询、详情、状态流转、批量处理、AI 研判、封禁处置，以及告警静默规则。 */
 import client from './client';
 import { cleanParams } from './helpers';
 import type {
@@ -14,7 +13,6 @@ import type {
   SilenceRule,
 } from './types';
 
-/** 分页查询告警列表。 */
 export async function fetchAlerts(params: AlertQuery): Promise<PageResult<Alert>> {
   const { data } = await client.get<PageResult<Alert>>('/alerts', {
     params: cleanParams(params as Record<string, unknown>),
@@ -22,13 +20,11 @@ export async function fetchAlerts(params: AlertQuery): Promise<PageResult<Alert>
   return data;
 }
 
-/** 查询单条告警详情（含原始日志样本）。 */
 export async function fetchAlertDetail(id: string): Promise<Alert> {
   const { data } = await client.get<Alert>(`/alerts/${id}`);
   return data;
 }
 
-/** 更新单条告警的状态与备注。 */
 export async function updateAlert(
   id: string,
   payload: { status?: AlertStatus; comment?: string },
@@ -37,7 +33,6 @@ export async function updateAlert(
   return data;
 }
 
-/** 批量更新告警状态，返回被更新条数。 */
 export async function bulkUpdateAlerts(
   ids: string[],
   status: AlertStatus,
@@ -52,8 +47,6 @@ export async function purgeAlerts(): Promise<{ deleted: number; analyses: number
   return data;
 }
 
-// ---------------------------------------------------------------- AI 研判
-
 /** 用 AI 分析指定的「这一条」告警；force=true 时忽略 10 分钟缓存重新分析。 */
 export async function analyzeAlert(
   alertId: string,
@@ -67,15 +60,11 @@ export async function analyzeAlert(
   return data;
 }
 
-/** 查询某条告警的历史 AI 研判（不触发新的模型调用）。 */
 export async function fetchAlertAnalysis(alertId: string): Promise<AIAnalysisHistory> {
   const { data } = await client.get<AIAnalysisHistory>(`/alerts/${alertId}/analysis`);
   return data;
 }
 
-// ---------------------------------------------------------------- 告警处置：封禁源 IP
-
-/** 查看某条告警源 IP 当前的封禁状态。 */
 export async function fetchAlertFirewall(alertId: string): Promise<AlertFirewallState> {
   const { data } = await client.get<AlertFirewallState>(`/alerts/${alertId}/firewall`);
   return data;
@@ -90,15 +79,11 @@ export async function banAlertSource(
   return data;
 }
 
-/** 解封某条告警的源 IP。 */
 export async function unbanAlertSource(alertId: string): Promise<{ message: string }> {
   const { data } = await client.delete<{ message: string }>(`/alerts/${alertId}/ban`);
   return data;
 }
 
-// ---------------------------------------------------------------- 告警静默
-
-/** 静默规则统计。 */
 export async function fetchSilenceStats(): Promise<{
   total: number;
   active: number;
@@ -109,7 +94,6 @@ export async function fetchSilenceStats(): Promise<{
   return data;
 }
 
-/** 静默规则列表。 */
 export async function fetchSilenceRules(
   includeExpired = false,
 ): Promise<{ total: number; items: SilenceRule[] }> {
@@ -130,7 +114,6 @@ export async function silenceFromAlert(payload: {
   return data;
 }
 
-/** 手动新增静默规则。 */
 export async function createSilenceRule(payload: {
   rule_id: string;
   src_ip?: string;
@@ -149,7 +132,7 @@ export async function deleteSilenceRule(id: string): Promise<{ deleted: boolean 
   return data;
 }
 
-/** 解除静默并把此前被静默的历史告警恢复正常。 */
+/** 解除静默并恢复历史告警。 */
 export async function releaseSilenceRule(
   id: string,
 ): Promise<{ deleted: boolean; restored: number }> {

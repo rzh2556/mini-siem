@@ -1,8 +1,4 @@
-/**
- * 安全报表：生成日报 / 周报 / 月报，用于总结汇报与合规证明。
- *
- * 报表数据实时从告警、资产、工单、漏洞汇总，保证与各页面口径一致。
- */
+/** 报表实时汇总告警、资产、工单与漏洞。 */
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Button,
@@ -27,14 +23,12 @@ import type { SecurityReport, Severity } from '../api/types';
 import { formatNumber, formatTime } from '../utils/format';
 import { useTheme } from '../theme';
 
-/** 报表周期 */
 const PERIODS = [
   { label: '日报', value: 'daily' },
   { label: '周报', value: 'weekly' },
   { label: '月报', value: 'monthly' },
 ];
 
-/** 渲染报表页面。 */
 export default function Reports() {
   const { chart } = useTheme();
   const [period, setPeriod] = useState('weekly');
@@ -42,13 +36,12 @@ export default function Reports() {
   const [loading, setLoading] = useState(false);
   const [exporting, setExporting] = useState(false);
 
-  /** 生成报表 */
   const load = useCallback(async () => {
     setLoading(true);
     try {
       setReport(await fetchReport(period));
     } catch {
-      // 错误提示由 axios 拦截器统一处理
+      // 错误由 axios 拦截器统一提示
     } finally {
       setLoading(false);
     }
@@ -58,7 +51,6 @@ export default function Reports() {
     load();
   }, [load]);
 
-  /** 导出 CSV */
   const handleExport = () => {
     setExporting(true);
     exportReport(period)
@@ -75,7 +67,6 @@ export default function Reports() {
       .finally(() => setExporting(false));
   };
 
-  /** 等级分布饼图 */
   const severityOption = useMemo(() => {
     const data = Object.entries(report?.severity ?? {}).map(([key, value]) => ({
       name: SEVERITY_LABELS[key as Severity] ?? key,
@@ -97,7 +88,6 @@ export default function Reports() {
     };
   }, [report, chart]);
 
-  /** TOP 排行表格列 */
   const rankColumns = (title: string) => [
     { title, dataIndex: 'key', key: 'key', ellipsis: true, render: (v: string) => v || '-' },
     { title: '次数', dataIndex: 'count', key: 'count', width: 80, align: 'right' as const },

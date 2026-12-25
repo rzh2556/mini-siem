@@ -1,8 +1,4 @@
-"""系统存储：管理员账号密码、JWT 密钥、运行参数覆盖值。
-
-与业务存储后端（SQLite/ES）无关，始终使用一个独立的小 SQLite 文件，
-保证即便业务库换成 Elasticsearch，账号体系也不受影响。
-"""
+"""系统存储：管理员账号、JWT 密钥、运行参数覆盖值（独立于业务存储）。"""
 from __future__ import annotations
 
 import hashlib
@@ -44,9 +40,7 @@ EDITABLE_SETTINGS: dict[str, type] = {
     "rules_reload_interval": int,
     "max_upload_mb": int,
     "max_upload_lines": int,
-    # 资产自动发现总开关：关闭后日志里新出现的主机名不再自动建资产
     "asset_auto_discovery": bool,
-    # 风险量化：时间衰减半衰期与各等级权重（改后只影响新产生的告警）
     "risk_half_life_hours": float,
     "risk_severity_weights": dict,
     "risk_importance_weights": dict,
@@ -146,7 +140,6 @@ CREATE INDEX IF NOT EXISTS idx_agent_commands_host ON agent_commands (hostname, 
 
 
 def hash_password(password: str) -> str:
-    """使用 PBKDF2-SHA256 对密码加盐哈希，返回可直接落库的字符串。"""
     salt = secrets.token_hex(16)
     digest = hashlib.pbkdf2_hmac(
         "sha256", password.encode("utf-8"), bytes.fromhex(salt), PBKDF2_ITERATIONS
@@ -155,7 +148,6 @@ def hash_password(password: str) -> str:
 
 
 def verify_password(password: str, stored: str) -> bool:
-    """校验明文密码与落库哈希是否匹配，格式非法时直接返回 False。"""
     try:
         algorithm, iterations_text, salt, expected = stored.split("$", 3)
         if algorithm != "pbkdf2_sha256":
@@ -173,11 +165,7 @@ _dummy_hash_cache: str | None = None
 
 
 def verify_dummy_password(password: str) -> None:
-    """对不存在的账号也执行一次等价的 PBKDF2 计算，抹平“用户是否存在”的计时差异。
-
-    否则登录接口的响应时间可以区分“用户不存在”（无 KDF）与“密码错误”（有 KDF），
-    攻击者可据此枚举管理员用户名。惰性计算并缓存，避免导入期阻塞。
-    """
+    """对不存在的账号也执行一次等价 PBKDF2 计算，抹平登录接口的计时差异，防止枚举用户名。"""
     global _dummy_hash_cache
     if _dummy_hash_cache is None:
         digest = hashlib.pbkdf2_hmac(
@@ -191,10 +179,8 @@ def verify_dummy_password(password: str) -> None:
 
 
 class SystemStore:
-    """系统库访问层：账号、键值配置的读写（线程安全的单连接）。"""
 
     def __init__(self, path: str) -> None:
-        """打开（必要时创建）系统库并初始化表结构。"""
         self.path = Path(path)
         if str(self.path.parent) not in ("", "."):
             self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -207,11 +193,7 @@ class SystemStore:
             self._conn.commit()
 
     def _migrate(self) -> None:
-        """把旧版本系统库补齐到当前表结构（只做新增列，幂等）。
-
-        之前只依赖 ``CREATE TABLE IF NOT EXISTS``，老用户升级后新增字段永远不存在，
-        直到某个功能读写它才报 ``no such column``。
-        """
+        """把旧版本系统库补齐到当前表结构（只做新增列，幂等）。"""
         columns = {
             row["name"]
             for row in self._conn.execute("PRAGMA table_info(users)").fetchall()
@@ -221,7 +203,6 @@ class SystemStore:
                 "ALTER TABLE users ADD COLUMN token_version INTEGER NOT NULL DEFAULT 0"
             )
             logger.info("系统库迁移：users 表新增 token_version 列")
-        # 多用户 & 角色（admin / operator / viewer）迁移：老库的管理员账号默认升为 admin
         for name, ddl in (
             ("role", "ALTER TABLE users ADD COLUMN role TEXT NOT NULL DEFAULT 'admin'"),
             ("display_name", "ALTER TABLE users ADD COLUMN display_name TEXT"),
@@ -232,7 +213,6 @@ class SystemStore:
             if name not in columns:
                 self._conn.execute(ddl)
                 logger.info("系统库迁移：users 表新增 %s 列", name)
-        # C/S 拆分：封禁记录按主机/Agent 维度归属（旧记录 hostname 为空，视为旧本机记录）
         ban_columns = {
             row["name"] for row in self._conn.execute("PRAGMA table_info(firewall_bans)").fetchall()
         }
@@ -244,7 +224,6 @@ class SystemStore:
             if name not in ban_columns:
                 self._conn.execute(ddl)
                 logger.info("系统库迁移：firewall_bans 表新增 %s 列", name)
-        # Agent 能力扩展：资产/端口上报、远程配置、配置版本
         agent_columns = {
             row["name"] for row in self._conn.execute("PRAGMA table_info(agents)").fetchall()
         }
@@ -256,7 +235,6 @@ class SystemStore:
             if name not in agent_columns:
                 self._conn.execute(ddl)
                 logger.info("系统库迁移：agents 表新增 %s 列", name)
-        # AI 研判：每人可配置自己的模型 API；分析记录带配置来源
         analysis_columns = {
             row["name"] for row in self._conn.execute("PRAGMA table_info(ai_analyses)").fetchall()
         }
@@ -268,20 +246,15 @@ class SystemStore:
         self._conn.commit()
 
     def close(self) -> None:
-        """关闭数据库连接。"""
         with self._lock:
             self._conn.close()
 
-    # ---------------- AI 分析结果 ----------------
 
     def store_analysis(
         self, alert_id: str, model: str, operator: str, content: str, keep: int = 5,
         config_source: str = "admin",
     ) -> dict[str, Any]:
-        """保存一次 AI 分析结果，每条告警只保留最近 ``keep`` 条历史。
-
-        config_source 记录本次用的是个人 API（personal）还是管理员 API（admin）。
-        """
+        """保存一次 AI 分析结果；config_source 记录用的是个人 API（personal）还是管理员 API（admin）。"""
         created_at = datetime.now(timezone.utc).isoformat()
         with self._lock:
             self._conn.execute(
@@ -302,7 +275,6 @@ class SystemStore:
         }
 
     def latest_analysis(self, alert_id: str) -> dict[str, Any] | None:
-        """读取某条告警最近一次的分析结果，没有则返回 None。"""
         with self._lock:
             row = self._conn.execute(
                 "SELECT created_at, model, operator, content, config_source FROM ai_analyses "
@@ -312,7 +284,6 @@ class SystemStore:
         return dict(row) if row else None
 
     def analysis_history(self, alert_id: str, limit: int = 5) -> list[dict[str, Any]]:
-        """读取某条告警的历史分析（从新到旧）。"""
         with self._lock:
             rows = self._conn.execute(
                 "SELECT created_at, model, operator, content, config_source FROM ai_analyses "
@@ -322,23 +293,20 @@ class SystemStore:
         return [dict(row) for row in rows]
 
     def purge_analyses(self, alert_id: str) -> int:
-        """删除某条告警的全部分析记录，返回删除条数。"""
         with self._lock:
             cursor = self._conn.execute("DELETE FROM ai_analyses WHERE alert_id = ?", (alert_id,))
             self._conn.commit()
         return cursor.rowcount
 
     def purge_all_analyses(self) -> int:
-        """删除全部分析记录（清空 AI 配置时一并调用），返回删除条数。"""
         with self._lock:
             cursor = self._conn.execute("DELETE FROM ai_analyses")
             self._conn.commit()
         return cursor.rowcount
 
-    # ---------------- 管理员账号 ----------------
 
     def ensure_admin(self, username: str, password: str, must_change: bool) -> bool:
-        """首次启动时创建管理员账号；账号已存在则不处理。返回是否为本次新建。"""
+        """首次启动时创建管理员账号；已存在则不处理。返回是否新建。"""
         with self._lock:
             row = self._conn.execute(
                 "SELECT username FROM users WHERE username = ?", (username,)
@@ -363,11 +331,7 @@ class SystemStore:
             return True
 
     def authenticate(self, username: str, password: str) -> dict[str, Any] | None:
-        """校验账号密码，成功返回用户信息字典，失败返回 None。
-
-        账号不存在时也执行一次等价的 PBKDF2 计算，使失败路径的耗时一致。
-        被停用（enabled=0）的账号即使密码正确也拒绝登录。
-        """
+        """校验账号密码；账号不存在时同样执行 PBKDF2，停用账号即使密码正确也拒绝。"""
         with self._lock:
             row = self._conn.execute(
                 "SELECT username, password_hash, must_change, role, display_name, enabled, email "
@@ -390,7 +354,6 @@ class SystemStore:
         }
 
     def list_users(self) -> list[dict[str, Any]]:
-        """列出全部账号（不含密码哈希），按创建时间排序。"""
         with self._lock:
             rows = self._conn.execute(
                 "SELECT username, role, display_name, enabled, must_change, created_at, email, admin_ai "
@@ -399,7 +362,6 @@ class SystemStore:
         return [dict(row) for row in rows]
 
     def get_user(self, username: str) -> dict[str, Any] | None:
-        """读取单个账号信息（不含密码哈希）。"""
         with self._lock:
             row = self._conn.execute(
                 "SELECT username, role, display_name, enabled, must_change, created_at, email, admin_ai "
@@ -419,7 +381,6 @@ class SystemStore:
         email: str | None = None,
         admin_ai: bool = False,
     ) -> dict[str, Any]:
-        """管理员创建新账号；返回账号信息。用户名重复时抛 ValueError。"""
         with self._lock:
             if self._conn.execute(
                 "SELECT 1 FROM users WHERE username = ?", (username,)
@@ -454,7 +415,6 @@ class SystemStore:
         email: str | None = None,
         admin_ai: bool | None = None,
     ) -> dict[str, Any] | None:
-        """更新账号角色 / 显示名 / 启用状态 / 邮箱 / 可使用管理员 AI；返回更新后的账号。"""
         fields: dict[str, Any] = {}
         if role is not None:
             fields["role"] = role
@@ -480,7 +440,7 @@ class SystemStore:
         return self.get_user(username)
 
     def delete_user(self, username: str) -> bool:
-        """删除账号并同时清理其主机归属绑定与个人 AI 配置；管理员账号不可删除（由调用方校验）。"""
+        """删除账号并清理其主机归属与个人 AI 配置；管理员账号不可删除。"""
         with self._lock:
             cursor = self._conn.execute("DELETE FROM users WHERE username = ?", (username,))
             self._conn.execute("DELETE FROM user_hosts WHERE username = ?", (username,))
@@ -488,10 +448,8 @@ class SystemStore:
             self._conn.commit()
         return cursor.rowcount > 0
 
-    # ---------------- 每个账号自己的 AI 配置 ----------------
 
     def get_user_ai_config(self, username: str) -> dict[str, Any]:
-        """读取某账号的个人 AI 配置（JSON 字典；无配置返回 {}）。"""
         with self._lock:
             row = self._conn.execute(
                 "SELECT config FROM user_ai_configs WHERE username = ?", (username,)
@@ -505,7 +463,6 @@ class SystemStore:
             return {}
 
     def save_user_ai_config(self, username: str, config: dict[str, Any]) -> None:
-        """保存某账号的个人 AI 配置（完整替换）。"""
         with self._lock:
             self._conn.execute(
                 "INSERT INTO user_ai_configs (username, config, updated_at) VALUES (?, ?, ?) "
@@ -515,7 +472,6 @@ class SystemStore:
             self._conn.commit()
 
     def delete_user_ai_config(self, username: str) -> None:
-        """清除某账号的个人 AI 配置。"""
         with self._lock:
             self._conn.execute("DELETE FROM user_ai_configs WHERE username = ?", (username,))
             self._conn.commit()
@@ -530,7 +486,6 @@ class SystemStore:
         return [row["hostname"] for row in rows]
 
     def set_user_hosts(self, username: str, hostnames: list[str]) -> list[str]:
-        """整体替换某账号的主机归属，返回去重并清洗后的最终列表。"""
         cleaned: list[str] = []
         for raw in hostnames or []:
             name = str(raw).strip()
@@ -547,18 +502,13 @@ class SystemStore:
         return cleaned
 
     def change_password(self, username: str, old_password: str, new_password: str) -> bool:
-        """凭旧密码修改密码，成功后清除“必须改密”标记。旧密码错误返回 False。"""
         user = self.authenticate(username, old_password)
         if not user:
             return False
         return self.set_password(username, new_password, must_change=False)
 
     def set_password(self, username: str, new_password: str, must_change: bool) -> bool:
-        """直接重置指定账号密码（供命令行重置工具使用，不校验旧密码）。
-
-        同时递增 ``token_version``，让该账号此前签发的所有 JWT 立即失效——
-        改密码的常见动机就是令牌泄露，旧令牌能继续用 12 小时等于没改。
-        """
+        """直接重置密码并递增 token_version，使该账号此前签发的 JWT 立即失效。"""
         with self._lock:
             cursor = self._conn.execute(
                 "UPDATE users SET password_hash = ?, must_change = ?, "
@@ -569,7 +519,6 @@ class SystemStore:
             return cursor.rowcount > 0
 
     def token_version(self, username: str) -> int | None:
-        """读取账号当前的令牌版本号；账号不存在返回 None。"""
         with self._lock:
             row = self._conn.execute(
                 "SELECT token_version FROM users WHERE username = ?", (username,)
@@ -577,7 +526,6 @@ class SystemStore:
         return None if row is None else int(row["token_version"])
 
     def role_of(self, username: str) -> str | None:
-        """读取账号角色（admin / operator / viewer）；账号不存在返回 None。"""
         with self._lock:
             row = self._conn.execute(
                 "SELECT role FROM users WHERE username = ?", (username,)
@@ -585,7 +533,6 @@ class SystemStore:
         return (row["role"] or "operator") if row else None
 
     def is_enabled(self, username: str) -> bool:
-        """账号是否存在且处于启用状态。"""
         with self._lock:
             row = self._conn.execute(
                 "SELECT enabled FROM users WHERE username = ?", (username,)
@@ -593,17 +540,14 @@ class SystemStore:
         return bool(row and row["enabled"])
 
     def must_change_password(self, username: str) -> bool:
-        """是否仍处于"首次登录必须改密"状态；账号不存在按 False 处理。"""
         with self._lock:
             row = self._conn.execute(
                 "SELECT must_change FROM users WHERE username = ?", (username,)
             ).fetchone()
         return bool(row["must_change"]) if row else False
 
-    # ---------------- JWT 密钥 ----------------
 
     def get_jwt_secret(self) -> str:
-        """读取 JWT 签名密钥；不存在则随机生成一个并持久化。"""
         secret = self.get_value("jwt_secret")
         if isinstance(secret, str) and secret:
             return secret
@@ -611,15 +555,9 @@ class SystemStore:
         self.set_value("jwt_secret", secret)
         return secret
 
-    # ---------------- 登录令牌 ----------------
 
     def issue_token(self, username: str) -> tuple[str, datetime]:
-        """为登录成功的管理员签发 JWT，返回 (令牌, 过期时间)。
-
-        令牌里带 ``ver``（账号的令牌版本）与 ``mc``（是否仍需强制改密）：
-        - ``ver`` 用于改密后使旧令牌立即失效；
-        - ``mc`` 让服务端也能强制"首次登录必须改密"，而不只是前端弹窗（前端跳过即可绕过）。
-        """
+        """签发 JWT，返回 (令牌, 过期时间)；ver 用于改密后使旧令牌失效，mc 让服务端强制首次登录改密。"""
         secret = settings.jwt_secret or self.get_jwt_secret()
         expires_at = datetime.now(timezone.utc) + timedelta(hours=settings.token_expire_hours)
         payload = {
@@ -633,7 +571,6 @@ class SystemStore:
         return jwt.encode(payload, secret, algorithm="HS256"), expires_at
 
     def decode_token(self, token: str) -> dict[str, Any] | None:
-        """校验签名与有效期，返回完整 claim；失败返回 None。"""
         try:
             secret = settings.jwt_secret or self.get_jwt_secret()
             return jwt.decode(token, secret, algorithms=["HS256"])
@@ -641,28 +578,23 @@ class SystemStore:
             return None
 
     def verify_token(self, token: str) -> str | None:
-        """校验 JWT 并返回用户名；过期/伪造/密码已变更的令牌都返回 None。"""
         payload = self.decode_token(token)
         if not payload:
             return None
         username = payload.get("sub")
         if not isinstance(username, str):
             return None
-        # 令牌版本必须与账号当前版本一致：改过密码的旧令牌直接失效
         current = self.token_version(username)
         if current is None:
             return None
         if int(payload.get("ver", 0)) != current:
             return None
-        # 被停用的账号立即失去所有已签发令牌
         if not self.is_enabled(username):
             return None
         return username
 
-    # ---------------- 键值配置 ----------------
 
     def get_value(self, key: str, default: Any = None) -> Any:
-        """读取一个 JSON 编码的配置值，缺失时返回默认值。"""
         with self._lock:
             row = self._conn.execute("SELECT value FROM kv WHERE key = ?", (key,)).fetchone()
         if not row:
@@ -673,7 +605,6 @@ class SystemStore:
             return default
 
     def set_value(self, key: str, value: Any) -> None:
-        """写入一个 JSON 编码的配置值。"""
         with self._lock:
             self._conn.execute(
                 "INSERT INTO kv (key, value) VALUES (?, ?) "
@@ -682,10 +613,8 @@ class SystemStore:
             )
             self._conn.commit()
 
-    # ---------------- 每台主机自己的防火墙实现（由该主机负责人配置） ----------------
 
     def get_host_firewall_provider(self, hostname: str) -> str | None:
-        """读取某主机负责人配置的防火墙实现；未配置返回 None（回落到全局默认）。"""
         host = str(hostname or "").strip()
         if not host:
             return None
@@ -696,7 +625,6 @@ class SystemStore:
         return str(row["provider"]) if row and row["provider"] else None
 
     def host_firewall_providers(self) -> dict[str, str]:
-        """返回 hostname -> 负责人配置的防火墙实现 的映射。"""
         with self._lock:
             rows = self._conn.execute(
                 "SELECT hostname, provider FROM host_firewall_settings"
@@ -704,11 +632,7 @@ class SystemStore:
         return {row["hostname"]: row["provider"] for row in rows if row["provider"]}
 
     def set_host_firewall_provider(self, hostname: str, provider: str, updated_by: str | None = None) -> str:
-        """保存某主机负责人选择的防火墙实现（auto 表示由该主机 Agent 自选）。
-
-        这里的“防火墙实现偏好”按主机维度保存：负责人只能为自己负责的主机设置，
-        目录下发指令时优先使用主机偏好，其次才是管理员配置的全局默认。
-        """
+        """保存主机负责人选择的防火墙实现（auto 表示由 Agent 自选）；优先于全局默认。"""
         host = str(hostname or "").strip()
         if not host:
             raise ValueError("主机名不能为空")
@@ -722,7 +646,6 @@ class SystemStore:
             self._conn.commit()
         return provider
 
-    # ---------------- 防火墙封禁记录（按主机/Agent 维度） ----------------
 
     def upsert_firewall_ban(
         self,
@@ -739,7 +662,6 @@ class SystemStore:
         dry_run: bool,
         expires_at: str | None,
     ) -> dict[str, Any]:
-        """记录一次封禁；同主机同 IP 已有生效记录时改为续期，避免一次攻击刷出多条。"""
         now = datetime.now(timezone.utc).isoformat()
         with self._lock:
             row = self._conn.execute(
@@ -799,7 +721,6 @@ class SystemStore:
             }
 
     def active_firewall_bans(self, hostname: str | None = None) -> list[dict[str, Any]]:
-        """返回当前生效的封禁（未解封且未过期），可按主机过滤。"""
         now = datetime.now(timezone.utc).isoformat()
         with self._lock:
             if hostname:
@@ -819,7 +740,6 @@ class SystemStore:
     def firewall_ban_history(
         self, limit: int = 100, hostname: str | None = None
     ) -> list[dict[str, Any]]:
-        """返回最近的封禁记录（含已解封/已过期），可按主机过滤。"""
         limit = max(1, int(limit))
         with self._lock:
             if hostname:
@@ -834,7 +754,6 @@ class SystemStore:
         return [dict(row) for row in rows]
 
     def due_firewall_bans(self) -> list[dict[str, Any]]:
-        """返回已到期但还没解封的记录。"""
         now = datetime.now(timezone.utc).isoformat()
         with self._lock:
             rows = self._conn.execute(
@@ -845,7 +764,6 @@ class SystemStore:
         return [dict(row) for row in rows]
 
     def close_firewall_ban(self, ip: str, reason: str, hostname: str | None = None) -> int:
-        """把某主机某个 IP 的生效封禁标记为已解封；未指定主机时关闭该 IP 的全部生效记录。"""
         now = datetime.now(timezone.utc).isoformat()
         with self._lock:
             if hostname is not None:
@@ -864,7 +782,6 @@ class SystemStore:
             return cursor.rowcount
 
     def count_firewall_bans(self, operator: str | None = None) -> int:
-        """统计封禁记录总条数（可只统计自动封禁，用于限流）。"""
         with self._lock:
             if operator is None:
                 row = self._conn.execute("SELECT COUNT(*) AS c FROM firewall_bans").fetchone()
@@ -874,7 +791,6 @@ class SystemStore:
                 ).fetchone()
         return int(row["c"]) if row else 0
 
-    # ---------------- Agent 注册表与指令队列 ----------------
 
     def register_agent(
         self,
@@ -889,7 +805,6 @@ class SystemStore:
         ip: str = "",
         assets: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        """登记或刷新一台 Agent 的心跳信息（按 agent_id 幂等 upsert）。"""
         now = datetime.now(timezone.utc).isoformat()
         with self._lock:
             row = self._conn.execute(
@@ -939,7 +854,6 @@ class SystemStore:
         return item
 
     def set_agent_config(self, agent_id: str, config: dict[str, Any]) -> dict[str, Any]:
-        """设置某 Agent 的远程配置（采集源启停/间隔等），递增配置版本号。"""
         with self._lock:
             row = self._conn.execute(
                 "SELECT config_version FROM agents WHERE agent_id = ?", (agent_id,)
@@ -955,7 +869,6 @@ class SystemStore:
         return self.get_agent(agent_id) or {}
 
     def clear_agent_config(self, agent_id: str) -> dict[str, Any]:
-        """清空远程配置（Agent 回到本地 config.yml）。"""
         with self._lock:
             row = self._conn.execute(
                 "SELECT config_version FROM agents WHERE agent_id = ?", (agent_id,)
@@ -971,7 +884,6 @@ class SystemStore:
         return self.get_agent(agent_id) or {}
 
     def get_agent(self, agent_id: str) -> dict[str, Any] | None:
-        """读取单个 Agent 记录。"""
         with self._lock:
             row = self._conn.execute(
                 "SELECT * FROM agents WHERE agent_id = ?", (agent_id,)
@@ -979,13 +891,11 @@ class SystemStore:
         return self._agent_view(row) if row else None
 
     def list_agents(self) -> list[dict[str, Any]]:
-        """列出全部 Agent（按最近心跳倒序）。"""
         with self._lock:
             rows = self._conn.execute("SELECT * FROM agents ORDER BY last_seen DESC").fetchall()
         return [self._agent_view(row) for row in rows]
 
     def agent_for_host(self, hostname: str) -> dict[str, Any] | None:
-        """按主机名找最近心跳的 Agent（一台主机只应有一个 Agent）。"""
         with self._lock:
             row = self._conn.execute(
                 "SELECT * FROM agents WHERE hostname = ? ORDER BY last_seen DESC LIMIT 1",
@@ -1015,7 +925,6 @@ class SystemStore:
         params: dict[str, Any] | None = None,
         issued_by: str | None = None,
     ) -> dict[str, Any]:
-        """创建一条待执行指令，返回指令记录。"""
         cmd_id = secrets.token_hex(12)
         now = datetime.now(timezone.utc).isoformat()
         with self._lock:
@@ -1037,7 +946,6 @@ class SystemStore:
         return self.get_agent_command(cmd_id) or {}
 
     def get_agent_command(self, cmd_id: str) -> dict[str, Any] | None:
-        """读取单条指令。"""
         with self._lock:
             row = self._conn.execute(
                 "SELECT * FROM agent_commands WHERE id = ?", (cmd_id,)
@@ -1045,7 +953,6 @@ class SystemStore:
         return self._command_view(row) if row else None
 
     def pending_agent_commands(self, agent_id: str, limit: int = 20) -> list[dict[str, Any]]:
-        """取出该 Agent 所有待执行指令并标记为 delivered。"""
         now = datetime.now(timezone.utc).isoformat()
         with self._lock:
             rows = self._conn.execute(
@@ -1070,7 +977,6 @@ class SystemStore:
     def finish_agent_command(
         self, cmd_id: str, agent_id: str, status: str, result: dict[str, Any]
     ) -> dict[str, Any] | None:
-        """Agent 回报执行结果：把指令置为终态并写入 result。"""
         if status not in ("done", "failed"):
             status = "failed"
         now = datetime.now(timezone.utc).isoformat()
@@ -1090,7 +996,6 @@ class SystemStore:
     def list_agent_commands(
         self, hostname: str | None = None, limit: int = 100, include_result: bool = True
     ) -> list[dict[str, Any]]:
-        """列出最近指令记录（可按主机过滤）。"""
         limit = max(1, int(limit))
         with self._lock:
             if hostname:
@@ -1105,15 +1010,9 @@ class SystemStore:
                 ).fetchall()
         return [self._command_view(row) for row in rows]
 
-    # ---------------- 资产责任人 ↔ 用户绑定 ----------------
 
     def set_host_owner(self, hostname: str, owner: str | None) -> str | None:
-        """把某主机的责任人同步到「用户-主机」归属表。
-
-        `owner` 若是系统账号的用户名，则该主机的账号绑定会切换到该账号名下（旧绑定被替换）；
-        若是普通文本（非系统账号）或为空，则保持现有的手工分配不变（不清空）。
-        返回实际绑定的用户名（未绑定返回 None）。
-        """
+        """把主机责任人同步到用户-主机归属表；普通文本或空值则保持现有手工分配不变。"""
         host = str(hostname or "").strip()
         if not host:
             return None
@@ -1138,7 +1037,6 @@ class SystemStore:
         return bound
 
     def host_owners(self) -> dict[str, str]:
-        """返回 hostname -> 绑定用户名 的映射（user_hosts 反查）。"""
         with self._lock:
             rows = self._conn.execute(
                 "SELECT hostname, username FROM user_hosts ORDER BY hostname"
@@ -1146,7 +1044,6 @@ class SystemStore:
         return {row["hostname"]: row["username"] for row in rows}
 
     def email_for_host(self, hostname: str) -> list[str]:
-        """返回某主机负责账号（启用且配置了邮箱）的邮箱列表（用于按主机路由告警邮件）。"""
         name = str(hostname or "").strip()
         if not name:
             return []
@@ -1159,7 +1056,6 @@ class SystemStore:
         return [str(row["email"]).strip() for row in rows if str(row["email"] or "").strip()]
 
     def get_settings_overrides(self) -> dict[str, Any]:
-        """读取全部受管理的运行参数覆盖值（自动忽略白名单之外的脏数据）。"""
         with self._lock:
             rows = self._conn.execute("SELECT key, value FROM kv").fetchall()
         result: dict[str, Any] = {}

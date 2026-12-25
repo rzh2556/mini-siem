@@ -1,4 +1,3 @@
-"""威胁情报管理。"""
 from app.intel.store import (
     IOC_TYPES,
     THREAT_TYPES,

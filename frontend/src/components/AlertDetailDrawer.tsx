@@ -1,4 +1,3 @@
-/** 告警详情抽屉：展示告警全部字段、原始日志样本与地理位置，并支持状态流转与 AI 研判。 */
 import { useCallback, useEffect, useState } from 'react';
 import {
   Alert as AlertBanner,
@@ -43,21 +42,18 @@ import { IOC_TYPE_LABELS, THREAT_LABELS } from '../api/constants';
 import SeverityTag from './SeverityTag';
 import { usePermissions } from './RequireAuth';
 
-/** 告警状态 -> 中文文案 */
 export const STATUS_LABELS: Record<AlertStatus, string> = {
   open: '未处理',
   acknowledged: '已处理',
   closed: '已关闭',
 };
 
-/** 告警状态 -> 标签颜色 */
 export const STATUS_COLORS: Record<AlertStatus, string> = {
   open: 'red',
   acknowledged: 'gold',
   closed: 'default',
 };
 
-/** 工单状态中文（仅用于告警详情里的只读展示） */
 const TICKET_STATUS_TEXT: Record<string, string> = {
   open: '待处理',
   in_progress: '处理中',
@@ -75,21 +71,14 @@ const BAN_DURATION_OPTIONS = [
   { value: 604800, label: '7 天' },
 ];
 
-/** 抽屉属性 */
 interface AlertDetailDrawerProps {
-  /** 是否可见 */
   open: boolean;
-  /** 当前展示的告警 */
   alert: Alert | null;
-  /** 详情加载中 */
   loading?: boolean;
-  /** 关闭回调 */
   onClose: () => void;
-  /** 状态更新成功后的回调（用于刷新列表） */
   onUpdated: () => void;
 }
 
-/** 渲染告警详情抽屉。 */
 export default function AlertDetailDrawer({
   open,
   alert,
@@ -99,27 +88,22 @@ export default function AlertDetailDrawer({
 }: AlertDetailDrawerProps) {
   const { readOnly, isAdmin } = usePermissions();
   const [submitting, setSubmitting] = useState(false);
-  // ---- 创建工单时指定分配人（仅管理员可指定；普通账号默认分配负责人）----
+  // 仅管理员可指定分配人，普通账号默认分配负责人
   const [userOptions, setUserOptions] = useState<UserOption[]>([]);
   const [ticketAssignee, setTicketAssignee] = useState<string | undefined>(undefined);
-  // ---- AI 研判 ----
   const [analysis, setAnalysis] = useState<AIAnalysisResult | null>(null);
   const [analysisLoading, setAnalysisLoading] = useState(false);
   const [analysisError, setAnalysisError] = useState<string | null>(null);
-  // ---- 源 IP 封禁 ----
   const [firewallState, setFirewallState] = useState<AlertFirewallState | null>(null);
   const [banLoading, setBanLoading] = useState(false);
   const [banSeconds, setBanSeconds] = useState(3600);
-  // ---- 关联工单 ----
   const [ticket, setTicket] = useState<Ticket | null>(null);
   const [ticketLoading, setTicketLoading] = useState(false);
   const [ticketCreating, setTicketCreating] = useState(false);
-  // ---- 主机关联漏洞 ----
   const [vulns, setVulns] = useState<Vulnerability[]>([]);
   const [vulnTotal, setVulnTotal] = useState(0);
   const [vulnLoading, setVulnLoading] = useState(false);
 
-  /** 打开抽屉时按 host 查该主机在漏洞库里的记录 */
   useEffect(() => {
     if (!open || !alert?.host) {
       setVulns([]);
@@ -146,7 +130,6 @@ export default function AlertDetailDrawer({
     };
   }, [open, alert?.host]);
 
-  /** 打开抽屉时查该告警是否已有关联的未关闭工单 */
   useEffect(() => {
     if (!open || !alert?.id) {
       setTicket(null);
@@ -171,7 +154,6 @@ export default function AlertDetailDrawer({
     };
   }, [open, alert?.id]);
 
-  /** 管理员打开告警详情时加载可选分配人 */
   useEffect(() => {
     if (!open || !isAdmin) {
       return;
@@ -189,7 +171,7 @@ export default function AlertDetailDrawer({
     };
   }, [open, isAdmin]);
 
-  /** 从当前告警创建工单（后端会按 alert_id 自动补齐上下文） */
+  // 后端会按 alert_id 自动补齐工单上下文
   const handleCreateTicket = async () => {
     if (!alert?.id) {
       return;
@@ -219,7 +201,6 @@ export default function AlertDetailDrawer({
     }
   };
 
-  /** 打开抽屉时读取该告警源 IP 的封禁状态 */
   useEffect(() => {
     if (!open || !alert?.id || !alert.src_ip) {
       setFirewallState(null);
@@ -238,7 +219,6 @@ export default function AlertDetailDrawer({
     };
   }, [open, alert?.id, alert?.src_ip]);
 
-  /** 一键封禁源 IP */
   const handleBan = async () => {
     if (!alert?.id) {
       return;
@@ -258,7 +238,6 @@ export default function AlertDetailDrawer({
     }
   };
 
-  /** 解封源 IP */
   const handleUnban = async () => {
     if (!alert?.id) {
       return;
@@ -278,7 +257,7 @@ export default function AlertDetailDrawer({
     }
   };
 
-  /** 打开抽屉（或切换告警）时读取已有研判结果，不触发新的模型调用 */
+  // 只读已有的研判结果，不触发新的模型调用
   useEffect(() => {
     if (!open || !alert?.id) {
       setAnalysis(null);
@@ -300,7 +279,6 @@ export default function AlertDetailDrawer({
     };
   }, [open, alert?.id]);
 
-  /** 请求 AI 分析当前这一条告警 */
   const runAnalysis = useCallback(
     async (force: boolean) => {
       if (!alert?.id) {
@@ -322,7 +300,6 @@ export default function AlertDetailDrawer({
     [alert?.id],
   );
 
-  /** 变更告警状态并提示结果 */
   const changeStatus = (status: AlertStatus, comment?: string) => {
     if (!alert?.id) {
       return;
@@ -337,7 +314,6 @@ export default function AlertDetailDrawer({
       .finally(() => setSubmitting(false));
   };
 
-  /** 渲染状态操作按钮 */
   const renderActions = () => {
     if (!alert || readOnly) {
       return null;

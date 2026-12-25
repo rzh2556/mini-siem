@@ -15,7 +15,6 @@ router = APIRouter(prefix="/kb", tags=["知识库"], dependencies=[Depends(requi
 
 
 def _store():
-    """取运营台账库。"""
     if state.ops is None:
         raise HTTPException(status_code=503, detail="知识库尚未就绪")
     return state.ops
@@ -28,7 +27,6 @@ async def list_articles(
     category: str | None = None,
     keyword: str | None = None,
 ) -> dict[str, Any]:
-    """分页查询知识条目（列表只返回摘要，正文需查详情）。"""
     total, items, categories = await asyncio.to_thread(
         _store().list_articles, page=page, size=parse_page(size), category=category, keyword=keyword
     )
@@ -48,7 +46,6 @@ async def get_article(article_id: int) -> dict[str, Any]:
 async def create_article(
     payload: KbArticleCreate, operator: str = Depends(require_admin)
 ) -> dict[str, Any]:
-    """新增一条知识（处置经验、分析方法、规则说明等）。"""
     try:
         return await asyncio.to_thread(_store().add_article, payload.model_dump(), operator)
     except OpsError as exc:
@@ -59,7 +56,6 @@ async def create_article(
 async def update_article(
     article_id: int, payload: KbArticleCreate, _: str = Depends(require_admin)
 ) -> dict[str, Any]:
-    """整体更新知识条目。"""
     try:
         return await asyncio.to_thread(_store().update_article, article_id, payload.model_dump())
     except OpsError as exc:
@@ -68,7 +64,6 @@ async def update_article(
 
 @router.delete("/{article_id}", summary="删除知识条目")
 async def delete_article(article_id: int, _: str = Depends(require_admin)) -> dict[str, Any]:
-    """删除一条知识。"""
     if not await asyncio.to_thread(_store().delete_article, article_id):
         raise HTTPException(status_code=404, detail="知识条目不存在")
     return {"deleted": True}

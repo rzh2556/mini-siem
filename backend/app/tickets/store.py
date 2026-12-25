@@ -1,9 +1,4 @@
-"""工单协同处置：告警转工单、流转、SLA 与处置记录。
-
-工单是「响应」环的载体：告警只说明发生了什么，工单才回答「谁在处理、处理到哪一步」。
-状态机：open（待处理）→ in_progress（处理中）→ review（待复核）→ closed（已关闭），
-任意非关闭状态都可以再次进入 in_progress，关闭后不可回退（需要重新开单）。
-"""
+"""工单协同处置：告警转工单、流转、SLA 与处置记录；关闭后不可回退。"""
 from __future__ import annotations
 
 import logging
@@ -14,7 +9,6 @@ from typing import Any
 
 logger = logging.getLogger(__name__)
 
-# 工单状态与允许的迁移目标
 TICKET_STATUSES = ("open", "in_progress", "review", "closed")
 ALLOWED_TRANSITIONS: dict[str, tuple[str, ...]] = {
     "open": ("in_progress", "review", "closed"),
@@ -23,11 +17,9 @@ ALLOWED_TRANSITIONS: dict[str, tuple[str, ...]] = {
     "closed": (),  # 已关闭不可回退
 }
 
-# 优先级 -> SLA 时长（小时）；0 表示不设时限
 SLA_HOURS: dict[str, int] = {"critical": 4, "high": 8, "medium": 24, "low": 72}
 PRIORITIES = ("critical", "high", "medium", "low")
 
-# 可由告警风险等级自动推出的优先级
 PRIORITY_BY_RISK: dict[str, str] = {
     "critical": "critical",
     "high": "high",
@@ -37,7 +29,6 @@ PRIORITY_BY_RISK: dict[str, str] = {
 
 
 def now_iso() -> str:
-    """统一的 ISO8601 UTC 时间字符串。"""
     return datetime.now(timezone.utc).isoformat()
 
 
@@ -46,18 +37,12 @@ class TicketError(ValueError):
 
 
 class TicketStore:
-    """工单库访问层。
-
-    与资产库共用同一个 ``ops.db`` 文件与同一个连接（由 ``AssetStore`` 提供），
-    这样建表、WAL、加锁策略只有一份来源；本类只负责工单业务逻辑。
-    """
+    """工单库访问层（复用 AssetStore 提供的 ops.db 连接与锁）。"""
 
     def __init__(self, conn: sqlite3.Connection, lock: threading.RLock) -> None:
-        """复用外部传入的连接与锁。"""
         self._conn = conn
         self._lock = lock
 
-    # ---------------- 创建 ----------------
 
     def create(
         self,
@@ -72,7 +57,6 @@ class TicketStore:
         assignee: str | None = None,
         creator: str | None = None,
     ) -> dict[str, Any]:
-        """新建工单；未指定优先级时按风险分/等级推断，并自动计算 SLA 期限。"""
         title = (title or "").strip()
         if not title:
             raise TicketError("工单标题不能为空")
@@ -85,7 +69,6 @@ class TicketStore:
             (datetime.now(timezone.utc) + timedelta(hours=hours)).isoformat() if hours else None
         )
         with self._lock:
-            # 同一告警只允许有一张未关闭的工单，避免重复开单
             if alert_id:
                 existing = self._conn.execute(
                     "SELECT id FROM tickets WHERE alert_id = ? AND status != 'closed'",
@@ -120,10 +103,8 @@ class TicketStore:
         logger.info("新建工单 #%s：%s（优先级 %s）", ticket_id, title, priority)
         return self.get(ticket_id)  # type: ignore[return-value]
 
-    # ---------------- 查询 ----------------
 
     def get(self, ticket_id: int) -> dict[str, Any] | None:
-        """按 ID 读取工单（含处置记录）。"""
         with self._lock:
             row = self._conn.execute(
                 "SELECT * FROM tickets WHERE id = ?", (ticket_id,)
@@ -151,10 +132,7 @@ class TicketStore:
         overdue_only: bool = False,
         hostnames: list[str] | None = None,
     ) -> tuple[int, list[dict[str, Any]]]:
-        """分页查询工单（按创建时间倒序）。
-
-        ``hostnames`` 为可见范围（None 表示不限）；传入空列表表示无可见工单。
-        """
+        """分页查询工单；hostnames 为可见范围（None 不限，空列表表示无可见工单）。"""
         clauses: list[str] = []
         params: list[Any] = []
         for column, value in (("status", status), ("assignee", assignee), ("priority", priority)):
@@ -166,7 +144,6 @@ class TicketStore:
             clauses.append("(title LIKE ? OR IFNULL(description, '') LIKE ? OR IFNULL(host, '') LIKE ?)")
             params.extend([pattern] * 3)
         if overdue_only:
-            # 已超期：有 SLA 期限、已过期、且仍未关闭
             clauses.append("sla_deadline IS NOT NULL AND sla_deadline < ? AND status != 'closed'")
             params.append(now_iso())
         if hostnames is not None:
@@ -199,7 +176,6 @@ class TicketStore:
         return total, items
 
     def stats(self, hostnames: list[str] | None = None) -> dict[str, Any]:
-        """工单统计：各状态数量、超期数、按处理人分布；hostnames 非 None 时只统计这些主机。"""
         scope_sql = ""
         scope_params: list[Any] = []
         if hostnames is not None:
@@ -244,7 +220,6 @@ class TicketStore:
         }
 
     def find_by_alert(self, alert_id: str) -> dict[str, Any] | None:
-        """按告警 ID 找未关闭的工单。"""
         with self._lock:
             row = self._conn.execute(
                 "SELECT id FROM tickets WHERE alert_id = ? AND status != 'closed' "
@@ -253,7 +228,6 @@ class TicketStore:
             ).fetchone()
         return self.get(int(row["id"])) if row else None
 
-    # ---------------- 流转 ----------------
 
     def update(
         self,
@@ -265,7 +239,6 @@ class TicketStore:
         comment: str | None = None,
         operator: str | None = None,
     ) -> dict[str, Any]:
-        """更新工单：状态流转校验 + 处置记录留痕。"""
         current = self.get(ticket_id)
         if not current:
             raise TicketError("工单不存在")
@@ -318,7 +291,6 @@ class TicketStore:
         return self.get(ticket_id)  # type: ignore[return-value]
 
     def add_comment(self, ticket_id: int, content: str, author: str | None = None) -> dict[str, Any]:
-        """追加一条处置记录。"""
         if not self.get(ticket_id):
             raise TicketError("工单不存在")
         if not (content or "").strip():
@@ -329,7 +301,6 @@ class TicketStore:
         return self.get(ticket_id)  # type: ignore[return-value]
 
     def _add_comment_sync(self, ticket_id: int, author: str | None, action: str, content: str) -> None:
-        """内部：写处置记录（调用方持锁）。"""
         self._conn.execute(
             "INSERT INTO ticket_comments (ticket_id, author, action, content, created_at) "
             "VALUES (?,?,?,?,?)",
@@ -337,7 +308,6 @@ class TicketStore:
         )
 
     def delete(self, ticket_id: int) -> bool:
-        """删除工单及其处置记录。"""
         with self._lock:
             cursor = self._conn.execute("DELETE FROM tickets WHERE id = ?", (ticket_id,))
             self._conn.execute("DELETE FROM ticket_comments WHERE ticket_id = ?", (ticket_id,))
@@ -346,7 +316,6 @@ class TicketStore:
 
 
 def _infer_priority(severity: str | None, risk_score: float) -> str:
-    """按风险分优先、其次按等级推断优先级。"""
     if risk_score >= 40:
         return "critical"
     if risk_score >= 20:
@@ -357,7 +326,6 @@ def _infer_priority(severity: str | None, risk_score: float) -> str:
 
 
 def _is_overdue(ticket: dict[str, Any]) -> bool:
-    """判断工单是否已超过 SLA 期限。"""
     deadline = ticket.get("sla_deadline")
     if not deadline or ticket.get("status") == "closed":
         return False

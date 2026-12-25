@@ -1,8 +1,4 @@
-/**
- * 威胁情报管理：维护 IOC 库并查看命中情况。
- *
- * IOC 会参与日志匹配：命中的事件带 ``threat_intel`` 标签，并按威胁类型给告警风险分加权。
- */
+/** IOC 命中时给事件加 `threat_intel` 标签，并按威胁类型给告警风险分加权。 */
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Alert,
@@ -39,7 +35,6 @@ import SeverityTag from '../components/SeverityTag';
 import { usePermissions } from '../components/RequireAuth';
 import { formatNumber, formatTime } from '../utils/format';
 
-/** 渲染威胁情报页面。 */
 export default function Intel() {
   const { isAdmin } = usePermissions();
   const [items, setItems] = useState<Ioc[]>([]);
@@ -56,7 +51,6 @@ export default function Intel() {
   const [importText, setImportText] = useState('');
   const [form] = Form.useForm();
 
-  /** 加载列表与统计 */
   const load = useCallback(async () => {
     setLoading(true);
     try {
@@ -74,7 +68,7 @@ export default function Intel() {
       setTotal(list.total);
       setStats(stat);
     } catch {
-      // 错误提示由 axios 拦截器统一处理
+      // 错误由 axios 拦截器统一提示
     } finally {
       setLoading(false);
     }
@@ -84,7 +78,6 @@ export default function Intel() {
     load();
   }, [load]);
 
-  /** 新增单条 IOC */
   const handleCreate = async () => {
     const values = await form.validateFields();
     createIoc(values)
@@ -112,7 +105,7 @@ export default function Intel() {
       if (parts.length >= 2) {
         return { ioc_type: parts[0], value: parts[1], threat: parts[2] || 'unknown' };
       }
-      // 单列时按内容猜类型：含 http 视为 URL，含点且没有斜杠视为域名/IP
+      // 单列只有值：http 或带斜杠视为 URL，其余按 IP 处理
       const value = parts[0];
       const ioc_type = value.startsWith('http') ? 'url' : value.includes('/') ? 'url' : 'ip';
       return { ioc_type, value, threat: 'unknown' };
@@ -129,7 +122,6 @@ export default function Intel() {
       .catch(() => undefined);
   };
 
-  /** 表格列 */
   const columns: ColumnsType<Ioc> = useMemo(
     () => [
       {

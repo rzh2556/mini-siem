@@ -1,13 +1,4 @@
-/**
- * 外观与配色面板：左侧导航之外的「换肤」入口。
- *
- * 三类可调项：
- * 1. 预设配色（5 套，含一套浅色）；
- * 2. 自定义主色（预设色板 + 任意取色），强调色会按色环自动推导；
- * 3. 背景纹理（极光光斑 / 网格 / 纯净）。
- *
- * 设置保存在 localStorage，只影响当前浏览器。
- */
+/** 外观设置只保存在当前浏览器的 localStorage。 */
 import { useCallback } from 'react';
 import { Button, ColorPicker, Drawer, Segmented, Tooltip, Typography } from 'antd';
 import {
@@ -20,24 +11,21 @@ import { ACCENT_SWATCHES, PALETTE_SEEDS } from '../theme';
 import type { TextureMode } from '../theme';
 import { useTheme } from '../theme';
 
-/** 面板属性 */
 interface ThemeStudioProps {
   open: boolean;
   onClose: () => void;
 }
 
-/** 纹理选项 */
 const TEXTURE_OPTIONS: Array<{ label: string; value: TextureMode }> = [
   { label: '极光', value: 'aurora' },
   { label: '网格', value: 'grid' },
   { label: '纯净', value: 'plain' },
 ];
 
-/** 渲染配色面板。 */
 export default function ThemeStudio({ open, onClose }: ThemeStudioProps) {
   const { palette, settings, setPreset, setAccent, setTexture, reset } = useTheme();
 
-  /** 处理 ColorPicker 变更：清空时回退到预设主色 */
+  // 清空时回退到预设主色
   const handlePickColor = useCallback(
     (value: { toHexString: () => string } | string | null) => {
       if (!value) {

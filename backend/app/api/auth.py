@@ -20,7 +20,6 @@ router = APIRouter(prefix="/auth", tags=["认证"])
 MIN_PASSWORD_LENGTH = 8
 MAX_PASSWORD_LENGTH = 128
 
-# ---- 登录失败限流 ----
 # 没有限流时，任何人都可以对 admin 账号做无限次口令爆破（每次代价仅一次 PBKDF2）。
 LOGIN_WINDOW_SECONDS = 300
 LOGIN_MAX_FAILURES_PER_USER = 5
@@ -61,7 +60,6 @@ def _clear_failures(*buckets: str) -> None:
 
 
 def _validate_new_password(password: str) -> None:
-    """校验新密码复杂度：长度 8~128，且不能包含空白字符。"""
     if not password or len(password) < MIN_PASSWORD_LENGTH:
         raise HTTPException(status_code=400, detail=f"新密码至少 {MIN_PASSWORD_LENGTH} 位")
     if len(password) > MAX_PASSWORD_LENGTH:
@@ -72,7 +70,6 @@ def _validate_new_password(password: str) -> None:
 
 @router.post("/login", response_model=LoginResponse, summary="管理员登录")
 async def login(payload: LoginRequest, request: Request) -> LoginResponse:
-    """校验账号密码并签发 JWT（带失败限流）。"""
     if state.system is None:
         raise HTTPException(status_code=503, detail="系统尚未初始化完成")
 
@@ -114,7 +111,6 @@ async def login(payload: LoginRequest, request: Request) -> LoginResponse:
 
 @router.get("/me", summary="当前登录用户")
 async def me(username: str = Depends(require_login)) -> dict[str, object]:
-    """返回当前登录用户名、角色与可见范围（前端用于校验令牌与菜单控制）。"""
     assert state.system is not None
     from app.api.scope import visible_hosts
 
@@ -125,9 +121,7 @@ async def me(username: str = Depends(require_login)) -> dict[str, object]:
         "must_change_password": state.system.must_change_password(username),
         "role": role,
         "display_name": row.get("display_name"),
-        # 是否被管理员授权可使用管理员配置的 AI API（管理员始终可用）
         "can_use_admin_ai": bool(role == "admin" or row.get("admin_ai")),
-        # 管理员返回 None（不限主机）；受限账号返回其负责的主机列表
         "hosts": visible_hosts(username),
     }
 
@@ -136,11 +130,6 @@ async def me(username: str = Depends(require_login)) -> dict[str, object]:
 async def change_password(
     payload: ChangePasswordRequest, username: str = Depends(require_login)
 ) -> dict[str, object]:
-    """凭旧密码设置新密码，返回新的登录令牌。
-
-    改密会递增账号的令牌版本，此前签发的 JWT 全部立即失效（改密的常见动机正是令牌泄露）。
-    为了不让当前这把会话被自己踢下线，这里直接把新令牌返回给前端。
-    """
     _validate_new_password(payload.new_password)
     if payload.old_password == payload.new_password:
         raise HTTPException(status_code=400, detail="新密码不能与旧密码相同")

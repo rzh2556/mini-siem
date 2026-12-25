@@ -62,7 +62,6 @@ READ_CHUNK_BYTES = 256 * 1024
 
 
 def load_config(path: str) -> dict:
-    """加载 Agent 配置文件（YAML 或 JSON）。"""
     text = Path(path).read_text(encoding="utf-8")
     if yaml is not None:
         return yaml.safe_load(text)
@@ -70,7 +69,6 @@ def load_config(path: str) -> dict:
 
 
 def _as_int(value: object, default: int, minimum: int | None = None, maximum: int | None = None) -> int:
-    """把配置里的数字转成 int；非法值回退默认值，并可选钳制上下限。"""
     try:
         number = int(value)  # type: ignore[arg-type]
     except (TypeError, ValueError):
@@ -83,7 +81,6 @@ def _as_int(value: object, default: int, minimum: int | None = None, maximum: in
 
 
 def validate_config(config: dict) -> list[str]:
-    """检查会导致 Agent 无法工作的致命配置错误，返回错误列表。"""
     errors: list[str] = []
     server = config.get("server")
     if not isinstance(server, dict):
@@ -105,7 +102,6 @@ def validate_config(config: dict) -> list[str]:
 
 
 def warn_insecure_transport(url: str) -> None:
-    """url 为明文 http 且目标不是本机时，醒目提示令牌会明文传输。"""
     parts = urlsplit(url)
     if parts.scheme != "http":
         return
@@ -121,10 +117,8 @@ def warn_insecure_transport(url: str) -> None:
 
 
 class AgentState:
-    """采集进度状态：记录每个日志源的读取位置与 Windows 事件记录号。"""
 
     def __init__(self, state_dir: Path) -> None:
-        """加载本地状态文件；文件损坏时重命名备份并从空状态继续。"""
         self.path = state_dir / "agent_state.json"
         self.data: dict = {}
         if not self.path.exists():
@@ -148,16 +142,10 @@ class AgentState:
             self.data = loaded
 
     def get(self, key: str) -> dict:
-        """读取某个日志源的状态。"""
         return self.data.get(key, {})
 
     def set(self, key: str, value: dict) -> None:
-        """更新某个日志源的状态并原子落盘。
-
-        仅 ``os.replace`` 在多数文件系统上是原子的，但数据可能还停留在页缓存里：
-        掉电后会出现「文件长度对、内容全 0」的 0 字节状态，因此先 flush + fsync
-        临时文件，替换后再尽力 fsync 目录项（Windows 上目录 fsync 不可用，忽略）。
-        """
+        """更新某个日志源的状态并原子落盘（临时文件 fsync 后 os.replace，防掉电产生 0 字节状态）。"""
         self.data[key] = value
         self.path.parent.mkdir(parents=True, exist_ok=True)
         tmp = self.path.with_name(self.path.name + ".tmp")
@@ -180,18 +168,12 @@ class AgentState:
 
 
 class SingleInstanceLock:
-    """状态目录下的单实例锁（POSIX flock / Windows msvcrt.locking）。
-
-    两个 Agent 同时运行会各自记住自己的 offset，互相覆盖游标并重复上报。
-    拿不到锁时由 main() 以非 0 退出码明确报错，而不是静默并行。
-    """
 
     def __init__(self, state_dir: Path) -> None:
         self.path = state_dir / "agent.lock"
         self._fh = None
 
     def acquire(self) -> bool:
-        """非阻塞抢锁；成功返回 True，已被其它进程持有返回 False。"""
         self.path.parent.mkdir(parents=True, exist_ok=True)
         try:
             fh = open(self.path, "r+b")
@@ -219,7 +201,6 @@ class SingleInstanceLock:
         return True
 
     def release(self) -> None:
-        """释放锁并关闭文件；进程退出时操作系统也会自动释放。"""
         fh, self._fh = self._fh, None
         if fh is None:
             return
@@ -243,7 +224,6 @@ class SingleInstanceLock:
 
 
 class SendError(Exception):
-    """上报失败；``retryable`` 为 False 表示当前批次无法通过重试解决（如体积超限）。"""
 
     def __init__(
         self,
@@ -252,7 +232,6 @@ class SendError(Exception):
         split: bool = False,
         retry_after: float | None = None,
     ) -> None:
-        """记录失败原因、处理建议与服务端建议的等待秒数。"""
         super().__init__(message)
         self.retryable = retryable
         self.split = split
@@ -260,7 +239,6 @@ class SendError(Exception):
 
 
 def _parse_retry_after(value: str | None) -> float | None:
-    """解析 Retry-After（只支持秒数形式），钳制在 0~300 秒。"""
     if not value:
         return None
     try:
@@ -271,7 +249,6 @@ def _parse_retry_after(value: str | None) -> float | None:
 
 
 class Reporter:
-    """负责把采集到的事件批量推送到 Mini SIEM 服务端（仅用标准库，无第三方依赖）。"""
 
     def __init__(
         self,
@@ -281,7 +258,6 @@ class Reporter:
         batch_size: int = 500,
         timeout: float = DEFAULT_TIMEOUT_SECONDS,
     ) -> None:
-        """初始化上报地址与鉴权信息。"""
         self.endpoint = url.rstrip("/") + "/api/v1/ingest"
         self.token = token
         self.host = host
@@ -294,11 +270,6 @@ class Reporter:
         """预留的收尾钩子（urllib 无连接池，无需额外释放）。"""
 
     def send(self, source_type: str, events: list[dict]) -> int:
-        """批量上报事件，返回成功上报的条数。
-
-        失败时抛出 SendError；调用方必须在成功后才推进本地读取偏移，
-        否则「先记偏移、后上报」会在上报失败时永久丢日志。
-        """
         if not events:
             return 0
         payload = json.dumps(
@@ -349,18 +320,7 @@ class Reporter:
 def read_new_lines(
     state: AgentState, source: dict, max_bytes_per_round: int = DEFAULT_MAX_BYTES_PER_ROUND
 ) -> tuple[list[str], list[int], dict]:
-    """增量读取文本日志文件的新增行（支持日志轮转、单轮字节上限、半行保护）。
-
-    返回 (新增行, 每行结束后的文件偏移, 新游标)，**不落盘**——游标必须在
-    对应批次上报成功后才保存，否则上报失败时日志会被永久跳过。
-
-    关键行为：
-    - 本轮最多读取 ``max_bytes_per_round`` 字节（至少读一行），剩余留给下一轮；
-    - 文件末尾没有换行符的残行**不发送、不推进 offset**，等后续写入补齐换行
-      再上报，否则「把残行当完整行 + offset 推到 EOF」会让补齐的半个行永久丢失；
-    - 单行本身就超过上限时无法在不 OOM 的前提下保留，只能整行丢弃并推进游标
-      （记录 warning），否则每轮都会重复读同一行、永久卡住。
-    """
+    """增量读取文本新增行，返回 (新增行, 行偏移, 新游标)，不落盘（上报成功后由调用方推进游标）；末尾残行不推进 offset。"""
     path = Path(source["path"])
     key = source["name"]
     stat = path.stat()
@@ -457,18 +417,6 @@ FIELD_ALIASES = {
 def read_windows_events(
     state: AgentState, source: dict, max_events: int = DEFAULT_MAX_EVENTS_PER_ROUND
 ) -> tuple[list[dict], dict]:
-    """读取 Windows 事件日志（Security/System 等频道）中新增的事件。
-
-    返回 (事件列表, 新游标)，同样**不落盘**，由调用方在上报成功后保存。
-
-    实现要点：
-    - EvtQuery 句柄必须 try/finally EvtClose，否则每轮泄漏一个内核句柄；
-    - 单轮最多拉 ``max_events`` 条。倒序查询从最新往回读，积压超过一页时用
-      状态里的 ``pending_upper`` 作为 XPath 上界分页回溯，既不重复上报，
-      也不会因为停机多日一次把整个 Security 日志读进内存；
-    - 首次运行（没有状态）只取「当前最新记录号」作为起点，不回补历史：
-      新装的 Agent 把整份 Security 日志灌进服务端通常不是用户想要的。
-    """
     try:
         import win32evtlog  # type: ignore
     except ImportError:
@@ -488,7 +436,6 @@ def read_windows_events(
     if event_ids:
         conditions.append("(" + " or ".join(f"EventID={int(eid)}" for eid in event_ids) + ")")
     if pending_upper > 0:
-        # 只看比上一页更早的记录，避免每轮都重新拉取同一批最新事件
         conditions.append(f"EventRecordID < {pending_upper}")
     xpath = "*" if not conditions else "*[System[" + " and ".join(conditions) + "]]"
 
@@ -552,7 +499,6 @@ def read_windows_events(
 
 
 def parse_windows_xml(xml_str: str, channel: str) -> tuple[dict | None, int]:
-    """解析 Windows 事件 XML，返回 (归一化事件字段, 记录号)。"""
     root = ET.fromstring(xml_str)
     system = root.find("e:System", EVT_NS)
     if system is None:
@@ -593,12 +539,6 @@ def parse_windows_xml(xml_str: str, channel: str) -> tuple[dict | None, int]:
 
 
 class SourceBackoff:
-    """按日志源独立指数退避。
-
-    以前只有「所有源都失败」才拉长整轮间隔，单个坏源（路径不存在、权限不足）
-    会每 5 秒热重试一次；现在每个源各自记录失败次数与下次可尝试时间，
-    失败延迟指数增长、上限 300 秒，任一次成功后立即复位。
-    """
 
     def __init__(self, base_interval: float, max_delay: float = 300.0) -> None:
         self.base = max(1.0, float(base_interval))
@@ -607,11 +547,9 @@ class SourceBackoff:
         self._next_at: dict[str, float] = {}
 
     def ready(self, name: str, now: float) -> bool:
-        """该源现在是否已过退避窗口。"""
         return now >= self._next_at.get(name, 0.0)
 
     def fail(self, name: str, now: float) -> float:
-        """记录一次失败，返回本次退避秒数。"""
         failures = self._failures.get(name, 0) + 1
         self._failures[name] = failures
         delay = min(self.base * (2 ** min(failures - 1, 10)), self.max_delay)
@@ -619,16 +557,13 @@ class SourceBackoff:
         return delay
 
     def success(self, name: str) -> None:
-        """成功即复位。"""
         self._failures.pop(name, None)
         self._next_at.pop(name, None)
 
     def failure_count(self, name: str) -> int:
-        """连续失败次数（用于日志）。"""
         return self._failures.get(name, 0)
 
     def sleep_seconds(self, interval: float, now: float) -> float:
-        """本轮结束后的等待时长：有源在退避时等到最早可重试时刻。"""
         if not self._next_at:
             return interval
         delay = min(self._next_at.values()) - now
@@ -642,11 +577,6 @@ def send_batch(
     depth: int = 0,
     max_attempts: int = 3,
 ) -> int:
-    """上报一批事件：可重试错误按指数退避重试，体积超限时拆半重发。
-
-    返回成功上报的条数；最终失败时抛出最后一次的 SendError，
-    由调用方决定是否保留游标留待下轮重试。
-    """
     attempts = 0
     while True:
         attempts += 1
@@ -688,14 +618,6 @@ def collect_once(
     max_events_per_round: int = DEFAULT_MAX_EVENTS_PER_ROUND,
     outbox: "Outbox | None" = None,
 ) -> int:
-    """执行一轮采集并上报，返回本轮上报（含本地缓存）的事件总数。
-
-    游标只在上报成功后推进：任何一批失败就停在该批之前，
-    下轮从同一位置重试，不会丢日志（代价是最多重复上报一个批次）。
-    若提供了 ``outbox``（断网本地缓存），最终失败的批次会先落盘缓存并推进游标，
-    由下一轮的补传把它重新发出去，采集不因偶发断网停摆。
-    全部源都失败时返回 -1；处于退避窗口内的源会被直接跳过（不计入本轮）。
-    """
     total = 0
     failed = False
     for source in config.get("sources", []):
@@ -790,7 +712,6 @@ def collect_once(
 
 
 def build_reporter(config: dict) -> Reporter:
-    """根据配置构造上报器（server.timeout_seconds 缺省 30 秒）。"""
     server = config.get("server") or {}
     host = server.get("host") or socket.gethostname()
     return Reporter(
@@ -803,10 +724,6 @@ def build_reporter(config: dict) -> Reporter:
 
 
 def main() -> int:
-    """命令行入口：解析参数、校验配置、加单实例锁并启动采集循环。
-
-    退出码：0 正常退出；2 配置错误（url/token 缺失等）；3 已存在另一个实例。
-    """
     parser = argparse.ArgumentParser(description="Mini SIEM 日志采集 Agent")
     parser.add_argument("--config", default="config.yml", help="配置文件路径")
     parser.add_argument("--once", action="store_true", help="仅采集一轮后退出")
@@ -883,7 +800,6 @@ def main() -> int:
         print(f"[INFO] 单实例锁：{lock.path}")
 
         def _apply_remote(remote: dict, version: int) -> None:
-            """服务端下发远程配置：合并进本地配置并记录版本。"""
             base = runtime["config"]
             merged = apply_remote_config(base, remote)
             runtime["config"] = merged

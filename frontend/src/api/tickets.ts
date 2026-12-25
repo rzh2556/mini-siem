@@ -1,4 +1,3 @@
-/** 工单 API：统计、列表、详情、创建、流转、处置记录、删除。 */
 import client from './client';
 import { cleanParams } from './helpers';
 import type {
@@ -8,13 +7,11 @@ import type {
   TicketUpdatePayload,
 } from './types';
 
-/** 工单统计。 */
 export async function fetchTicketStats(): Promise<TicketStats> {
   const { data } = await client.get<TicketStats>('/tickets/stats');
   return data;
 }
 
-/** 分页查询工单。 */
 export async function fetchTickets(params: {
   page?: number;
   size?: number;
@@ -42,7 +39,6 @@ export async function createTicket(payload: TicketCreatePayload): Promise<Ticket
   return data;
 }
 
-/** 工单详情（含处置记录）。 */
 export async function fetchTicket(id: string): Promise<Ticket> {
   const { data } = await client.get<Ticket>(`/tickets/${id}`);
   return data;
@@ -57,13 +53,11 @@ export async function updateTicket(
   return data;
 }
 
-/** 追加处置记录。 */
 export async function addTicketComment(id: string, content: string): Promise<Ticket> {
   const { data } = await client.post<Ticket>(`/tickets/${id}/comments`, { content });
   return data;
 }
 
-/** 删除工单。 */
 export async function deleteTicket(id: string): Promise<{ deleted: boolean }> {
   const { data } = await client.delete<{ deleted: boolean }>(`/tickets/${id}`);
   return data;

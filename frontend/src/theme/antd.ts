@@ -1,19 +1,14 @@
-/**
- * 把调色板翻译成 Ant Design 主题令牌与 ECharts 通用配色。
- *
- * 这里只做「映射」，不做颜色计算：所有颜色都来自 buildPalette 的产物，
- * 保证换肤时 antd 组件、CSS 变量、图表三处同时变色。
- */
+/** 只映射 buildPalette 的产物，不在此计算颜色，确保 antd、CSS 与图表配色一致。 */
 import { theme } from 'antd';
 import type { ThemeConfig } from 'antd';
 import type { Palette, SeverityColors } from './palettes';
 import { alpha } from './palettes';
 
-/** 统一的字体栈（不依赖外部字体，离线可用） */
+// 使用系统字体，不依赖外部资源
 const FONT_FAMILY =
   "'Segoe UI Variable Text', -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'HarmonyOS Sans SC', 'Microsoft YaHei', 'Helvetica Neue', Arial, sans-serif";
 
-/** ECharts 需要具体色值（canvas 不认 CSS 变量），统一从这里取 */
+/** ECharts 的 canvas 不认 CSS 变量，图表使用这里的色值。 */
 export interface ChartPalette {
   axis: string;
   split: string;
@@ -27,15 +22,12 @@ export interface ChartPalette {
   cardBg: string;
   text: string;
   textSecondary: string;
-  /** 面积图渐变的两端 */
   areaTop: string;
   areaBottom: string;
   severity: SeverityColors;
-  /** 类目系列配色（饼图 / 多系列柱状图） */
   series: string[];
 }
 
-/** 生成 antd 主题配置 */
 export function buildAntdTheme(palette: Palette): ThemeConfig {
   const dark = palette.mode === 'dark';
   return {
@@ -57,7 +49,7 @@ export function buildAntdTheme(palette: Palette): ThemeConfig {
       colorTextSecondary: palette.textSecondary,
       colorTextTertiary: palette.textTertiary,
       colorTextQuaternary: dark ? alpha(palette.text, 0.32) : alpha(palette.text, 0.4),
-      // 实心主色上的文字：主色偏亮时用深墨，偏暗时用白，保证按钮文字够清楚
+      // 主色偏亮时用深墨，偏暗时用白，保证按钮文字对比度
       colorTextLightSolid: palette.onPrimary,
       colorLink: palette.primary,
       colorLinkHover: palette.primaryHover,
@@ -206,7 +198,6 @@ export function buildAntdTheme(palette: Palette): ThemeConfig {
   };
 }
 
-/** 生成图表配色 */
 export function buildChart(palette: Palette): ChartPalette {
   return {
     axis: palette.chartAxis,

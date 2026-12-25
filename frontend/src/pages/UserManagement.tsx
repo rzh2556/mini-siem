@@ -1,13 +1,4 @@
-/**
- * 用户与权限管理：管理员维护账号、角色与「负责主机」范围。
- *
- * 角色：
- * - 管理员 admin：全部权限（系统设置、规则、用户管理等）；
- * - 处置人员 operator：可查看并处置分配给自己负责的主机的数据（告警确认/关闭、建工单、封禁、AI 研判等）；
- * - 只读观察者 viewer：只能查看自己负责主机的数据，不能做任何处置。
- *
- * 非管理员的数据范围由「负责主机」限定：未分配主机时看不到任何数据。
- */
+/** 非管理员的数据范围由负责主机限定；未分配主机时看不到任何数据。 */
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Alert,
@@ -34,7 +25,6 @@ import {
 } from '../api/endpoints';
 import type { AdminUserInfo, UserRole } from '../api/types';
 
-/** 角色选项与中文文案 */
 const ROLE_OPTIONS: { value: UserRole; label: string }[] = [
   { value: 'admin', label: '管理员（全部权限）' },
   { value: 'operator', label: '处置人员（可处置负责主机）' },
@@ -51,7 +41,6 @@ const ROLE_COLORS: Record<string, string> = {
   viewer: 'default',
 };
 
-/** 表单值 */
 interface UserFormValues {
   username: string;
   password?: string;
@@ -64,7 +53,6 @@ interface UserFormValues {
   hosts?: string[];
 }
 
-/** 渲染用户与权限管理页面。 */
 export default function UserManagement() {
   const [users, setUsers] = useState<AdminUserInfo[]>([]);
   const [hostOptions, setHostOptions] = useState<string[]>([]);
@@ -84,20 +72,18 @@ export default function UserManagement() {
     hosts: [],
   });
 
-  /** 加载账号列表与可选主机（来自资产库） */
   const load = useCallback(async () => {
     setLoading(true);
     try {
       const data = await fetchUsers();
       setUsers(data.items);
     } catch {
-      // 错误提示由 axios 拦截器统一处理
+      // 错误由 axios 拦截器统一提示
     } finally {
       setLoading(false);
     }
   }, []);
 
-  /** 加载资产主机名，供分配选择 */
   const loadHosts = useCallback(async () => {
     try {
       const data = await fetchAssets({ page: 1, size: 200 });
@@ -112,7 +98,6 @@ export default function UserManagement() {
     loadHosts();
   }, [load, loadHosts]);
 
-  /** 打开新建弹窗 */
   const openCreate = () => {
     setEditing(null);
     setForm({
@@ -129,7 +114,6 @@ export default function UserManagement() {
     setModalOpen(true);
   };
 
-  /** 打开编辑弹窗 */
   const openEdit = (user: AdminUserInfo) => {
     setEditing(user);
     setForm({
@@ -146,7 +130,6 @@ export default function UserManagement() {
     setModalOpen(true);
   };
 
-  /** 保存（新建或编辑） */
   const handleSave = async () => {
     const username = (form.username || '').trim();
     if (!username) {
@@ -190,20 +173,19 @@ export default function UserManagement() {
       setModalOpen(false);
       await load();
     } catch {
-      // 错误提示由 axios 拦截器统一处理
+      // 错误由 axios 拦截器统一提示
     } finally {
       setSaving(false);
     }
   };
 
-  /** 删除账号 */
   const handleDelete = async (username: string) => {
     try {
       await deleteAdminUser(username);
       message.success(`账号 ${username} 已删除`);
       await load();
     } catch {
-      // 错误提示由 axios 拦截器统一处理
+      // 错误由 axios 拦截器统一提示
     }
   };
 

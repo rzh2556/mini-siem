@@ -1,9 +1,3 @@
-/**
- * 态势大屏：全屏可视化投屏页，支持「专项监控」筛选。
- *
- * 专项监控（重大活动保障 / 重点行业 / 重点单位）的实现方式是给资产打标签，
- * 再按标签过滤全部图表——这样同一套数据可以按不同口径切换展示，不用单独维护多份配置。
- */
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Button, Card, Empty, Select, Space, Spin, Tag, Typography } from 'antd';
 import { FullscreenExitOutlined, FullscreenOutlined, ReloadOutlined } from '@ant-design/icons';
@@ -28,17 +22,14 @@ import type {
 import { formatNumber } from '../utils/format';
 import { useTheme } from '../theme';
 
-/** 自动刷新间隔（毫秒） */
 const REFRESH_INTERVAL = 30000;
 
-/** 时间范围 */
 const RANGES = [
   { label: '近 6 小时', value: 6 },
   { label: '近 24 小时', value: 24 },
   { label: '近 7 天', value: 168 },
 ];
 
-/** 渲染大屏页面。 */
 export default function Screen() {
   const { chart } = useTheme();
   const [hours, setHours] = useState(24);
@@ -52,7 +43,6 @@ export default function Screen() {
   const [fullscreen, setFullscreen] = useState(false);
   const [loading, setLoading] = useState(true);
 
-  /** 加载全部数据 */
   const load = useCallback(async () => {
     setLoading(true);
     try {
@@ -77,7 +67,7 @@ export default function Screen() {
         ).sort(),
       );
     } catch {
-      // 错误提示由 axios 拦截器统一处理
+      // 错误由 axios 拦截器统一提示
     } finally {
       setLoading(false);
     }
@@ -89,7 +79,6 @@ export default function Screen() {
     return () => window.clearInterval(timer);
   }, [load]);
 
-  /** 全屏切换 */
   const toggleFullscreen = () => {
     if (!document.fullscreenElement) {
       document.documentElement.requestFullscreen().catch(() => undefined);
@@ -100,7 +89,7 @@ export default function Screen() {
     }
   };
 
-  /** 专项监控过滤：只保留命中该部门的攻击链与失陷资产 */
+  // 专项筛选按主机名包含部门来选择攻击链和失陷资产
   const filteredChains = useMemo(() => {
     if (!department) {
       return chains;
@@ -115,7 +104,6 @@ export default function Screen() {
     return compromised.filter((item) => item.host.includes(department));
   }, [compromised, department]);
 
-  /** 趋势图 */
   const timelineOption = useMemo(() => {
     const points = timeline?.points ?? [];
     return {
@@ -151,7 +139,6 @@ export default function Screen() {
     };
   }, [timeline, chart]);
 
-  /** 等级分布玫瑰图 */
   const severityOption = useMemo(() => {
     const data = (['critical', 'high', 'medium', 'low'] as Severity[]).map((level) => ({
       name: SEVERITY_LABELS[level],
@@ -171,7 +158,6 @@ export default function Screen() {
     };
   }, [overview, chart]);
 
-  /** 攻击阶段分布 */
   const stageCounts = useMemo(() => {
     const counts: Record<string, number> = {};
     filteredChains.forEach((chain) => {
@@ -216,7 +202,6 @@ export default function Screen() {
 
       <Spin spinning={loading && !overview}>
         <div className="screen-grid">
-          {/* 顶部指标 */}
           <Card className="screen-card screen-card--wide">
             <Space size={48} wrap style={{ justifyContent: 'space-around', width: '100%' }}>
               <div className="screen-metric">
@@ -254,17 +239,14 @@ export default function Screen() {
             </Space>
           </Card>
 
-          {/* 趋势 */}
           <Card className="screen-card screen-card--wide" title="日志与告警趋势">
             <ReactECharts option={timelineOption} style={{ height: 240 }} notMerge />
           </Card>
 
-          {/* 等级分布 */}
           <Card className="screen-card" title="告警等级分布">
             <ReactECharts option={severityOption} style={{ height: 240 }} notMerge />
           </Card>
 
-          {/* 攻击阶段 */}
           <Card className="screen-card" title="攻击阶段分布">
             {Object.keys(stageCounts).length === 0 ? (
               <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="暂无攻击链" />
@@ -282,17 +264,14 @@ export default function Screen() {
             )}
           </Card>
 
-          {/* TOP 攻击源 */}
           <Card className="screen-card" title="TOP 攻击源">
             <TopList items={overview?.top_src_ips?.map((item) => ({ name: item.src_ip, count: item.count, extra: item.severity })) ?? []} />
           </Card>
 
-          {/* TOP 规则 */}
           <Card className="screen-card" title="TOP 触发规则">
             <TopList items={overview?.top_rules ?? []} />
           </Card>
 
-          {/* 攻击链滚动 */}
           <Card className="screen-card screen-card--wide" title="最新攻击链">
             {filteredChains.length === 0 ? (
               <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="暂无攻击链" />
@@ -320,7 +299,6 @@ export default function Screen() {
   );
 }
 
-/** 排行榜小组件 */
 function TopList({
   items,
 }: {

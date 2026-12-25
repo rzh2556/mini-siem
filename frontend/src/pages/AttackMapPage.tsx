@@ -1,4 +1,3 @@
-/** 攻击地图页面：世界地图打点展示攻击来源，右侧面板可点击定位到地图。 */
 import { useCallback, useEffect, useState } from 'react';
 import { Card, Col, List, Row, Segmented, Spin, Tag, Typography } from 'antd';
 import { ATTACK_MAP_RANGE_OPTIONS } from '../api/constants';
@@ -8,7 +7,6 @@ import AttackMap from '../components/AttackMap';
 import SeverityTag from '../components/SeverityTag';
 import { formatNumber, formatTime } from '../utils/format';
 
-/** 渲染攻击地图页面。 */
 export default function AttackMapPage() {
   const [hours, setHours] = useState(72);
   const [attackers, setAttackers] = useState<GeoAttacker[]>([]);
@@ -18,7 +16,6 @@ export default function AttackMapPage() {
   const [focusIp, setFocusIp] = useState<string | null>(null);
   const [mapHeight, setMapHeight] = useState(620);
 
-  /** 加载攻击地图数据 */
   const load = useCallback(async () => {
     setLoading(true);
     try {
@@ -27,7 +24,7 @@ export default function AttackMapPage() {
       setTotal(data.total);
       setUpdatedAt(data.updated_at);
     } catch {
-      // 错误提示已由 axios 拦截器统一处理
+      // 错误由 axios 拦截器统一提示
     } finally {
       setLoading(false);
     }
@@ -37,7 +34,7 @@ export default function AttackMapPage() {
     load();
   }, [load]);
 
-  // 根据窗口高度自适应地图高度，保证地图占据主要可视区域
+  // 监听窗口尺寸，让地图填满剩余可视高度（保有最小高度）
   useEffect(() => {
     const updateHeight = () => setMapHeight(Math.max(420, window.innerHeight - 250));
     updateHeight();

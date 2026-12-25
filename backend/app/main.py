@@ -1,4 +1,4 @@
-"""FastAPI 应用入口：初始化组件、注册路由、启动后台维护任务。"""
+"""FastAPI 应用入口。"""
 from __future__ import annotations
 
 import asyncio
@@ -78,7 +78,6 @@ _cleanup_counter = 0
 
 
 def _maintenance_interval() -> int:
-    """返回维护循环间隔（秒），跟随后台可改的 rules_reload_interval 生效。"""
     return max(MIN_MAINTENANCE_INTERVAL, int(settings.rules_reload_interval))
 
 
@@ -237,7 +236,6 @@ def _register_response_actions(engine: ResponseEngine) -> None:
 
 
 def _prune_audit() -> None:
-    """按保留期清理审计记录。"""
     if state.assets is None:
         return
     cutoff = datetime.now(timezone.utc) - timedelta(days=settings.audit_retention_days)
@@ -263,7 +261,6 @@ async def _maintenance_loop() -> None:
 
             state.pipeline.prune_state()
 
-            # 到期解封：封禁是有期限的，必须由后台任务负责收尾
             await state.firewall.sweep()
 
             if state.loader.reload_if_changed():
@@ -274,9 +271,7 @@ async def _maintenance_loop() -> None:
             if _cleanup_counter >= 3600:
                 _cleanup_counter = 0
                 await state.storage.cleanup_old_indices()
-                # 审计留痕按保留期清理，避免审计表无限增长
                 await asyncio.to_thread(_prune_audit)
-                # 过期静默规则一并清理：避免「临时放行」退化成永久盲区
                 if state.silence is not None:
                     state.silence.prune_expired()
         except asyncio.CancelledError:
@@ -288,7 +283,6 @@ async def _maintenance_loop() -> None:
 
 
 def build_storage() -> ESStorage | SQLiteStorage:
-    """按配置创建存储后端：默认 SQLite（零依赖、低负载），可选 Elasticsearch。"""
     if settings.storage_backend.strip().lower() == "elasticsearch":
         logger.info("存储后端：Elasticsearch（%s）", settings.es_url)
         return ESStorage(settings.es_url, settings.es_index_prefix, settings.es_retention_days)
@@ -310,7 +304,6 @@ def _apply_log_level() -> None:
 
 
 def init_system() -> SystemStore:
-    """初始化系统库：应用后台保存的运行参数，创建管理员账号与 JWT 密钥。"""
     system = SystemStore(settings.system_db_path)
 
     # 后台改过的配置优先于环境变量/.env，在组件装配前应用
@@ -345,13 +338,11 @@ def init_system() -> SystemStore:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    """应用生命周期管理：启动时装配组件，关闭时释放资源。"""
     system = init_system()
     storage = build_storage()
     loader = RuleLoader(settings.rules_dir)
     engine = RuleEngine()
     engine.set_rules(loader.load())
-    # 资产库独立于 system.db 与日志存储：资产是业务实体数据，需要单独备份且写入频繁
     asset_store = AssetStore(settings.ops_db_path)
     asset_discovery = AssetDiscovery(asset_store, enabled=settings.asset_auto_discovery)
     # 情报库 / 运营台账 / 工单共用 ops.db 的连接与锁，避免多连接互相抢写
@@ -359,22 +350,18 @@ async def lifespan(app: FastAPI):
     ops_store = OperationsStore(asset_store.connection, asset_store.lock)
     ticket_store = TicketStore(asset_store.connection, asset_store.lock)
     notifier = Notifier(load_notify_config(system))
-    # 按主机负责账号路由告警邮件：通知器需要查「用户-主机」归属
     notifier.set_system(system)
-    # 响应编排：先注册动作处理器，再恢复已保存的剧本（无保存则装入内置默认剧本）
     responder = ResponseEngine()
     _register_response_actions(responder)
     restored = restore_playbooks(responder, system.get_value("response_playbooks"))
     if restored == 0:
         load_default_playbooks(responder)
-    # 告警静默规则：命中时告警入库但不提醒，可在静默栏查看与解除
     silence_store = SilenceStore(system)
     aggregator = AlertAggregator(
         cooldown=settings.alert_cooldown,
         whitelist=settings.whitelist_ips,
         ignore_internal=settings.ignore_internal_src,
         min_severity=settings.min_alert_severity,
-        # 风险评分：资产重要性来自资产库，权重参数可在后台热改
         risk_params=RiskParams.from_settings(settings),
         asset_lookup=asset_store,
     )
@@ -407,19 +394,15 @@ async def lifespan(app: FastAPI):
     state.aggregator = aggregator
     state.geoip = geoip
     state.pipeline = pipeline
-    # 防火墙联动：只处理实时采集产生的新告警，配置持久化在系统库
     state.firewall = firewall
-    # 资产库与自动发现调度器（开关可在「系统设置」热切换）
     state.assets = asset_store
     state.asset_discovery = asset_discovery
-    # 工单库复用资产库的连接与锁（同一个 ops.db 文件，避免双写冲突）
     state.tickets = ticket_store
     state.ops = ops_store
     state.intel = intel_store
     state.notifier = notifier
     state.responder = responder
     state.silence = silence_store
-    # AI 分析配置常驻内存，后台保存时热更新；并发闸门限制同时请求的模型调用数
     state.ai = load_ai_config(system)
     state.ai_gate = AnalysisGate()
 
@@ -472,9 +455,7 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
-# 审计中间件放在 CORS 之后注册：执行顺序上先于业务路由，能拿到最终状态码
 app.add_middleware(AuditMiddleware)
-# 安全响应头：后端托管前端时没有 nginx 补这些头，必须由应用自己加
 app.add_middleware(SecurityHeadersMiddleware)
 
 API_PREFIX = "/api/v1"
@@ -507,7 +488,6 @@ for module in (
 
 @app.get(f"{API_PREFIX}/health", tags=["系统"], summary="健康检查")
 async def health() -> dict[str, object]:
-    """返回服务与存储后端的健康状态。"""
     storage_ok = await state.storage.ping() if state.storage else False
     info = get_version_info()
     return {
@@ -523,7 +503,6 @@ async def health() -> dict[str, object]:
     }
 
 
-# ---------------- 前端静态资源托管 ----------------
 # 配置 FRONTEND_DIST 且目录存在时，由后端直接托管前端构建产物，可省掉 nginx 容器
 _static_dir = Path(settings.frontend_dist) if settings.frontend_dist else None
 if _static_dir and _static_dir.is_dir():

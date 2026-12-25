@@ -1,12 +1,4 @@
-"""预警通知：按阈值把告警推送到 Webhook / 邮件 / 钉钉 / 企业微信。
-
-设计要点：
-
-1. **渠道抽象**：每个渠道实现 ``send(subject, content, payload)``，新增渠道只需加一个类；
-2. **静默期**：同一（规则 + 主机）在静默期内只推送一次，避免攻击持续时刷屏；
-3. **失败隔离**：发送失败只记日志与统计，绝不影响告警落库；
-4. **异步旁路**：通知在后台任务里执行，不阻塞日志接收链路。
-"""
+"""预警通知：按阈值把告警推送到 Webhook / 邮件 / 钉钉 / 企业微信（带静默期与失败隔离）。"""
 from __future__ import annotations
 
 import asyncio
@@ -26,9 +18,7 @@ from app.utils.outbound import UrlNotSafeError, validate_outbound_url
 
 logger = logging.getLogger(__name__)
 
-# 通知发送超时（秒）
 SEND_TIMEOUT = 10.0
-# 静默期：同规则同主机在该时间内只通知一次（秒）
 DEFAULT_SILENCE_SECONDS = 600
 # 内网 Webhook 的逃生口环境变量：自建内网通知服务（如钉钉代理、企业邮件网关）写这里。
 # 与 GeoIP 的处理方式一致——只有部署方能设置，后台配置界面写不进去。
@@ -37,18 +27,14 @@ ALLOWED_HOSTS_ENV = "SIEM_NOTIFY_ALLOWED_HOSTS"
 
 @dataclass
 class NotifyConfig:
-    """通知总配置。"""
 
     enabled: bool = False
-    # 触发通知的最低风险等级
     min_risk_level: str = "high"
-    # 触发通知的最低风险分（0 表示不限）
     min_risk_score: float = 0.0
     silence_seconds: int = DEFAULT_SILENCE_SECONDS
     channels: list[dict[str, Any]] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
-        """序列化（邮件密码打码，与 AI 配置的密钥处理方式一致）。"""
         channels = []
         for channel in self.channels:
             item = dict(channel)
@@ -65,7 +51,6 @@ class NotifyConfig:
 
 
 def mask_secret(value: str) -> str:
-    """把密钥打码成 **** 加尾部若干位。"""
     if not value:
         return ""
     if len(value) <= 8:
@@ -77,24 +62,17 @@ RISK_ORDER = {"low": 1, "medium": 2, "high": 3, "critical": 4}
 
 
 class Notifier:
-    """通知调度器：判定是否要发、按渠道发送、维护静默期。"""
 
     def __init__(self, config: NotifyConfig | None = None) -> None:
-        """初始化配置与静默期状态。"""
         self.config = config or NotifyConfig()
-        # (rule_id, host) -> 上次通知时间
         self._last_sent: dict[tuple[str, str], datetime] = {}
-        # 运行统计，便于在设置页显示「最近发了几条、失败几次」
         self.stats = {"sent": 0, "failed": 0, "skipped": 0, "last_error": None, "last_sent_at": None}
-        # 系统库（可选）：用于按「主机负责账号」把告警邮件额外发给负责人
         self.system: Any = None
 
     def set_system(self, system: Any) -> None:
-        """注入系统库，用于按主机归属解析负责人邮箱。"""
         self.system = system
 
     def _owner_emails(self, host: str | None) -> list[str]:
-        """返回某主机负责账号（启用且有邮箱）的邮箱列表。"""
         if self.system is None or not host:
             return []
         try:
@@ -104,7 +82,6 @@ class Notifier:
 
     @staticmethod
     def _channel_for_alert(channel: dict[str, Any], owner_emails: list[str]) -> dict[str, Any]:
-        """邮件渠道附带主机负责人的邮箱（与渠道配置里的 mail_to 合并去重）。"""
         if channel.get("type") != "email" or not owner_emails:
             return channel
         configured = [
@@ -122,11 +99,9 @@ class Notifier:
         return {**channel, "mail_to": ", ".join(merged)}
 
     def update_config(self, config: NotifyConfig) -> None:
-        """热更新配置（后台保存设置时调用）。"""
         self.config = config
 
     def should_notify(self, alert: dict[str, Any], now: datetime | None = None) -> bool:
-        """判断这条告警是否需要通知（等级、风险分与静默期）。"""
         if not self.config.enabled or not self.config.channels:
             return False
         risk_level = str(alert.get("risk_level") or alert.get("severity") or "low")
@@ -143,7 +118,6 @@ class Notifier:
         return True
 
     def prune(self) -> None:
-        """清理过期的静默期记录，防止内存无限增长。"""
         if not self._last_sent:
             return
         cutoff = datetime.now(timezone.utc).timestamp() - max(self.config.silence_seconds * 4, 3600)
@@ -153,7 +127,6 @@ class Notifier:
             self._last_sent.pop(key, None)
 
     async def notify_alert(self, alert: dict[str, Any]) -> int:
-        """异步推送一条告警，返回成功发送的渠道数。"""
         if not self.should_notify(alert):
             self.stats["skipped"] += 1
             return 0
@@ -177,7 +150,6 @@ class Notifier:
         return sent
 
     async def test_channel(self, channel: dict[str, Any]) -> tuple[bool, str]:
-        """测试单个渠道连通性。"""
         try:
             await send_to_channel(
                 channel,
@@ -191,7 +163,6 @@ class Notifier:
 
 
 def build_message(alert: dict[str, Any]) -> tuple[str, str]:
-    """生成通知标题与正文（Markdown，兼容钉钉/企微/邮件）。"""
     rule = alert.get("rule_name") or "安全告警"
     level = alert.get("severity") or "medium"
     host = alert.get("host") or "-"
@@ -217,29 +188,21 @@ def build_message(alert: dict[str, Any]) -> tuple[str, str]:
 async def send_to_channel(
     channel: dict[str, Any], subject: str, content: str, alert: dict[str, Any]
 ) -> None:
-    """按渠道类型分发发送。"""
     kind = channel.get("type")
     if kind == "email":
         await asyncio.to_thread(_send_email, channel, subject, content)
         return
-    # Webhook / 钉钉 / 企微都走 HTTP POST，只是 payload 结构不同
     await _send_http(channel, subject, content, alert)
 
 
 async def _send_http(
     channel: dict[str, Any], subject: str, content: str, alert: dict[str, Any]
 ) -> None:
-    """HTTP 推送：先做 SSRF 校验，再按渠道类型构造 payload 发送。
-
-    推送地址由管理员在后台填写、由服务端发起请求，属于典型的 SSRF 攻击面：
-    必须拒绝内网/环回/云元数据地址，否则可被用来探测内网或读取云厂商元数据。
-    自建内网服务请把主机名加入 ``SIEM_NOTIFY_ALLOWED_HOSTS``。
-    """
+    """HTTP 推送：先做 SSRF 校验再发送；内网自建服务需加入 SIEM_NOTIFY_ALLOWED_HOSTS。"""
     url = channel.get("url")
     if not url:
         raise ValueError("未配置推送地址")
 
-    # DNS 解析是阻塞调用，放到线程里避免卡住事件循环
     try:
         await asyncio.to_thread(
             validate_outbound_url, url, allow_env=ALLOWED_HOSTS_ENV, label="通知推送地址"
@@ -253,7 +216,6 @@ async def _send_http(
     elif kind == "wecom":
         payload = {"msgtype": "markdown", "markdown": {"content": content}}
     elif kind == "webhook":
-        # 通用 webhook：直接把告警结构化数据发过去，便于对方程序处理
         payload = {
             "title": subject,
             "content": content,
@@ -284,7 +246,6 @@ async def _send_http(
 
 
 def _send_email(channel: dict[str, Any], subject: str, content: str) -> None:
-    """SMTP 发送邮件（同步实现，由调用方放进线程池）。"""
     host = channel.get("smtp_host")
     if not host:
         raise ValueError("未配置 SMTP 服务器")
@@ -338,7 +299,6 @@ def _send_email(channel: dict[str, Any], subject: str, content: str) -> None:
 
 
 def config_from_dict(raw: dict[str, Any] | None) -> NotifyConfig:
-    """从持久化字典还原配置。"""
     if not raw:
         return NotifyConfig()
     return NotifyConfig(
@@ -351,7 +311,6 @@ def config_from_dict(raw: dict[str, Any] | None) -> NotifyConfig:
 
 
 def load_config(system: Any) -> NotifyConfig:
-    """从系统库加载通知配置。"""
     try:
         return config_from_dict(system.get_value("notify_config"))
     except Exception as exc:  # noqa: BLE001
@@ -360,5 +319,4 @@ def load_config(system: Any) -> NotifyConfig:
 
 
 def save_config(system: Any, config: NotifyConfig) -> None:
-    """持久化通知配置。"""
     system.set_value("notify_config", json.loads(json.dumps(config.__dict__, ensure_ascii=False)))

@@ -1,11 +1,3 @@
-/**
- * 关联分析与溯源：攻击链、攻击路径、失陷资产与影响范围。
- *
- * 把孤立告警串成攻击链，回答三个问题：
- *   1. 谁在攻击、打到哪一步了（攻击链 + 阶段推进）
- *   2. 攻击路径是怎样的、先打谁后打谁（时间轴）
- *   3. 波及了哪些资产、哪些可能已经失陷（影响范围 + 失陷判定）
- */
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Alert,
@@ -30,14 +22,12 @@ import type { AttackChain, CompromisedAsset } from '../api/types';
 import SeverityTag from '../components/SeverityTag';
 import { formatNumber, formatTime } from '../utils/format';
 
-/** 时间范围选项 */
 const RANGE_OPTIONS = [
   { label: '最近 24 小时', value: 24 },
   { label: '最近 3 天', value: 72 },
   { label: '最近 7 天', value: 168 },
 ];
 
-/** 渲染关联与溯源页面。 */
 export default function Trace() {
   const [hours, setHours] = useState(72);
   const [chains, setChains] = useState<AttackChain[]>([]);
@@ -46,7 +36,6 @@ export default function Trace() {
   const [selected, setSelected] = useState<AttackChain | null>(null);
   const [detail, setDetail] = useState<AttackChain | null>(null);
 
-  /** 加载攻击链与失陷资产 */
   const load = useCallback(async () => {
     setLoading(true);
     try {
@@ -58,7 +47,7 @@ export default function Trace() {
       setCompromised(compromisedData.items);
       setSelected(chainData.items[0] ?? null);
     } catch {
-      // 错误提示由 axios 拦截器统一处理
+      // 错误由 axios 拦截器统一提示
     } finally {
       setLoading(false);
     }
@@ -68,7 +57,7 @@ export default function Trace() {
     load();
   }, [load]);
 
-  // 选中攻击链时拉取完整路径
+  // 列表中只有摘要，选中时补拉完整路径
   useEffect(() => {
     if (!selected) {
       setDetail(null);
@@ -90,7 +79,6 @@ export default function Trace() {
       .catch(() => undefined);
   }, [selected, hours]);
 
-  /** 攻击链表格列 */
   const columns: ColumnsType<AttackChain> = useMemo(
     () => [
       {
@@ -166,7 +154,6 @@ export default function Trace() {
     [],
   );
 
-  /** 路径步骤列 */
   const stepColumns: ColumnsType<NonNullable<AttackChain['steps']>[number]> = [
     { title: '#', dataIndex: 'step', width: 50 },
     {

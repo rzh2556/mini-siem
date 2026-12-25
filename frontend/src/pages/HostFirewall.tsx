@@ -1,11 +1,4 @@
-/**
- * 主机防火墙（负责人 / 只读账号视角）：只看我负责主机的 Agent 与封禁记录。
- *
- * - 管理员：看到全部主机（接口返回全部）；
- * - 负责人（operator）：可对本人的负责主机下发封禁/解封（实际由该主机 Agent 执行）；
- * - 只读观察者（viewer）：仅查看，不显示操作按钮。
- * 策略配置（开关/等级/时长/实现）在「系统设置 → 防火墙封禁」由管理员维护。
- */
+/** 主机防火墙：仅覆盖负责主机，封禁/解封由对应主机上的 Agent 执行。 */
 import { useCallback, useEffect, useState } from 'react';
 import {
   Alert,
@@ -44,7 +37,6 @@ const BAN_SECONDS_PRESETS = [
   { value: 604800, label: '7 天' },
 ];
 
-/** 渲染主机防火墙页面。 */
 export default function HostFirewall() {
   const { readOnly, canOperate } = usePermissions();
   const [status, setStatus] = useState<MyFirewallStatus | null>(null);
@@ -63,7 +55,7 @@ export default function HostFirewall() {
       const data = await fetchMyFirewall();
       setStatus(data);
     } catch {
-      // 错误提示由 axios 拦截器统一处理
+      // 错误由 axios 拦截器统一提示
     } finally {
       setLoading(false);
     }
@@ -80,9 +72,8 @@ export default function HostFirewall() {
     label: `${item.hostname}（${item.firewalls.join('/')}${item.privileged ? '' : '，无权限'}）`,
   }));
   const selectedAgent = manualHost ? agents.find((item) => item.hostname === manualHost) : undefined;
-  /** 该主机负责人自己保存的选择（auto 表示未单独指定） */
+  // auto 表示未单独指定，回退到管理员全局默认
   const selectedHostProvider = selectedAgent?.host_provider || 'auto';
-  /** 实际下发给该主机 Agent 的实现：负责人选择 → 管理员全局默认 */
   const selectedEffectiveProvider = selectedHostProvider !== 'auto'
     ? selectedHostProvider
     : String(status?.config?.provider || 'auto');
@@ -109,7 +100,7 @@ export default function HostFirewall() {
       setManualIp('');
       await load();
     } catch {
-      // 错误提示由 axios 拦截器统一处理
+      // 错误由 axios 拦截器统一提示
     } finally {
       setBanning(false);
     }
@@ -126,13 +117,12 @@ export default function HostFirewall() {
       message.success(result.message);
       await load();
     } catch {
-      // 错误提示由 axios 拦截器统一处理
+      // 错误由 axios 拦截器统一提示
     } finally {
       setUnbanning(null);
     }
   };
 
-  /** 负责人为指定主机选择防火墙实现 */
   const handleProviderChange = async (hostname: string, provider: string) => {
     setSavingProvider(hostname);
     try {
@@ -140,7 +130,7 @@ export default function HostFirewall() {
       message.success(result.message);
       await load();
     } catch {
-      // 错误提示由 axios 拦截器统一处理
+      // 错误由 axios 拦截器统一提示
     } finally {
       setSavingProvider(null);
     }

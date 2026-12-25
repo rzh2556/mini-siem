@@ -1,11 +1,3 @@
-/**
- * 资产管理页面：资产清单、筛选、批量标注、自动发现开关提示与「永久忽略」列表。
- *
- * 页面分三个标签页：
- *  1. 资产清单——列表 + 筛选 + 批量标注（重要性 / 责任人 / 部门 / 类型）；
- *  2. 永久忽略——被删除或手工登记后不再自动发现的主机名，可随时解除；
- *  3. 说明——自动发现的规则与字段口径，避免使用者对「为什么这里会多出一台机器」困惑。
- */
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Alert,
@@ -64,7 +56,6 @@ import AssetEditModal from '../components/AssetEditModal';
 import { usePermissions } from '../components/RequireAuth';
 import { formatNumber, formatTime } from '../utils/format';
 
-/** 批量标注弹窗里可设置的字段 */
 interface BulkValues {
   importance?: number;
   asset_type?: string;
@@ -73,7 +64,6 @@ interface BulkValues {
   status?: string;
 }
 
-/** 渲染资产管理页面。 */
 export default function Assets() {
   const { isAdmin } = usePermissions();
   const [items, setItems] = useState<Asset[]>([]);
@@ -82,13 +72,11 @@ export default function Assets() {
   const [autoDiscovery, setAutoDiscovery] = useState(true);
   const [loading, setLoading] = useState(false);
 
-  // 筛选与分页
   const [page, setPage] = useState(1);
   const [size, setSize] = useState(20);
   const [filters, setFilters] = useState<AssetQuery>({ sort: 'last_seen', order: 'desc' });
   const [keyword, setKeyword] = useState('');
 
-  // 选中项与弹窗状态
   const [selectedKeys, setSelectedKeys] = useState<string[]>([]);
   const [editOpen, setEditOpen] = useState(false);
   const [editing, setEditing] = useState<Asset | null>(null);
@@ -98,7 +86,6 @@ export default function Assets() {
   const [ignoredLoading, setIgnoredLoading] = useState(false);
   const [bulkForm] = Form.useForm<BulkValues>();
 
-  /** 加载列表与统计 */
   const load = useCallback(async () => {
     setLoading(true);
     try {
@@ -111,7 +98,7 @@ export default function Assets() {
       setAutoDiscovery(list.auto_discovery);
       setStats(stat);
     } catch {
-      // 错误提示已由 axios 拦截器统一处理
+      // 错误由 axios 拦截器统一提示
     } finally {
       setLoading(false);
     }
@@ -121,7 +108,6 @@ export default function Assets() {
     load();
   }, [load]);
 
-  /** 加载忽略列表 */
   const loadIgnored = useCallback(() => {
     setIgnoredLoading(true);
     fetchIgnoredHosts()
@@ -130,7 +116,6 @@ export default function Assets() {
       .finally(() => setIgnoredLoading(false));
   }, []);
 
-  /** 切换自动发现总开关（走系统设置接口，热生效） */
   const handleToggleDiscovery = (checked: boolean) => {
     saveSettings({ asset_auto_discovery: checked })
       .then(() => {
@@ -140,13 +125,11 @@ export default function Assets() {
       .catch(() => undefined);
   };
 
-  /** 提交筛选条件：关键词走单独输入框，回车或点搜索生效 */
   const handleSearch = (value: string) => {
     setFilters((prev) => ({ ...prev, keyword: value.trim() || undefined }));
     setPage(1);
   };
 
-  /** 删除单个资产 */
   const handleDelete = (asset: Asset) => {
     deleteAsset(asset.id, true)
       .then(() => {
@@ -157,7 +140,6 @@ export default function Assets() {
       .catch(() => undefined);
   };
 
-  /** 批量删除 */
   const handleBulkDelete = () => {
     bulkDeleteAssets(selectedKeys, true)
       .then((result) => {
@@ -169,7 +151,6 @@ export default function Assets() {
       .catch(() => undefined);
   };
 
-  /** 提交批量标注 */
   const handleBulkSubmit = async () => {
     const values = await bulkForm.validateFields();
     const payload = Object.fromEntries(
@@ -190,7 +171,6 @@ export default function Assets() {
       .catch(() => undefined);
   };
 
-  /** 重要性快捷修改：点击星级直接弹出下拉 */
   const handleImportanceChange = (asset: Asset, value: number) => {
     bulkUpdateAssets({ ids: [asset.id], importance: value })
       .then(() => {
@@ -331,12 +311,11 @@ export default function Assets() {
           ),
       },
     ],
-    // handleImportanceChange / handleDelete 均为稳定闭包以外的一次性定义，跟随 items 刷新即可
+    // 按现有的依赖刷新策略，显式收窄依赖数组
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [isAdmin],
   );
 
-  /** 忽略列表表格列 */
   const ignoredColumns: ColumnsType<IgnoredHost> = [
     { title: '主机名', dataIndex: 'hostname', key: 'hostname', width: 220 },
     {
@@ -428,7 +407,6 @@ export default function Assets() {
         </div>
       </div>
 
-      {/* 统计卡片 */}
       <Row gutter={[16, 16]} style={{ marginBottom: 16 }}>
         <Col xs={24} sm={12} lg={6}>
           <Card className="stat-card" size="small">
@@ -551,7 +529,6 @@ export default function Assets() {
                     </Form>
                   </div>
 
-                  {/* 批量操作条：有选中项时才出现，避免空白占位 */}
                   {selectedKeys.length > 0 ? (
                     <Space style={{ marginBottom: 12 }} wrap>
                       <Typography.Text>

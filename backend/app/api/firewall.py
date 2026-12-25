@@ -1,12 +1,4 @@
-"""主机防火墙接口（给负责人 / 只读账号用，按可见主机范围过滤）。
-
-与管理员接口 ``/admin/firewall`` 的区别：
-- 这里的读接口对所有登录账号开放，但只返回账号负责主机（``user_hosts``）的 Agent、封禁记录与指令；
-- 封禁/解封（``POST /firewall/bans``、``DELETE /firewall/bans/{ip}``）允许 operator 操作**自己负责的主机**；
-- **每台主机使用哪种防火墙实现，由该主机的负责人自己选择**
-  （``PUT /firewall/hosts/{hostname}/provider``）；管理员仍可在系统设置里配置全局默认值；
-- 策略配置（开关/等级/时长等）仍只有管理员能改（``/admin/firewall``）。
-"""
+"""主机防火墙接口：按账号负责主机过滤，负责人可为自己的主机选择防火墙实现。"""
 from __future__ import annotations
 
 import logging
@@ -134,11 +126,7 @@ async def set_host_provider(
     payload: HostFirewallProviderUpdate,
     operator: str = Depends(require_operator),
 ) -> dict[str, Any]:
-    """负责人为自己负责的主机选择封禁/解封使用哪种防火墙实现。
-
-    只能设置自己负责的主机；`auto` 表示由该主机 Agent 自选；其余实现必须是该主机
-    Agent 之前上报过的可用防火墙之一（Agent 心跳上报 firewalls 列表）。
-    """
+    """负责人为自己负责的主机选择防火墙实现（auto 表示由 Agent 自选，其余需为该 Agent 上报过的可用实现）。"""
     require_host_access(operator, hostname)
     assert state.system is not None
     provider = payload.provider.strip().lower()

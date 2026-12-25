@@ -1,4 +1,4 @@
-"""日志上报接口：供采集 Agent、第三方脚本推送日志，以及后台上传日志文件解析。"""
+"""日志上报接口：Agent 上报、纯文本接入与日志文件上传解析。"""
 from __future__ import annotations
 
 import logging
@@ -48,7 +48,6 @@ RAW_SOURCE_TYPES = {
 async def ingest_batch(
     payload: IngestRequest, _: None = Depends(require_agent_token)
 ) -> IngestResponse:
-    """接收 Agent 上报的一批日志事件并送入检测管道。"""
     if len(payload.events) > MAX_EVENTS_PER_REQUEST:
         # 明确报错而不是静默截断：采集方能据此拆批重发，而不是永远丢掉尾部数据
         raise HTTPException(
@@ -70,7 +69,6 @@ async def ingest_raw(
     source_type: str = Query(default="syslog", description="日志类型: nginx/apache/ssh/windows/syslog"),
     _: None = Depends(require_agent_token),
 ) -> IngestResponse:
-    """接收纯文本日志（每行一条），便于用 curl / rsyslog 快速接入。"""
     if source_type not in RAW_SOURCE_TYPES:
         raise HTTPException(
             status_code=400,
@@ -89,7 +87,6 @@ async def ingest_raw(
 
 
 async def _read_upload(file: UploadFile) -> bytes:
-    """分块读取上传文件，超过大小上限时抛出 413。"""
     max_bytes = settings.max_upload_mb * 1024 * 1024
     chunks: list[bytes] = []
     size = 0
@@ -111,7 +108,6 @@ async def _read_upload(file: UploadFile) -> bytes:
 
 
 def _decode_text(raw: bytes) -> str:
-    """把文件内容解码成文本，自动兼容 UTF-16（带 BOM）与 GBK 编码。"""
     if raw.startswith(b"\xff\xfe") or raw.startswith(b"\xfe\xff"):
         return raw.decode("utf-16", errors="ignore")
     if raw.startswith(b"\xef\xbb\xbf"):
@@ -125,12 +121,10 @@ def _decode_text(raw: bytes) -> str:
 
 
 def _build_preview(host: str, source_type: str, events: list[IngestEvent]) -> list[UploadPreviewItem]:
-    """对前若干条事件做解析预览，并标注命中的规则 ID。"""
     preview: list[UploadPreviewItem] = []
     for item in events[:PREVIEW_SIZE]:
         event = build_event(host, source_type, item.raw, item.fields)
         if item.timestamp:
-            # 与入库管道保持一致：无时区的采集时间按本地时区理解
             ts = item.timestamp
             event.timestamp = ts if ts.tzinfo else ts.replace(tzinfo=LOCAL_TZ)
         hits = state.engine.evaluate(event)
@@ -150,7 +144,6 @@ def _build_preview(host: str, source_type: str, events: list[IngestEvent]) -> li
 async def _process_events(
     host: str, source_type: str, events: list[IngestEvent], batch_id: str | None = None
 ) -> tuple[int, int]:
-    """分批把解析出的事件送入检测管道，返回 (入库数, 新增告警数)。"""
     accepted = 0
     alerts = 0
     for index in range(0, len(events), UPLOAD_BATCH):
@@ -172,7 +165,6 @@ async def _record_batch(
     alerts: int,
     size_bytes: int,
 ) -> None:
-    """记录本次上传批次元数据，供检索页“上传记录”中查看与整批删除。"""
     now = datetime.now(timezone.utc)
     await state.storage.record_upload_batch(
         {
@@ -197,12 +189,7 @@ async def upload_log_file(
     source_type: str = Form(default="auto", description="日志类型，auto 表示自动识别"),
     _: None = Depends(require_admin),
 ) -> UploadResult:
-    """接收上传的日志文件，按类型解析后送入检测管道，返回解析统计与结果预览。
-
-    支持两类输入：
-    1. 文本日志（Nginx/Apache/SSH/Syslog 等），按行解析；
-    2. Windows 事件日志 .evtx 二进制文件，跨平台解析为结构化事件后按 Windows 规则检测。
-    """
+    """接收上传的日志文件（文本日志或 .evtx）并送入检测管道，返回统计与预览。"""
     if source_type not in VALID_SOURCE_TYPES:
         raise HTTPException(status_code=400, detail=f"不支持的日志类型: {source_type}")
 
@@ -211,11 +198,9 @@ async def upload_log_file(
         raise HTTPException(status_code=400, detail="文件内容为空")
 
     filename = file.filename or "upload.log"
-    # 本次上传的批次号：写入每条日志，之后可按批次整体删除
     batch_id = uuid.uuid4().hex[:12]
     size_bytes = len(raw)
 
-    # ---------------- EVTX 分支：Windows 事件日志二进制 ----------------
     if filename.lower().endswith(".evtx") or is_evtx_content(raw):
         if source_type not in ("auto", "windows"):
             raise HTTPException(status_code=400, detail="EVTX 文件的日志类型必须为 windows（或 auto）")
@@ -252,7 +237,6 @@ async def upload_log_file(
             preview=_build_preview(host, "windows", events),
         )
 
-    # ---------------- 文本日志分支 ----------------
     text = _decode_text(raw)
     if "\x00" in text[:4000]:
         raise HTTPException(
@@ -273,8 +257,6 @@ async def upload_log_file(
     processed = lines[: settings.max_upload_lines]
     events = [IngestEvent(raw=line) for line in processed]
     accepted, alerts = await _process_events(host, resolved_type, events, batch_id)
-    # 因超过 max_upload_lines 被丢弃的行数必须单独计数并回传，否则用户无法区分
-    # “解析失败”与“超限未处理”，会误以为文件已全部入库。
     dropped = max(0, len(lines) - len(processed))
     skipped = len(all_lines) - len(processed)
     if dropped:

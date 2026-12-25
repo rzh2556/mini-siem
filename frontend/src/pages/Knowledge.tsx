@@ -1,6 +1,3 @@
-/**
- * 安全知识库：沉淀处置经验、分析方法与规则说明，支撑分析与决策。
- */
 import { useCallback, useEffect, useState } from 'react';
 import {
   Button,
@@ -26,10 +23,8 @@ import type { KbArticle } from '../api/types';
 import { formatTime } from '../utils/format';
 import { usePermissions } from '../components/RequireAuth';
 
-/** 常用分类 */
 const CATEGORY_SUGGESTIONS = ['处置手册', '分析方法', '规则说明', '攻击手法', '应急响应', '其他'];
 
-/** 渲染知识库页面。 */
 export default function Knowledge() {
   const { isAdmin } = usePermissions();
   const [items, setItems] = useState<KbArticle[]>([]);
@@ -44,7 +39,6 @@ export default function Knowledge() {
   const [editing, setEditing] = useState<KbArticle | null>(null);
   const [form] = Form.useForm();
 
-  /** 加载列表 */
   const load = useCallback(async () => {
     setLoading(true);
     try {
@@ -58,7 +52,7 @@ export default function Knowledge() {
       setTotal(data.total);
       setCategories(data.categories ?? {});
     } catch {
-      // 错误提示由 axios 拦截器统一处理
+      // 错误由 axios 拦截器统一提示
     } finally {
       setLoading(false);
     }
@@ -68,7 +62,7 @@ export default function Knowledge() {
     load();
   }, [load]);
 
-  /** 打开详情（拉完整正文） */
+  // 列表接口不返回完整正文，打开详情时单独拉取
   const openDetail = (article: KbArticle) => {
     setDetail(article);
     fetchArticle(article.id)
@@ -76,7 +70,6 @@ export default function Knowledge() {
       .catch(() => undefined);
   };
 
-  /** 打开编辑器 */
   const openEditor = (article: KbArticle | null) => {
     setEditing(article);
     setEditorOpen(true);
@@ -89,7 +82,6 @@ export default function Knowledge() {
     }
   };
 
-  /** 保存 */
   const handleSave = async () => {
     const values = await form.validateFields();
     const payload = {
@@ -248,7 +240,7 @@ export default function Knowledge() {
               {detail.author || 'system'} · 创建于 {formatTime(detail.created_at)} · 更新于{' '}
               {formatTime(detail.updated_at)}
             </Typography.Paragraph>
-            {/* 正文按纯文本保留换行展示：不引入 Markdown 依赖，避免为一个页面增加打包体积 */}
+            {/* 正文按纯文本保留换行，不引入 Markdown 依赖 */}
             <pre className="json-block" style={{ whiteSpace: 'pre-wrap', wordBreak: 'break-word' }}>
               {detail.content}
             </pre>

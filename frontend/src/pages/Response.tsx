@@ -1,11 +1,3 @@
-/**
- * 自动化响应编排：把「条件 → 动作」串成可复用剧本，告警命中后自动处置。
- *
- * 页面分三个标签页：
- *  1. 剧本——列表 + 编辑器（触发条件、动作序列、演练开关）；
- *  2. 执行记录——每次触发的逐动作结果；
- *  3. 动作说明——可用动作与触发条件的口径说明。
- */
 import { useCallback, useEffect, useState } from 'react';
 import {
   Alert,
@@ -45,7 +37,6 @@ import {
 import type { Playbook, PlaybookRun, PlaybookSavePayload } from '../api/types';
 import { formatTime } from '../utils/format';
 
-/** 动作执行状态颜色 */
 const STATUS_COLORS: Record<string, string> = {
   success: 'green',
   failed: 'red',
@@ -53,7 +44,6 @@ const STATUS_COLORS: Record<string, string> = {
   dry_run: 'blue',
 };
 
-/** 动作状态中文 */
 const STATUS_LABELS: Record<string, string> = {
   success: '成功',
   failed: '失败',
@@ -61,7 +51,6 @@ const STATUS_LABELS: Record<string, string> = {
   dry_run: '演练',
 };
 
-/** 渲染响应编排页面。 */
 export default function Response() {
   const { isAdmin } = usePermissions();
   const [playbooks, setPlaybooks] = useState<Playbook[]>([]);
@@ -79,7 +68,6 @@ export default function Response() {
   const [editorOpen, setEditorOpen] = useState(false);
   const [form] = Form.useForm<PlaybookSavePayload>();
 
-  /** 加载全部数据 */
   const load = useCallback(async () => {
     setLoading(true);
     try {
@@ -95,7 +83,7 @@ export default function Response() {
       setActionTypes(meta.actions);
       setTriggerTypes(meta.triggers);
     } catch {
-      // 错误提示由 axios 拦截器统一处理
+      // 错误由 axios 拦截器统一提示
     } finally {
       setLoading(false);
     }
@@ -105,7 +93,6 @@ export default function Response() {
     load();
   }, [load]);
 
-  /** 打开编辑器 */
   const openEditor = (playbook: Playbook | null) => {
     setEditing(playbook);
     setEditorOpen(true);
@@ -124,7 +111,6 @@ export default function Response() {
     }
   };
 
-  /** 保存剧本 */
   const handleSave = async () => {
     const values = await form.validateFields();
     if (!values.actions || values.actions.length === 0) {
@@ -147,7 +133,6 @@ export default function Response() {
       .catch(() => undefined);
   };
 
-  /** 快捷启停 */
   const toggleEnabled = (playbook: Playbook, enabled: boolean) => {
     updatePlaybook(playbook.id, { ...playbook, enabled })
       .then(() => {
@@ -157,7 +142,6 @@ export default function Response() {
       .catch(() => undefined);
   };
 
-  /** 剧本表格列 */
   const playbookColumns: ColumnsType<Playbook> = [
     {
       title: '剧本',
@@ -260,7 +244,6 @@ export default function Response() {
     },
   ];
 
-  /** 执行记录列 */
   const runColumns: ColumnsType<PlaybookRun> = [
     {
       title: '时间',

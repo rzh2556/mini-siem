@@ -1,4 +1,3 @@
-/** 资产 API：统计、列表、CRUD、批量标注、关联告警与趋势、永久忽略列表。 */
 import client from './client';
 import { cleanParams } from './helpers';
 import type {
@@ -14,13 +13,11 @@ import type {
   IgnoredHost,
 } from './types';
 
-/** 资产统计：总数、来源构成与各维度分布。 */
 export async function fetchAssetStats(): Promise<AssetStats> {
   const { data } = await client.get<AssetStats>('/assets/stats');
   return data;
 }
 
-/** 分页查询资产列表（支持关键词 / 类型 / 重要性 / 部门 / 状态 / 来源筛选）。 */
 export async function fetchAssets(params: AssetQuery): Promise<AssetListResult> {
   const { data } = await client.get<AssetListResult>('/assets', {
     params: cleanParams(params as Record<string, unknown>),
@@ -28,19 +25,16 @@ export async function fetchAssets(params: AssetQuery): Promise<AssetListResult> 
   return data;
 }
 
-/** 新建资产。 */
 export async function createAsset(payload: AssetCreatePayload): Promise<Asset> {
   const { data } = await client.post<Asset>('/assets', payload);
   return data;
 }
 
-/** 更新资产（只提交需要修改的字段）。 */
 export async function updateAsset(id: string, payload: AssetUpdatePayload): Promise<Asset> {
   const { data } = await client.put<Asset>(`/assets/${id}`, payload);
   return data;
 }
 
-/** 批量标注资产（重要性 / 责任人 / 部门 / 类型 / 状态）。 */
 export async function bulkUpdateAssets(
   payload: AssetBulkUpdatePayload,
 ): Promise<{ updated: number }> {
@@ -60,7 +54,6 @@ export async function deleteAsset(
   return data;
 }
 
-/** 批量删除资产。 */
 export async function bulkDeleteAssets(
   ids: string[],
   ignore = true,
@@ -71,7 +64,6 @@ export async function bulkDeleteAssets(
   return data;
 }
 
-/** 该资产的告警列表。 */
 export async function fetchAssetAlerts(
   id: string,
   hours = 168,
@@ -84,7 +76,6 @@ export async function fetchAssetAlerts(
   return data;
 }
 
-/** 该资产的日志量趋势。 */
 export async function fetchAssetTrend(id: string, hours = 24): Promise<AssetTrendResponse> {
   const { data } = await client.get<AssetTrendResponse>(`/assets/${id}/trend`, {
     params: { hours },
@@ -92,13 +83,12 @@ export async function fetchAssetTrend(id: string, hours = 24): Promise<AssetTren
   return data;
 }
 
-/** 永久忽略的主机名列表。 */
 export async function fetchIgnoredHosts(): Promise<IgnoredHost[]> {
   const { data } = await client.get<IgnoredHost[]>('/assets/ignored');
   return data;
 }
 
-/** 新增永久忽略项（若已有同名资产会一并移除）。 */
+/** 已有同名资产会一并移除。 */
 export async function addIgnoredHost(payload: {
   hostname: string;
   note?: string;

@@ -1,12 +1,4 @@
-"""AI 告警分析：按需把「单条告警」连同它的日志样本发给大模型，产出研判结论。
-
-设计要点：
-1. 只在管理员点击「AI 分析」时调用，不自动分析全部告警（成本与数据外发都可控）；
-2. 配置与密钥独立存放在系统库的 kv 表中（键 ``ai_config``），不写入 .env、
-   也绝不进日志；接口对外只返回掩码后的密钥；
-3. 支持所有 OpenAI 兼容接口（DeepSeek/通义/自建 vLLM/Ollama 等）以及 Anthropic
-   Messages 接口；HTTP 直接用 httpx（后端已有依赖），不引入新的第三方包。
-"""
+"""AI 告警分析：按需把单条告警及其有限日志样本发给大模型；密钥只存系统库、对外仅回掩码。"""
 from __future__ import annotations
 
 import asyncio
@@ -18,19 +10,14 @@ import httpx
 
 logger = logging.getLogger(__name__)
 
-# 系统库中保存 AI 配置的键名
 AI_CONFIG_KEY = "ai_config"
-# 密钥掩码后仍保留的尾部字符数，便于管理员确认「是不是同一把钥匙」
 SECRET_TAIL = 4
-# 单条告警最多喂给模型的原始日志条数（防止把整库日志发出去）
 DEFAULT_MAX_SAMPLE_EVENTS = 5
-# 同时进行的分析请求上限：超出直接拒绝，避免刷爆额度与内存
 MAX_CONCURRENT_ANALYSES = 2
 
 
 @dataclass
 class ProviderPreset:
-    """服务商预设：给出默认接口地址与默认模型，用户仍可覆盖。"""
 
     label: str
     base_url: str
@@ -57,7 +44,6 @@ PROVIDERS: dict[str, ProviderPreset] = {
 
 @dataclass
 class AIConfig:
-    """AI 分析的运行配置（密钥不参与日志输出）。"""
 
     enabled: bool = False
     provider: str = "deepseek"
@@ -73,35 +59,28 @@ class AIConfig:
 
     @property
     def preset(self) -> ProviderPreset:
-        """取当前服务商预设（未知服务商退化为自定义）。"""
         return PROVIDERS.get(self.provider, PROVIDERS["custom"])
 
     @property
     def protocol(self) -> str:
-        """请求协议：openai 或 anthropic。"""
         return self.preset.protocol
 
     @property
     def effective_base_url(self) -> str:
-        """实际使用的接口地址（用户未填则用预设）。"""
         return (self.base_url or self.preset.base_url).rstrip("/")
 
     @property
     def effective_model(self) -> str:
-        """实际使用的模型名（用户未填则用预设）。"""
         return self.model or self.preset.model
 
     def is_ready(self) -> bool:
-        """配置是否足以发起一次分析。"""
         if not self.enabled:
             return False
         if not self.effective_base_url or not self.effective_model:
             return False
-        # 本地 Ollama 通常不需要密钥
         return bool(self.api_key) or self.provider == "ollama"
 
     def public(self) -> dict[str, Any]:
-        """对外展示用配置：密钥只回掩码；未配置时回空串以便前端区分「没配过」。"""
         data = asdict(self)
         data.pop("extra", None)
         data["api_key"] = mask_secret(self.api_key)
@@ -115,7 +94,6 @@ class AIConfig:
 
 
 def mask_secret(secret: str) -> str:
-    """把密钥掩码成 ``sk-****abcd`` 形式；空值原样返回空串。"""
     if not secret:
         return ""
     if len(secret) <= SECRET_TAIL:
@@ -124,7 +102,6 @@ def mask_secret(secret: str) -> str:
 
 
 def config_from_dict(raw: dict[str, Any] | None) -> AIConfig:
-    """从字典构造配置，忽略未知键，容忍类型不一致的历史数据。"""
     if not raw:
         return AIConfig()
     known = {f for f in AIConfig.__dataclass_fields__ if f != "extra"}
@@ -150,7 +127,7 @@ def config_from_dict(raw: dict[str, Any] | None) -> AIConfig:
 
 
 def load_config(system: Any) -> AIConfig:
-    """从系统库读取 AI 配置（读不到或解析失败时返回默认配置）。"""
+    """从系统库读取 AI 配置；读不到或解析失败时返回默认配置。"""
     try:
         raw = system.get_value(AI_CONFIG_KEY)
     except Exception as exc:  # 配置损坏不应影响告警分析之外的任何功能
@@ -160,17 +137,14 @@ def load_config(system: Any) -> AIConfig:
 
 
 def save_config(system: Any, config: AIConfig) -> None:
-    """把 AI 配置写回系统库。"""
     payload = asdict(config)
     payload.pop("extra", None)
     system.set_value(AI_CONFIG_KEY, payload)
 
 
-# ---------------- 每个账号自己的 AI 配置 ----------------
 
 
 def get_user_config(system: Any, username: str) -> AIConfig:
-    """读取某账号的个人 AI 配置（不存在返回未启用的默认配置）。"""
     try:
         raw = system.get_user_ai_config(username)
     except Exception as exc:  # noqa: BLE001 - 读取失败按未配置处理
@@ -180,7 +154,6 @@ def get_user_config(system: Any, username: str) -> AIConfig:
 
 
 def save_user_config(system: Any, username: str, config: AIConfig) -> None:
-    """保存某账号的个人 AI 配置。"""
     payload = asdict(config)
     payload.pop("extra", None)
     system.save_user_ai_config(username, payload)
@@ -189,14 +162,7 @@ def save_user_config(system: Any, username: str, config: AIConfig) -> None:
 def resolve_for_user(
     system: Any, admin_config: AIConfig, username: str, role: str = "operator"
 ) -> tuple[AIConfig, str]:
-    """决定某账号做 AI 研判时使用哪一套配置，返回 (配置, 来源)。
-
-    优先级：
-    1. 账号自己的个人 API（个人设置里启用且完整）→ 来源 personal；
-    2. 管理员 API：仅当账号是管理员，或被管理员在「用户管理」里授权
-       （users.admin_ai=1）时可用 → 来源 admin；
-    3. 都没有则抛 AIError(400) 提示去「个人设置」配置自己的 API。
-    """
+    """选择 AI 配置：账号个人 API 优先；否则仅管理员或被授予 admin_ai 的账号可用管理员 API。"""
     personal = get_user_config(system, username)
     if personal.is_ready():
         return personal, "personal"
@@ -222,10 +188,6 @@ def resolve_for_user(
 
 
 def apply_update(config: AIConfig, changes: dict[str, Any]) -> AIConfig:
-    """把管理接口传来的增量字段合并进现有配置。
-
-    特殊约定：``api_key`` 为 None 表示「不修改」，为空串表示「清空」。
-    """
     data = asdict(config)
     for key, value in changes.items():
         if key not in data or value is None:
@@ -236,7 +198,6 @@ def apply_update(config: AIConfig, changes: dict[str, Any]) -> AIConfig:
     return config_from_dict(data)
 
 
-# ---------------------------------------------------------------- 提示词
 
 
 SYSTEM_PROMPT = (
@@ -253,7 +214,6 @@ SYSTEM_PROMPT = (
 
 
 def build_prompt(alert: dict[str, Any], config: AIConfig) -> str:
-    """把一条告警（含有限条日志样本）拼成给模型的用户消息。"""
     samples = alert.get("samples") or []
     try:
         limit = int(config.max_sample_events)
@@ -306,7 +266,6 @@ def build_prompt(alert: dict[str, Any], config: AIConfig) -> str:
     return "\n".join(lines)
 
 
-# ---------------------------------------------------------------- 模型调用
 
 
 class AIError(Exception):
@@ -319,7 +278,6 @@ class AIError(Exception):
 
 
 def _extract_text(body: dict[str, Any], protocol: str) -> str:
-    """按协议从响应体中取出正文文本。"""
     if protocol == "anthropic":
         blocks = body.get("content") or []
         parts = [b.get("text", "") for b in blocks if isinstance(b, dict) and b.get("type") == "text"]
@@ -331,7 +289,6 @@ def _extract_text(body: dict[str, Any], protocol: str) -> str:
 
 
 async def complete(config: AIConfig, prompt: str, timeout: float | None = None) -> str:
-    """调用大模型补全，返回正文文本；失败抛 AIError。"""
     if not config.effective_base_url:
         raise AIError("未配置接口地址（base_url）", status_code=400)
     if not config.effective_model:
@@ -407,10 +364,8 @@ async def complete(config: AIConfig, prompt: str, timeout: float | None = None) 
 
 
 class AnalysisGate:
-    """限制并发分析数量，避免一次点太多把额度与内存打满。"""
 
     def __init__(self, limit: int = MAX_CONCURRENT_ANALYSES) -> None:
-        """初始化并发上限。"""
         self._semaphore = asyncio.Semaphore(limit)
         self._limit = limit
         self._active = 0

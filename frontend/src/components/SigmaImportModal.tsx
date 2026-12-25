@@ -1,4 +1,3 @@
-/** Sigma 规则导入弹窗：上传/粘贴 Sigma YAML，转换为内部规则并展示逐条导入结果。 */
 import { useState } from 'react';
 import {
   Alert,
@@ -22,18 +21,16 @@ import type { SigmaImportItem, SigmaImportResponse } from '../api/types';
 interface SigmaImportModalProps {
   open: boolean;
   onClose: () => void;
-  /** 导入成功后回调（用于刷新规则列表） */
+  /** 仅在实际导入至少一条规则后回调，用于刷新规则列表。 */
   onImported: () => void;
 }
 
-/** 单条结果状态对应的标签颜色与文案 */
 const STATUS_META: Record<SigmaImportItem['status'], { color: string; text: string }> = {
   imported: { color: 'success', text: '已导入' },
   skipped: { color: 'warning', text: '已跳过' },
   error: { color: 'error', text: '失败' },
 };
 
-/** 渲染 Sigma 规则导入弹窗。 */
 export default function SigmaImportModal({ open, onClose, onImported }: SigmaImportModalProps) {
   const [content, setContent] = useState('');
   const [fileList, setFileList] = useState<UploadFile[]>([]);
@@ -41,7 +38,6 @@ export default function SigmaImportModal({ open, onClose, onImported }: SigmaImp
   const [submitting, setSubmitting] = useState(false);
   const [result, setResult] = useState<SigmaImportResponse | null>(null);
 
-  /** 关闭并重置全部状态。 */
   const handleClose = () => {
     setContent('');
     setFileList([]);
@@ -50,7 +46,7 @@ export default function SigmaImportModal({ open, onClose, onImported }: SigmaImp
     onClose();
   };
 
-  /** 读取选中的 .yml/.yaml 文件文本并填充到粘贴框。 */
+  // 读取文件文本到粘贴框，不自动上传
   const readFile = (file: File) => {
     const reader = new FileReader();
     reader.onload = () => {
@@ -61,7 +57,6 @@ export default function SigmaImportModal({ open, onClose, onImported }: SigmaImp
     reader.readAsText(file, 'utf-8');
   };
 
-  /** 提交导入并展示逐条结果。 */
   const handleImport = () => {
     if (!content.trim()) {
       message.warning('请先选择 Sigma YAML 文件或粘贴规则内容');
@@ -78,11 +73,10 @@ export default function SigmaImportModal({ open, onClose, onImported }: SigmaImp
           message.warning('没有可导入的规则，请查看逐条结果');
         }
       })
-      .catch(() => undefined) // 错误提示由 axios 拦截器统一处理
+      .catch(() => undefined) // 错误由 axios 拦截器统一提示
       .finally(() => setSubmitting(false));
   };
 
-  /** 结果表格列定义。 */
   const columns: ColumnsType<SigmaImportItem> = [
     {
       title: '状态',
@@ -174,7 +168,7 @@ export default function SigmaImportModal({ open, onClose, onImported }: SigmaImp
         beforeUpload={(file) => {
           setFileList([file]);
           readFile(file);
-          return false; // 阻止 antd 自动上传，仅读取文本
+          return false; // 阻止 antd 自动上传
         }}
         onRemove={() => {
           setFileList([]);

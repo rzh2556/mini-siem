@@ -1,9 +1,4 @@
-/**
- * 配置合规检查：基于已采集日志推断主机是否符合安全基线。
- *
- * 明确区分三种结果：通过 / 不通过 / 无法判断。没有对应日志时显示「无法判断」而不是
- * 假装通过——这决定了这份合规报告能不能当证据用。
- */
+/** 缺少对应日志时显示「无法判断」而非「通过」。 */
 import { useCallback, useEffect, useState } from 'react';
 import {
   Alert,
@@ -34,14 +29,12 @@ import type { ComplianceBaseline, ComplianceResult, ComplianceStats } from '../a
 import { formatNumber } from '../utils/format';
 import { usePermissions } from '../components/RequireAuth';
 
-/** 检查时间范围选项 */
 const HOURS_OPTIONS = [
   { label: '最近 7 天', value: 168 },
   { label: '最近 30 天', value: 720 },
   { label: '最近 90 天', value: 2160 },
 ];
 
-/** 渲染配置合规页面。 */
 export default function Compliance() {
   const { isAdmin } = usePermissions();
   const [baselines, setBaselines] = useState<ComplianceBaseline[]>([]);
@@ -52,7 +45,6 @@ export default function Compliance() {
   const [running, setRunning] = useState(false);
   const [loading, setLoading] = useState(false);
 
-  /** 加载基线定义、历史结果与统计 */
   const load = useCallback(async () => {
     setLoading(true);
     try {
@@ -65,7 +57,7 @@ export default function Compliance() {
       setResults(resultData.items);
       setStats(statData);
     } catch {
-      // 错误提示由 axios 拦截器统一处理
+      // 错误由 axios 拦截器统一提示
     } finally {
       setLoading(false);
     }
@@ -75,7 +67,6 @@ export default function Compliance() {
     load();
   }, [load]);
 
-  /** 执行检查 */
   const handleRun = () => {
     setRunning(true);
     runComplianceCheck({ baseline: baselineKey, hours })
@@ -91,7 +82,6 @@ export default function Compliance() {
       .finally(() => setRunning(false));
   };
 
-  /** 结果表格列 */
   const columns: ColumnsType<ComplianceResult> = [
     {
       title: '主机',

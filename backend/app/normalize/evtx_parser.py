@@ -1,10 +1,4 @@
-"""Windows EVTX 事件日志文件解析（跨平台，纯 Python）。
-
-服务端通常运行在 Linux 上，无法像 Windows Agent 那样调用 win32evtlog，
-因此这里使用 python-evtx 库直接解析 .evtx 二进制文件，再按与 Agent
-完全一致的字段口径（见 agent/siem_agent.py 的 parse_windows_xml）
-提取结构化字段，复用 parse_windows 归一化逻辑。
-"""
+"""跨平台纯 Python 解析 Windows EVTX 文件（python-evtx），字段口径与 Agent 端一致。"""
 from __future__ import annotations
 
 import logging
@@ -33,10 +27,8 @@ logger = logging.getLogger(__name__)
 if not _HAS_DEFUSED_XML:
     logger.debug("defusedxml 未安装，EVTX XML 解析回退到标准库（缺少实体膨胀防护）")
 
-# Windows 事件 XML 的命名空间
 EVT_NS = {"e": "http://schemas.microsoft.com/win/2004/08/events/event"}
 
-# EventData 字段名 -> 归一化字段，与采集 Agent 保持一致
 FIELD_ALIASES: dict[str, list[str]] = {
     "user": ["TargetUserName", "SubjectUserName", "NewTargetUserName", "MemberName", "param1"],
     "src_ip": ["IpAddress", "ClientAddress", "SourceNetworkAddress"],
@@ -52,16 +44,13 @@ _FRACTION_RE = re.compile(r"(\.\d{1,7})(?=Z|[+-]\d{2}:?\d{2}$)")
 
 
 def is_evtx_content(raw: bytes) -> bool:
-    """根据文件头魔数判断是否为 EVTX 二进制文件。"""
     return raw[:8] == EVTX_MAGIC
 
 
 def _parse_system_time(value: str | None) -> datetime | None:
-    """解析 Windows 事件的 SystemTime（如 2024-05-01T12:00:00.123456Z）。"""
     if not value:
         return None
     normalized = _FRACTION_RE.sub(lambda m: (m.group(1)[:7]).ljust(7, "0"), value)
-    # 上面把小数秒补齐到 6 位（含小数点共 7 个字符）
     try:
         parsed = datetime.fromisoformat(normalized.replace("Z", "+00:00"))
     except ValueError:
@@ -74,7 +63,6 @@ def _parse_system_time(value: str | None) -> datetime | None:
 
 
 def _parse_record_xml(xml_str: str) -> dict[str, Any] | None:
-    """解析单条事件 XML，返回 {raw, fields, timestamp}；结构非法时返回 None。"""
     root = ET.fromstring(xml_str)
     system = root.find("e:System", EVT_NS)
     if system is None:
@@ -123,15 +111,7 @@ def _parse_record_xml(xml_str: str) -> dict[str, Any] | None:
 
 
 def parse_evtx(raw: bytes, max_records: int) -> tuple[list[dict[str, Any]], int]:
-    """解析 EVTX 文件内容。
-
-    返回 (事件列表, 跳过条数)。每条事件为 {raw, fields, timestamp}，
-    可直接组装成 IngestEvent。损坏的单条记录计入跳过数，不影响其他记录。
-
-    记录数达到 `max_records` 后立即停止读取（不继续解析剩余记录），
-    截断情况会写一条 warning 日志；返回值类型保持不变。
-    """
-    # 延迟导入：未使用 EVTX 上传时无需加载该依赖
+    """解析 EVTX 文件，返回 (事件列表, 跳过条数)；达到 max_records 即停止读取，损坏记录计入跳过数。"""
     from Evtx.Evtx import Evtx
 
     events: list[dict[str, Any]] = []
@@ -145,7 +125,6 @@ def parse_evtx(raw: bytes, max_records: int) -> tuple[list[dict[str, Any]], int]
             tmp_file.write(raw)
         with Evtx(tmp_path) as log:
             for index, record in enumerate(log.records()):
-                # 达到上限立刻 break：继续遍历会白白解析整个文件（大文件可达数百 MB）
                 if max_records >= 0 and index >= max_records:
                     truncated = True
                     break

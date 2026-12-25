@@ -32,16 +32,11 @@ MAX_OUTBOX_ITEMS = 5000
 
 
 class Outbox:
-    """上报失败的批次落盘到状态目录，下次启动/下一轮先补传。
-
-    文件格式：每行一个 JSON：``{"source_type": str, "events": [...]}``。
-    """
 
     def __init__(self, state_dir: Path) -> None:
         self.path = Path(state_dir) / "outbox.jsonl"
 
     def append(self, source_type: str, events: list[dict]) -> int:
-        """追加一批事件到本地缓存，返回当前缓存条数。"""
         if not events:
             return self.count()
         try:
@@ -75,7 +70,6 @@ class Outbox:
         return len(self._read_lines())
 
     def flush(self, reporter: Any, batch_size: int = 500) -> int:
-        """尝试补传缓存中的批次，返回成功补传的事件条数。失败则保留剩余缓存。"""
         lines = self._read_lines()
         if not lines:
             return 0
@@ -112,7 +106,6 @@ class Outbox:
 
 
 def _listening_ports() -> list[int]:
-    """获取本机监听端口（尽量用标准库/系统命令；失败返回空列表）。"""
     ports: set[int] = set()
     if os.name == "nt":
         try:
@@ -132,7 +125,6 @@ def _listening_ports() -> list[int]:
         except (OSError, subprocess.SubprocessError):
             pass
         return sorted(ports)
-    # Linux: 读 /proc/net/tcp 与 tcp6（状态 0A = LISTEN）
     for name in ("/proc/net/tcp", "/proc/net/tcp6"):
         try:
             with open(name, "r", encoding="utf-8", errors="ignore") as handle:
@@ -162,7 +154,6 @@ def _listening_ports() -> list[int]:
 
 
 def collect_assets() -> dict[str, Any]:
-    """采集本机静态资产信息（主机名/IP/MAC/系统/内核/运行时长/监听端口）。"""
     hostname = socket.gethostname()
     ips: list[str] = []
     try:
@@ -200,11 +191,6 @@ def collect_assets() -> dict[str, Any]:
 
 
 def apply_remote_config(base: dict[str, Any], remote: dict[str, Any]) -> dict[str, Any]:
-    """把服务端下发的远程配置合并进本地配置（返回新配置，不修改入参）。
-
-    支持：sources（启用的采集源名称列表）、interval、max_bytes_per_round、max_events_per_round。
-    其它字段忽略。remote 为空时原样返回 base。
-    """
     if not remote or not isinstance(remote, dict):
         return base
     merged = json.loads(json.dumps(base, ensure_ascii=False))
@@ -226,10 +212,6 @@ def apply_remote_config(base: dict[str, Any], remote: dict[str, Any]) -> dict[st
 
 
 def perform_upgrade(url: str, sha256: str, version: str, target_file: Path | None = None) -> tuple[bool, str]:
-    """下载新版本 Agent 文件，校验 sha256 后替换自身。
-
-    返回 (是否成功, 消息)。替换后当前进程仍在跑旧代码，重启 Agent 生效。
-    """
     target = Path(target_file or Path(__file__).resolve().parent / "siem_agent.py")
     if not url:
         return False, "升级地址为空"
@@ -242,7 +224,6 @@ def perform_upgrade(url: str, sha256: str, version: str, target_file: Path | Non
             digest = hashlib.sha256(data).hexdigest()
             if digest.lower() != sha256.strip().lower():
                 return False, f"校验失败：下载文件 sha256={digest} 与声明的 {sha256} 不一致"
-        # 简单校验是 Python 源码
         if b"def main(" not in data:
             return False, "下载内容不是有效的 Agent 文件"
         tmp.write_bytes(data)

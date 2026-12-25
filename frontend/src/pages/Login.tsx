@@ -1,4 +1,3 @@
-/** 登录页：左侧品牌介绍 + 右侧登录卡片；默认密码首次登录时强制修改。 */
 import { useState } from 'react';
 import type { AxiosError } from 'axios';
 import { Button, Card, Form, Input, Typography } from 'antd';
@@ -15,7 +14,6 @@ import { saveToken } from '../api/client';
 /** 与后端保持一致的密码长度约束，避免前后端规则漂移 */
 const MIN_PASSWORD_LENGTH = 8;
 
-/** 左侧品牌区的要点文案 */
 const HIGHLIGHTS = [
   '多源日志统一归一化：Nginx、Apache、SSH、Windows 事件',
   '27 条内置检测规则，支持阈值统计与首次出现检测',
@@ -33,27 +31,21 @@ interface ChangeFormValues {
   confirmPassword: string;
 }
 
-/** 从 axios 错误中提取后端 detail 文案。 */
 function extractError(error: unknown): string {
   const axiosError = error as AxiosError<{ detail?: unknown }>;
   const detail = axiosError.response?.data?.detail;
   return typeof detail === 'string' && detail ? detail : '登录失败，请稍后重试';
 }
 
-/**
- * 校验登录后的跳转目标。
- * redirect 来自地址栏，属于不可信输入：必须是以单个 `/` 开头的站内路径，
- * 否则 `//evil.com`、`/\evil.com` 会被浏览器当成外站地址，形成开放重定向。
- */
+/** 只允许站内路径，防止 //evil.com 或 /\evil.com 造成开放重定向。 */
 function safeRedirect(raw: string): string {
   if (!raw.startsWith('/') || raw.startsWith('//') || raw.includes('\\')) {
     return '/';
   }
-  // 回到登录页本身没有意义，直接进首页
+  // 避免登录成功后再次跳回登录页
   return raw.startsWith('/login') ? '/' : raw;
 }
 
-/** 渲染登录页。 */
 export default function Login() {
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
@@ -62,17 +54,15 @@ export default function Login() {
   const [loading, setLoading] = useState(false);
   const [changing, setChanging] = useState(false);
   const [loginError, setLoginError] = useState('');
-  // 首次登录强制改密时保存刚登录成功的凭证上下文
+  // 强制改密时需要原密码，登录成功后暂存在内存里
   const [session, setSession] = useState<{ username: string; password: string } | null>(null);
   const [loginForm] = Form.useForm<LoginFormValues>();
   const [changeForm] = Form.useForm<ChangeFormValues>();
 
-  /** 登录成功后的统一跳转。 */
   const enterApp = () => {
     navigate(safeRedirect(redirectTarget), { replace: true });
   };
 
-  /** 提交登录表单。 */
   const handleLogin = async (values: LoginFormValues) => {
     setLoginError('');
     setLoading(true);
@@ -94,7 +84,6 @@ export default function Login() {
     }
   };
 
-  /** 首次登录场景下提交新密码。 */
   const handleChangePassword = async (values: ChangeFormValues) => {
     setChanging(true);
     try {
@@ -102,11 +91,11 @@ export default function Login() {
         old_password: values.oldPassword,
         new_password: values.newPassword,
       });
-      // 改密后后端作废旧令牌，必须换成响应里的新令牌，否则进主页立刻 401 被弹回登录页
+      // 改密后后端作废旧令牌，必须换成响应里的新令牌
       saveToken(result.access_token);
       enterApp();
     } catch {
-      // 错误提示由 axios 拦截器统一处理
+      // 错误由 axios 拦截器统一提示
     } finally {
       setChanging(false);
     }

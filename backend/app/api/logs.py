@@ -33,7 +33,6 @@ async def search_logs(
     size: int = Query(default=20, ge=1, le=200),
     operator: str = Depends(require_api_token),
 ) -> dict[str, Any]:
-    """按多条件检索归一化日志，返回分页结果。"""
     filters: list[dict[str, Any]] = []
     for field, value in (
         ("source_type", source_type),
@@ -50,7 +49,6 @@ async def search_logs(
         filters.append({"term": {"matched_rules": matched_rule}})
     if time_filter := time_range_filter("@timestamp", parse_time(time_from), parse_time(time_to)):
         filters.append(time_filter)
-    # 数据范围：非管理员只能检索自己负责主机的日志（与用户指定的 host 取交集）
     scope = host_filter(operator, host)
     if scope:
         filters.append(scope)
@@ -96,10 +94,6 @@ async def log_filters(
     hours: int = Query(default=24, ge=1, le=720),
     operator: str = Depends(require_api_token),
 ) -> dict[str, Any]:
-    """返回最近一段时间内出现过的日志类型、主机、等级，供前端下拉框使用。
-
-    只汇总当前账号可见范围内的主机，避免通过筛选项泄露其它主机的存在。
-    """
     start = parse_time(f"{hours}h")
     query: dict[str, Any] = {"range": {"@timestamp": {"gte": start.isoformat()}}}
     scope = host_filter(operator)
@@ -127,7 +121,6 @@ async def list_upload_batches(
     size: int = Query(default=20, ge=1, le=100),
     operator: str = Depends(require_api_token),
 ) -> dict[str, Any]:
-    """返回历史日志文件上传记录（非管理员只看自己负责主机的上传批次）。"""
     return await state.storage.list_upload_batches(
         page=page, size=size, hostnames=visible_hosts(operator)
     )
@@ -137,14 +130,12 @@ async def list_upload_batches(
 async def delete_upload_batch(
     batch_id: str, _: str = Depends(require_admin)
 ) -> dict[str, Any]:
-    """删除某次上传文件产生的全部日志，批次记录一并移除。"""
     deleted = await state.storage.delete_upload_batch(batch_id)
     return {"deleted": deleted}
 
 
 @router.delete("/{log_id}", response_model=DeleteResult, summary="删除单条日志")
 async def delete_log(log_id: str, _: str = Depends(require_admin)) -> dict[str, Any]:
-    """按日志 ID 删除单条日志。"""
     if not await state.storage.delete_log(log_id):
         raise HTTPException(status_code=404, detail="日志不存在或已被删除")
     return {"deleted": 1}
@@ -154,11 +145,9 @@ async def delete_log(log_id: str, _: str = Depends(require_admin)) -> dict[str, 
 async def bulk_delete_logs(
     payload: BulkLogDelete, _: str = Depends(require_admin)
 ) -> dict[str, Any]:
-    """按日志 ID 列表批量删除日志，返回实际删除条数。"""
     return {"deleted": await state.storage.delete_logs(payload.ids)}
 
 
 @router.post("/purge", response_model=DeleteResult, summary="清空全部日志")
 async def purge_logs(_: str = Depends(require_admin)) -> dict[str, Any]:
-    """一次性清空日志库中的全部日志与上传批次记录（不影响告警）。"""
     return {"deleted": await state.storage.purge_logs()}

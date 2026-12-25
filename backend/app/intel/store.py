@@ -1,15 +1,4 @@
-"""威胁情报：IOC 库、匹配与风险分加权。
-
-设计要点：
-
-- **IOC 类型**：ip / domain / url / hash / user_agent。IP 与域名是最高频的两类；
-- **TTL**：IOC 带 ``expires_at``，过期后自动失效（不真删，便于复查情报源质量）；
-- **匹配**：日志入库时用事件里的 src_ip / dst_ip / url / user_agent 去比对，
-  命中则给告警打 ``threat_intel`` 标签并提升风险分（由 aggregator 完成）；
-- **命中计数**：记录命中次数与最近命中时间，用于后续评估情报质量。
-
-匹配走内存索引（启动时载入全部未过期 IOC），避免在日志热路径上查库。
-"""
+"""威胁情报：IOC 库、内存索引匹配与风险分加权；IOC 过期后自动失效。"""
 from __future__ import annotations
 
 import logging
@@ -26,7 +15,6 @@ _DOMAIN_RE = re.compile(r"\b(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,2
 _HASH_RE = re.compile(r"\b[0-9a-fA-F]{32,64}\b")
 
 IOC_TYPES = ("ip", "domain", "url", "hash", "user_agent")
-# 威胁类型
 THREAT_TYPES = (
     "malware",      # 恶意软件
     "botnet",       # 僵尸网络
@@ -55,7 +43,6 @@ REFRESH_SECONDS = 60
 
 
 def now_iso() -> str:
-    """统一时间字符串。"""
     return datetime.now(timezone.utc).isoformat()
 
 
@@ -64,10 +51,8 @@ class IntelError(ValueError):
 
 
 class IntelStore:
-    """IOC 库：增删查、批量导入、内存索引与匹配。"""
 
     def __init__(self, conn, lock: threading.RLock) -> None:
-        """复用 ops.db 的连接与锁。"""
         self._conn = conn
         self._lock = lock
         self._index: dict[str, set[str]] = {t: set() for t in IOC_TYPES}
@@ -75,10 +60,8 @@ class IntelStore:
         self._loaded_at: datetime | None = None
         self.refresh(force=True)
 
-    # ---------------- 内存索引 ----------------
 
     def refresh(self, force: bool = False) -> int:
-        """重新载入未过期 IOC 到内存索引，返回索引条目数。"""
         now = datetime.now(timezone.utc)
         if not force and self._loaded_at and (now - self._loaded_at).total_seconds() < REFRESH_SECONDS:
             return sum(len(values) for values in self._index.values())
@@ -102,12 +85,6 @@ class IntelStore:
         return sum(len(values) for values in index.values())
 
     def match(self, event: Any) -> dict[str, Any] | None:
-        """用一条日志事件比对 IOC，命中返回情报信息，否则 None。
-
-        只比对最关键的几类实体：源/目的 IP、URL、User-Agent。
-        用精确匹配而不是子串匹配：子串匹配在 URL 上误报率极高。
-        """
-        # 每次匹配前尝试刷新（refresh 内部有 60 秒节流）：否则过期 IOC 会一直留在内存索引里
         self.refresh()
         candidates: list[tuple[str, str]] = []
         for ip in (getattr(event, "src_ip", None), getattr(event, "dst_ip", None)):
@@ -123,10 +100,8 @@ class IntelStore:
             if hostname:
                 candidates.append(("domain", hostname.lower()))
         if getattr(event, "user_agent", None):
-            # UA 取前 120 字符做归一化，避免长 UA 尾部差异导致漏匹配
             candidates.append(("user_agent", str(event.user_agent).lower()[:120]))
 
-        # 域名 / 哈希：日志事件没有独立字段，从原文里提取候选再精确比对
         if self._index.get("domain") or self._index.get("hash"):
             text = f"{getattr(event, 'message', None) or ''}\n{getattr(event, 'raw', None) or ''}"
             if text:
@@ -149,7 +124,6 @@ class IntelStore:
         return None
 
     def record_hit(self, ioc_type: str, value: str) -> None:
-        """累加某个 IOC 的命中计数（异步旁路，失败只记日志）。"""
         try:
             with self._lock:
                 self._conn.execute(
@@ -161,7 +135,6 @@ class IntelStore:
         except Exception as exc:  # noqa: BLE001 - 统计失败不影响检测
             logger.debug("记录情报命中失败：%s", exc)
 
-    # ---------------- CRUD ----------------
 
     def add(
         self,
@@ -174,7 +147,6 @@ class IntelStore:
         ttl_days: int | None = None,
         operator: str | None = None,
     ) -> dict[str, Any]:
-        """新增或更新一条 IOC（同类型同值视为同一条，更新其属性）。"""
         self._validate(ioc_type, value, threat)
         expires = (
             (datetime.now(timezone.utc) + timedelta(days=ttl_days)).isoformat()
@@ -195,7 +167,6 @@ class IntelStore:
         return self.get(ioc_type, value)  # type: ignore[return-value]
 
     def bulk_import(self, items: list[dict[str, Any]], source: str | None = None) -> dict[str, int]:
-        """批量导入 IOC，返回 {imported, updated, skipped}。"""
         imported = updated = skipped = 0
         with self._lock:
             existing = {
@@ -232,7 +203,6 @@ class IntelStore:
 
     @staticmethod
     def _validate(ioc_type: str, value: str, threat: str) -> None:
-        """校验 IOC 类型、值与威胁类型。"""
         if ioc_type not in IOC_TYPES:
             raise IntelError(f"不支持的 IOC 类型：{ioc_type}")
         if not (value or "").strip():
@@ -241,7 +211,6 @@ class IntelStore:
             raise IntelError(f"不支持的威胁类型：{threat}")
 
     def get(self, ioc_type: str, value: str) -> dict[str, Any] | None:
-        """按类型与值读取一条 IOC。"""
         with self._lock:
             row = self._conn.execute(
                 "SELECT * FROM iocs WHERE ioc_type = ? AND value = ?", (ioc_type, value.strip())
@@ -257,7 +226,6 @@ class IntelStore:
         keyword: str | None = None,
         active_only: bool = True,
     ) -> tuple[int, list[dict[str, Any]]]:
-        """分页查询 IOC。"""
         clauses: list[str] = []
         params: list[Any] = []
         if ioc_type:
@@ -285,7 +253,6 @@ class IntelStore:
         return total, [dict(row) for row in rows]
 
     def stats(self) -> dict[str, Any]:
-        """情报统计：各类型数量、活跃数、过期数、命中 TOP。"""
         now = now_iso()
         with self._lock:
             by_type = {
@@ -319,7 +286,6 @@ class IntelStore:
         }
 
     def delete(self, ioc_id: int) -> bool:
-        """删除一条 IOC。"""
         with self._lock:
             cursor = self._conn.execute("DELETE FROM iocs WHERE id = ?", (ioc_id,))
             self._conn.commit()

@@ -1,14 +1,4 @@
-"""数据可见范围（按主机归属限定）。
-
-规则很简单：
-- 管理员（admin）与静态 API_TOKEN：不受限，可访问全部主机数据；
-- 其他账号（operator / viewer）：只能看到分配给自己的主机（``user_hosts`` 表），
-  未分配任何主机时相当于「无可见数据」（返回空结果，而不是全量）。
-
-范围以「主机名集合」表达。所有读接口把用户传进来的 host 条件与范围取交集：
-- 若指定了不在范围内的 host，直接得到空结果；
-- 若未指定，则只能看到范围内的主机。
-"""
+"""数据可见范围（按主机归属限定）：管理员与 API_TOKEN 不受限，其他账号只能看到分配给自己的主机（空列表表示无数据）。"""
 from __future__ import annotations
 
 from typing import Any
@@ -33,11 +23,7 @@ def visible_hosts(username: str) -> list[str] | None:
 
 
 def resolve_hosts(username: str, host: str | None = None) -> list[str] | None:
-    """把「用户指定的 host」与「可见范围」求交集。
-
-    返回 None 表示不限（管理员且未指定 host）；返回列表表示只能看这些主机，
-    空列表表示无任何可见数据。
-    """
+    """把用户指定的 host 与可见范围求交集；None 表示不限，空列表表示无可见数据。"""
     hosts = visible_hosts(username)
     if hosts is None:
         # 管理员 / API_TOKEN：未指定 host 即全量
@@ -48,7 +34,6 @@ def resolve_hosts(username: str, host: str | None = None) -> list[str] | None:
 
 
 def host_filter(username: str, host: str | None = None) -> dict[str, Any] | None:
-    """构造用于存储查询的 host 过滤片段；None 表示不加限制。"""
     hosts = resolve_hosts(username, host)
     if hosts is None:
         return None
@@ -59,7 +44,6 @@ def host_filter(username: str, host: str | None = None) -> dict[str, Any] | None
 
 
 def can_access_host(username: str, host: str | None) -> bool:
-    """判断账号是否能访问某台主机（管理员恒为 True）。"""
     hosts = visible_hosts(username)
     if hosts is None:
         return True
@@ -69,7 +53,6 @@ def can_access_host(username: str, host: str | None) -> bool:
 
 
 def require_host_access(username: str, host: str | None) -> None:
-    """访问越权主机时抛 403（用于详情类接口）。"""
     if not can_access_host(username, host):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,

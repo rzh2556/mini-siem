@@ -19,17 +19,14 @@ Clause = tuple[str, list[Any]]
 
 
 def _escape_like(text: str) -> str:
-    """转义 LIKE 通配符。"""
     return text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
 def _resolve_column(field: str) -> str | None:
-    """把 ES 字段名解析成 SQLite 列名。"""
     return FIELD_MAP.get(field)
 
 
 def _fulltext_clause(text: str, fields: list[str]) -> tuple[str, list[Any]]:
-    """全文检索 → LIKE 子句：不同词 AND，同一词多字段 OR。"""
     columns: list[str] = []
     for field in fields or []:
         column = _resolve_column(field.split("^")[0].strip())
@@ -48,7 +45,6 @@ def _fulltext_clause(text: str, fields: list[str]) -> tuple[str, list[Any]]:
 
 
 def _normalize_clause_list(value: Any) -> list[Any]:
-    """ES bool 子句：单对象 → [对象]，列表 → 去空。"""
     if isinstance(value, dict):
         return [value]
     if isinstance(value, list):
@@ -57,25 +53,19 @@ def _normalize_clause_list(value: Any) -> list[Any]:
 
 
 def _first_entry(payload: Any) -> tuple[str, Any] | None:
-    """取 ``{字段: 值}`` 形式的唯一键值对；结构非法或为空时返回 None。"""
     if not isinstance(payload, dict) or not payload:
         return None
     field, value = next(iter(payload.items()))
     return str(field), value
 
 
-# ---------------------------------------------------------------------------
-# 各类查询的翻译函数：每个函数只负责一种 DSL 查询类型
-# ---------------------------------------------------------------------------
 
 
 def _translate_match_all(_payload: Any) -> Clause:
-    """match_all：无条件。"""
     return TRUE_CLAUSE, []
 
 
 def _translate_bool(payload: Any) -> Clause:
-    """bool 查询：filter/must 取交集、must_not 取反、should 取并集。"""
     bool_query = payload or {}
     if not isinstance(bool_query, dict):
         return TRUE_CLAUSE, []
@@ -112,7 +102,6 @@ def _translate_bool(payload: Any) -> Clause:
 
 
 def _translate_term(payload: Any) -> Clause:
-    """term：精确等值，兼容 _id、数组类字段与布尔值。"""
     entry = _first_entry(payload)
     if entry is None:
         return TRUE_CLAUSE, []
@@ -122,20 +111,17 @@ def _translate_term(payload: Any) -> Clause:
     column = _resolve_column(field)
     if column is None:
         return TRUE_CLAUSE, []
-    # 数组类字段（tags / matched_rules）以逗号分隔存储，需要用包含匹配
     if column in ("tags", "matched_rules"):
         return (
             f"(',' || {column} || ',') LIKE ? ESCAPE '\\'",
             [f"%,{_escape_like(str(value))},%"],
         )
-    # 布尔字段在 SQLite 中以 0/1 整数存储，直接绑 True/False 会查不到任何行
     if isinstance(value, bool):
         return f"{column} = ?", [1 if value else 0]
     return f"{column} = ?", [value]
 
 
 def _translate_terms(payload: Any) -> Clause:
-    """terms：字段值集合包含匹配（IN）。"""
     entry = _first_entry(payload)
     if entry is None:
         return TRUE_CLAUSE, []
@@ -149,13 +135,11 @@ def _translate_terms(payload: Any) -> Clause:
 
 
 def _translate_range(payload: Any) -> Clause:
-    """range：数值/时间区间比较。"""
     entry = _first_entry(payload)
     if entry is None:
         return TRUE_CLAUSE, []
     field, bounds = entry
     if not isinstance(bounds, dict):
-        # 写法非法（例如 {"range": {"timestamp": "2025-10-12"}}）时不要 500
         return TRUE_CLAUSE, []
     if field in TIME_FIELDS:
         column = TIME_FIELDS[field][1]
@@ -177,14 +161,12 @@ def _translate_range(payload: Any) -> Clause:
 
 
 def _translate_exists(payload: Any) -> Clause:
-    """exists：字段非空。"""
     field = payload.get("field", "") if isinstance(payload, dict) else ""
     column = _resolve_column(field)
     return (f"{column} IS NOT NULL" if column else TRUE_CLAUSE), []
 
 
 def _translate_fulltext(payload: Any) -> Clause:
-    """simple_query_string / multi_match 共用：按字段列表做子串匹配。"""
     if not isinstance(payload, dict):
         return TRUE_CLAUSE, []
     return _fulltext_clause(payload.get("query", ""), payload.get("fields", []))
@@ -204,11 +186,7 @@ _QUERY_TRANSLATORS: tuple[tuple[str, Callable[[Any], Clause]], ...] = (
 
 
 def translate_query(query: dict[str, Any] | None) -> Clause:
-    """把 ES 查询 DSL 子集翻译成 SQL WHERE 子句与参数列表。
-
-    按 ``_QUERY_TRANSLATORS`` 的声明顺序取首个命中的查询类型，交给对应函数翻译：
-    新增一种 DSL 查询只需往表里加一行，无需改动本函数（避免长 if/elif 链）。
-    """
+    """把 ES 查询 DSL 子集翻译成 SQL WHERE 子句与参数列表；新增查询类型只需往 _QUERY_TRANSLATORS 加一行。"""
     if not query:
         return TRUE_CLAUSE, []
     for kind, translator in _QUERY_TRANSLATORS:
@@ -218,7 +196,6 @@ def translate_query(query: dict[str, Any] | None) -> Clause:
 
 
 def build_order_clause(table: str, sort: list[Any] | None) -> str:
-    """排序参数 → ORDER BY 子句，默认按时间倒序。"""
     default_column = "last_seen_epoch" if table == "alerts" else "ts_epoch"
     if not sort:
         return f" ORDER BY {default_column} DESC"
@@ -236,14 +213,12 @@ def build_order_clause(table: str, sort: list[Any] | None) -> str:
 
 
 def row_to_hit(table: str, row) -> dict[str, Any]:
-    """数据库行 → {_id, _source} 检索结果。"""
     if table == "alerts":
         return {"_id": row["id"], "_source": json.loads(row["data"])}
     return {"_id": str(row["id"]), "_source": row_to_log(row)}
 
 
 class QueryTranslator:
-    """DSL→SQL 翻译器：无状态，只依赖连接执行查询与聚合。"""
 
     def __init__(self, conn, prefix: str) -> None:
         self._conn = conn
@@ -258,7 +233,6 @@ class QueryTranslator:
         return f"{self._prefix}-logs-*"
 
     def table_name(self, index: str) -> str:
-        """索引名 → 表名。"""
         return "alerts" if index == self.alert_index else "logs"
 
     def search_sync(
@@ -270,7 +244,6 @@ class QueryTranslator:
         size: int,
         aggs: dict[str, Any] | None,
     ) -> dict[str, Any]:
-        """同步检索：先总数 + 聚合，再分页取文档。"""
         table = self.table_name(index)
         where, params = translate_query(query)
         total = int(
@@ -319,7 +292,6 @@ class QueryTranslator:
         extra_where: str = "",
         extra_params: tuple[Any, ...] = (),
     ) -> dict[str, Any]:
-        """执行单个聚合（terms / date_histogram / sum / max）。"""
         condition = f"({where}){extra_where}"
         bound = [*params, *extra_params]
 

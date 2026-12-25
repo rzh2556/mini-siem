@@ -1,34 +1,26 @@
-/**
- * 资产新建 / 编辑弹窗：主机名必填，其余属性可留空，由采集或人工后续补齐。
- *
- * 自动发现的资产通常只有主机名一个字段，所以这里把所有属性都做成可选，
- * 并给出「重要性」「类型」「状态」的快捷选项，避免手打。
- */
+/** 资产表单仅主机名必填，其余属性可由采集或人工后续补齐。 */
 import { useEffect, useState } from 'react';
 import { AutoComplete, Form, Input, InputNumber, Modal, Select, message } from 'antd';
 import { createAsset, fetchUsers, updateAsset } from '../api/endpoints';
 import type { AdminUserInfo, Asset, AssetCreatePayload, AssetUpdatePayload } from '../api/types';
 import { ASSET_TYPE_OPTIONS, ASSET_STATUS_OPTIONS } from '../api/constants';
 
-/** 弹窗属性 */
 interface AssetEditModalProps {
   open: boolean;
-  /** 传入表示编辑，为空表示新建 */
+  /** 非空表示编辑，null 表示新建 */
   initial: Asset | null;
   onClose: () => void;
   onSaved: () => void;
 }
 
-/** 表单字段：主机名必填，其余可选 */
 type FormValues = Partial<AssetCreatePayload> & { hostname: string };
 
-/** 渲染资产编辑弹窗。 */
 export default function AssetEditModal({ open, initial, onClose, onSaved }: AssetEditModalProps) {
   const [form] = Form.useForm<FormValues>();
   const [users, setUsers] = useState<AdminUserInfo[]>([]);
   const isEdit = Boolean(initial);
 
-  // 责任人下拉：从系统账号里选（选中用户名后自动绑定该主机的可见范围），也允许手填普通文本
+  // 选择系统账号作为责任人会自动绑定该账号的负责主机范围，也允许手填文本
   useEffect(() => {
     if (!open) return;
     fetchUsers()
@@ -36,7 +28,6 @@ export default function AssetEditModal({ open, initial, onClose, onSaved }: Asse
       .catch(() => undefined);
   }, [open]);
 
-  // 每次打开时重置表单：编辑用现有值，新建用默认值
   useEffect(() => {
     if (!open) {
       return;
@@ -62,7 +53,7 @@ export default function AssetEditModal({ open, initial, onClose, onSaved }: Asse
     }
   }, [open, initial, form]);
 
-  /** 提交：空字符串统一剔除，避免把空串写进库覆盖原值 */
+  // 不提交空值，避免空串覆盖后端原值
   const handleOk = async () => {
     const values = await form.validateFields();
     const payload: Record<string, unknown> = {};
@@ -84,7 +75,7 @@ export default function AssetEditModal({ open, initial, onClose, onSaved }: Asse
       onSaved();
       onClose();
     } catch {
-      // 错误提示（含主机名重复的 409）已由 axios 拦截器统一处理
+      // 错误（含主机名重复的 409）由 axios 拦截器统一提示
     }
   };
 

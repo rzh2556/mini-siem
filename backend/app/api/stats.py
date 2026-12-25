@@ -27,13 +27,11 @@ async def overview(
     hours: int = Query(default=24, ge=1, le=720),
     operator: str = Depends(require_api_token),
 ) -> dict[str, Any]:
-    """返回仪表盘顶部指标卡与 TOP 排行榜数据。"""
     start = parse_time(f"{hours}h")
     log_query: dict[str, Any] = {"range": {"@timestamp": {"gte": start.isoformat()}}}
     alert_window: dict[str, Any] = {"range": {"first_seen": {"gte": start.isoformat()}}}
     scope = host_filter(operator)
     if scope:
-        # 非管理员只看自己负责主机的统计
         log_query = {"bool": {"filter": [scope, log_query]}}
         alert_window = {"bool": {"filter": [scope, alert_window]}}
     storage = state.storage
@@ -152,7 +150,6 @@ async def timeline(
     interval: str = Query(default="1h"),
     operator: str = Depends(require_api_token),
 ) -> dict[str, Any]:
-    """返回按时间分桶的日志量与告警量，用于折线图展示。"""
     if interval not in ALLOWED_INTERVALS:
         interval = "1h"
     start = parse_time(f"{hours}h")
@@ -221,7 +218,6 @@ async def geo_map(
     limit: int = Query(default=500, ge=1, le=2000),
     operator: str = Depends(require_api_token),
 ) -> dict[str, Any]:
-    """返回带地理坐标的攻击源汇总，用于世界地图打点与攻击链路展示。"""
     start = parse_time(f"{hours}h")
     storage = state.storage
     filters: list[dict[str, Any]] = [
@@ -284,7 +280,6 @@ async def attackers(
     limit: int = Query(default=20, ge=1, le=100),
     operator: str = Depends(require_api_token),
 ) -> dict[str, Any]:
-    """按告警次数排名攻击源 IP，并附带被攻击主机与命中规则。"""
     start = parse_time(f"{hours}h")
     storage = state.storage
     scope = host_filter(operator)
@@ -330,11 +325,7 @@ async def risk_overview(
     top: int = Query(default=10, ge=1, le=50),
     operator: str = Depends(require_api_token),
 ) -> dict[str, Any]:
-    """返回安全评分、风险等级分布、风险最高的告警与被攻击资产排行。
-
-    安全评分把窗口内的风险总量按饱和曲线映射到 0~100（越高越安全），
-    归一化基线取「critical 等级 + 最高重要性资产 + 刚发生 + 高频」的理论分。
-    """
+    """返回安全评分、风险等级分布、风险最高的告警与被攻击资产排行。"""
     params = state.aggregator.risk_params if state.aggregator else RiskParams.from_settings(settings)
     storage = state.storage
     start = parse_time(f"{hours}h")
@@ -445,11 +436,7 @@ async def forecast(
     steps: int = Query(default=6, ge=1, le=24, description="预测未来多少个时间点"),
     operator: str = Depends(require_api_token),
 ) -> dict[str, Any]:
-    """基于历史日志与告警序列预测未来趋势。
-
-    用线性回归外推 + 残差标准差构造置信带，纯统计方法，不依赖机器学习库。
-    预测结果只反映「按当前趋势延续会怎样」，不含突发因素，用于容量与值班安排参考。
-    """
+    """基于历史序列的线性外推预测（含置信带），纯统计方法，不含突发因素。"""
     if interval not in ALLOWED_INTERVALS:
         interval = "1h"
     storage = state.storage
@@ -507,11 +494,9 @@ async def forecast(
         for bucket in logs_resp.get("aggregations", {}).get("series", {}).get("buckets", [])
     ]
 
-    # 分桶间隔换算成分钟，用于生成未来时间轴
     seconds = UNIT_SECONDS.get(interval[-1], 3600) * int(interval[:-1] or 1)
     result = forecast_engine.build_forecast(points, steps=steps, interval_minutes=seconds // 60)
 
-    # 环比：当前窗口 vs 前一个同长度窗口
     half = max(1, len(points) // 2)
     current_alerts = sum(point["alerts"] for point in points[half:])
     previous_alerts = sum(point["alerts"] for point in points[:half])
@@ -529,11 +514,7 @@ async def anomaly(
     hours: int = Query(default=168, ge=24, le=8760),
     operator: str = Depends(require_api_token),
 ) -> dict[str, Any]:
-    """用统计基线发现「不符合平时习惯」的登录行为。
-
-    与规则引擎互补：规则抓已知攻击特征，基线抓「这台主机/账号平时不是这样」的偏离。
-    样本不足时明确返回无法建立基线，而不是给出一个不可信的结论。
-    """
+    """基于统计基线的异常登录检测，与规则引擎互补。"""
     from app.engine import anomaly as anomaly_engine
 
     storage = state.storage
@@ -554,7 +535,6 @@ async def anomaly(
     )
     events = [{"id": hit["_id"], **hit["_source"]} for hit in resp["hits"]["hits"]]
 
-    # 只取登录类告警做基线：攻击流量（如 SQL 注入）的时段分布没有稳定规律
     login_events = [
         event
         for event in events

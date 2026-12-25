@@ -1,8 +1,4 @@
-/**
- * 系统设置页：按主题分标签页组织运行参数、防火墙联动、AI 分析与数据维护。
- *
- * 保存采用「只提交改动项」的方式，避免把未修改的令牌等字段整体回写。
- */
+/** 系统设置页；保存时只提交改动项，避免回写未修改的令牌等字段。 */
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Alert,
@@ -41,16 +37,13 @@ import {
 } from '../api/endpoints';
 import type { EditableSettings, ReadOnlySettings, SystemInfo } from '../api/types';
 
-/** 日志级别选项 */
 const LOG_LEVEL_OPTIONS = ['DEBUG', 'INFO', 'WARNING', 'ERROR', 'CRITICAL'].map((value) => ({
   label: value,
   value,
 }));
 
-/** 使用共享 Form 的标签页（保存按钮只在这些页出现） */
 const FORM_TABS = new Set(['ingest', 'detection', 'geoip']);
 
-/** 全部设置分区（与地址栏 hash 对应） */
 const SETTING_TABS = [
   'overview',
   'ingest',
@@ -61,7 +54,6 @@ const SETTING_TABS = [
   'maintenance',
 ];
 
-/** 字节数转可读文本。 */
 function formatBytes(bytes: number): string {
   if (!bytes || bytes <= 0) {
     return '0 B';
@@ -76,7 +68,6 @@ function formatBytes(bytes: number): string {
   return `${value.toFixed(value >= 10 || unitIndex === 0 ? 0 : 1)} ${units[unitIndex]}`;
 }
 
-/** 秒数转运行时长（天/小时/分钟）。 */
 function formatUptime(seconds: number): string {
   const days = Math.floor(seconds / 86400);
   const hours = Math.floor((seconds % 86400) / 3600);
@@ -94,7 +85,6 @@ function formatUptime(seconds: number): string {
   return parts.join(' ');
 }
 
-/** 比较两个表单值是否等价（数组按内容比较）。 */
 function isSameValue(left: unknown, right: unknown): boolean {
   if (Array.isArray(left) || Array.isArray(right)) {
     return JSON.stringify(left ?? []) === JSON.stringify(right ?? []);
@@ -105,7 +95,6 @@ function isSameValue(left: unknown, right: unknown): boolean {
   return left === right;
 }
 
-/** 渲染系统设置后台页面。 */
 export default function AdminSettings() {
   const [form] = Form.useForm<EditableSettings>();
   // 自动采集开关：关闭后隐藏 Agent 令牌等采集配置（未加载时按开启处理，避免闪烁）
@@ -122,10 +111,9 @@ export default function AdminSettings() {
     const hash = window.location.hash.replace('#', '');
     return SETTING_TABS.includes(hash) ? hash : 'overview';
   });
-  // 上次从后端加载的参数，用于计算改动项
+  // 后端上次返回的值，用于计算改动项
   const baselineRef = useRef<EditableSettings | null>(null);
 
-  /** 加载系统信息与全部配置 */
   const load = useCallback(async () => {
     setLoading(true);
     try {
@@ -135,7 +123,7 @@ export default function AdminSettings() {
       setReadOnly(settingsResult.read_only);
       setInfo(infoResult);
     } catch {
-      // 错误提示由 axios 拦截器统一处理
+      // 错误由 axios 拦截器统一提示
     } finally {
       setLoading(false);
     }
@@ -145,7 +133,6 @@ export default function AdminSettings() {
     load();
   }, [load]);
 
-  /** 保存运行参数：只提交真正改动过的字段 */
   const handleSave = async () => {
     // 校验失败会 reject（不是异常业务错误），必须自己接住，否则变成 unhandled rejection
     try {
@@ -176,13 +163,12 @@ export default function AdminSettings() {
       baselineRef.current = { ...result.editable };
       setInfo(await fetchSystemInfo());
     } catch {
-      // 错误提示由 axios 拦截器统一处理
+      // 错误由 axios 拦截器统一提示
     } finally {
       setSaving(false);
     }
   };
 
-  /** 重新生成 Agent 采集令牌 */
   const handleRegenerateAgentToken = async () => {
     const result = await regenerateAgentToken();
     form.setFieldValue('agent_token', result.agent_token);
@@ -192,7 +178,6 @@ export default function AdminSettings() {
     message.success('Agent 采集令牌已重新生成，请同步更新各 Agent 配置');
   };
 
-  /** 清空全部日志与上传批次记录（不可恢复，不影响告警） */
   const handlePurgeLogs = async () => {
     setPurging(true);
     try {
@@ -200,13 +185,12 @@ export default function AdminSettings() {
       message.success(`已清空 ${result.deleted} 条日志`);
       setInfo(await fetchSystemInfo());
     } catch {
-      // 错误提示由 axios 拦截器统一处理
+      // 错误由 axios 拦截器统一提示
     } finally {
       setPurging(false);
     }
   };
 
-  /** 清空全部告警及其 AI 研判结果（不可恢复，不影响日志） */
   const handlePurgeAlerts = async () => {
     setPurgingAlerts(true);
     try {
@@ -215,7 +199,7 @@ export default function AdminSettings() {
       message.success(`已清空 ${result.deleted} 条告警${suffix}`);
       setInfo(await fetchSystemInfo());
     } catch {
-      // 错误提示由 axios 拦截器统一处理
+      // 错误由 axios 拦截器统一提示
     } finally {
       setPurgingAlerts(false);
     }

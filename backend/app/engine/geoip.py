@@ -1,12 +1,4 @@
-"""GeoIP 解析模块：为攻击源 IP 补充地理坐标，用于攻击地图。
-
-优先级：本地 MaxMind mmdb 文件 > 在线解析（接口、字段映射均可后台自定义）> 不解析。
-
-在线解析的行为都在「系统设置 → GeoIP」里配置，支持 ip-api / ipinfo / 高德 / 自定义：
-- 请求地址是模板，`{ip}` 会替换成目标 IP，`{key}` 会替换成 API Key；
-- 返回字段用 JSON 路径（支持 `a.b.c` 与 `list.0.name`）映射到国家 / 国家码 / 城市 / 经纬度；
-- 成功结果按 TTL 缓存；失败与限流不写缓存，避免「一次没查到就永远不再查」。
-"""
+"""GeoIP 解析：本地 MaxMind mmdb 优先，其次在线解析（ip-api/ipinfo/高德/自定义模板，支持字段映射、TTL 缓存与限流）。"""
 from __future__ import annotations
 
 import asyncio
@@ -119,7 +111,6 @@ DEFAULT_PROVIDER = "ip-api"
 
 @dataclass
 class OnlineGeoConfig:
-    """在线 IP 解析配置（持久化在系统库 kv 表）。"""
 
     enabled: bool = True
     provider: str = DEFAULT_PROVIDER
@@ -151,13 +142,11 @@ class OnlineGeoConfig:
         return str(self.preset["label"])
 
     def is_ready(self) -> bool:
-        """地址模板里必须有 {ip}，否则无法解析。"""
         if not self.enabled:
             return False
         return "{ip}" in (self.url_template or "")
 
     def public(self) -> dict[str, Any]:
-        """给前端的视图：密钥只回掩码。"""
         data = asdict(self)
         data["api_key"] = mask_secret(self.api_key)
         data["api_key_set"] = bool(self.api_key)
@@ -167,7 +156,6 @@ class OnlineGeoConfig:
 
 
 def mask_secret(secret: str) -> str:
-    """把密钥变成 sk-****cdef 形式，空值返回空串。"""
     if not secret:
         return ""
     if len(secret) <= SECRET_TAIL + 2:
@@ -176,15 +164,11 @@ def mask_secret(secret: str) -> str:
 
 
 def _mask_url(url: str) -> str:
-    """把 URL 里 key/token 等查询参数的值替换成 ***，用于返回前端或写日志。"""
     return _SECRET_QUERY_RE.sub(lambda m: f"{m.group(1)}***", str(url or ""))
 
 
 def _mask_text(text: Any, secret: str = "") -> str:
-    """把任意文本里的密钥打码（先按明文/URL 编码替换，再兜底打码 key=xxx）。
-
-    httpx 的异常信息会把完整请求 URL 带出来（含 key），所以异常文本也必须过一遍。
-    """
+    """把文本里的密钥打码（httpx 异常信息会带出含 key 的完整 URL）。"""
     result = str(text)
     if secret:
         variants = {secret, quote(secret, safe=""), quote_plus(secret, safe="")}
@@ -195,13 +179,11 @@ def _mask_text(text: Any, secret: str = "") -> str:
 
 
 def _allowed_internal_hosts() -> set[str]:
-    """读取允许联机的内网主机白名单（环境变量，精确匹配主机名）。"""
     raw = os.environ.get(INTERNAL_HOST_ENV, "")
     return {item.strip().lower() for item in raw.split(",") if item.strip()}
 
 
 def _is_blocked_address(value: str) -> bool:
-    """判断地址是否禁止联机：内网/环回/链路本地/保留/组播/未指定，解析不出也算。"""
     try:
         ip = ipaddress.ip_address(str(value).strip())
     except ValueError:
@@ -222,7 +204,6 @@ def _is_blocked_address(value: str) -> bool:
 
 
 def _resolve_host_addresses(host: str) -> list[str]:
-    """把主机名解析成 IP 列表；字面量 IP 原样返回，解析失败返回空列表。"""
     try:
         ipaddress.ip_address(host)
     except ValueError:
@@ -245,20 +226,7 @@ def _resolve_host_addresses(host: str) -> list[str]:
 
 
 def _validate_online_url(url: str) -> None:
-    """校验在线解析地址，阻断指向云元数据（169.254.169.254）/内网的 SSRF。
-
-    规则：
-    1. scheme 只允许 http/https（file://、gopher:// 等一律拒绝）；
-    2. 模板必须包含 `{ip}` 占位符；
-    3. `{ip}` 不能出现在主机名里，否则无法静态校验真正要连的主机；
-    4. 主机名（或字面量 IP）解析出的地址不能**全部**是内网/环回/链路本地/保留/组播/
-       未指定地址——任一解析结果是公网地址即视为可达公网服务。
-
-    校验失败抛 `RuntimeError("在线解析地址不安全：…")`，由调用方降级为 warning + None，
-    因此自定义模板配置错误时接口返回可读错误，而不是把请求发到内网去。
-
-    注意：`socket.getaddrinfo` 是阻塞调用，异步路径通过 `asyncio.to_thread` 调用本函数。
-    """
+    """校验在线解析地址以防 SSRF：仅允许 http/https，模板需含 {ip} 且不得位于主机名，解析地址不能全部为内网。"""
     candidate = (url or "").strip()
     if not candidate:
         raise RuntimeError("在线解析地址不安全：地址模板为空")
@@ -307,11 +275,7 @@ def _as_float(value: Any, default: float, low: float, high: float) -> float:
 
 
 def config_from_dict(raw: Any) -> OnlineGeoConfig:
-    """把任意输入钳制成合法配置，未知键丢弃。
-
-    只传 `provider` 时会连带套用该预设的地址模板与字段映射，避免「换了接口但字段路径
-    还是上一家的」，导致明明有响应却解析不出地理信息。
-    """
+    """钳制输入为合法配置；只传 provider 时套用该预设的地址模板与字段映射。"""
     config = OnlineGeoConfig()
     if not isinstance(raw, dict):
         return config
@@ -320,7 +284,6 @@ def config_from_dict(raw: Any) -> OnlineGeoConfig:
     preset = ONLINE_PROVIDERS[config.provider]
 
     def pick(name: str, current: Any) -> Any:
-        """传了就用传的，没传就用预设默认值。"""
         if name in raw and raw[name] is not None:
             return raw[name]
         return preset.get(name, current)
@@ -357,7 +320,6 @@ def config_from_dict(raw: Any) -> OnlineGeoConfig:
 
 
 def load_config(system: Any) -> OnlineGeoConfig:
-    """从系统库读取在线解析配置；没有则返回默认值。"""
     if system is None:
         return OnlineGeoConfig()
     try:
@@ -368,7 +330,6 @@ def load_config(system: Any) -> OnlineGeoConfig:
 
 
 def save_config(system: Any, config: OnlineGeoConfig) -> OnlineGeoConfig:
-    """持久化配置并返回钳制后的结果。"""
     cleaned = config_from_dict(asdict(config))
     if system is not None:
         system.set_value(GEO_CONFIG_KEY, asdict(cleaned))
@@ -376,11 +337,7 @@ def save_config(system: Any, config: OnlineGeoConfig) -> OnlineGeoConfig:
 
 
 def apply_update(config: OnlineGeoConfig, changes: dict[str, Any]) -> OnlineGeoConfig:
-    """增量合并：api_key 传 None 表示不改，传空串表示清空。
-
-    切换 provider 时，若没有显式给出地址模板/字段路径，则套用新预设的默认值，
-    避免「换了接口但字段路径还是上一家的」这类静默错误。
-    """
+    """增量合并：api_key 传 None 表示不改，空串表示清空；切换 provider 且未显式给出时套用新预设默认值。"""
     merged = asdict(config)
     for key, value in changes.items():
         if value is None:
@@ -407,7 +364,6 @@ def apply_update(config: OnlineGeoConfig, changes: dict[str, Any]) -> OnlineGeoC
 
 
 def _dig(data: Any, path: str) -> Any:
-    """按 `a.b.c` / `list.0.name` 取嵌套值。"""
     if not path:
         return None
     current = data
@@ -435,7 +391,6 @@ def _to_float(value: Any) -> float | None:
 
 
 def _parse_coords(lat_raw: Any, lon_raw: Any, order: str) -> tuple[float | None, float | None]:
-    """解析经纬度：支持独立字段，以及「纬度,经度」/「经度1,纬度1;经度2,纬度2」这类合并字段。"""
     text = str(lat_raw).strip() if lat_raw not in (None, "") else ""
     if text and not str(lon_raw or "").strip() and "," in text:
         if ";" in text:
@@ -461,7 +416,6 @@ def _parse_coords(lat_raw: Any, lon_raw: Any, order: str) -> tuple[float | None,
 
 
 class GeoIPResolver:
-    """IP 地理位置解析器（离线 mmdb 优先，在线接口可后台自定义）。"""
 
     def __init__(
         self,
@@ -471,29 +425,21 @@ class GeoIPResolver:
         online_config: OnlineGeoConfig | None = None,
         prefer_online: bool = False,
     ) -> None:
-        """加载 mmdb 数据库（如存在），并初始化缓存。"""
         self.online_fallback = online_fallback
-        # 离线库加载成功时是否跳过在线解析（由后台“离线优先”开关控制）
         self.offline_only = offline_only
         # 解析优先级：True 表示先请求在线接口，失败再回退本地离线库
         self.prefer_online = prefer_online
         self.online = online_config or OnlineGeoConfig()
         self._reader = None
-        # ip -> (过期时间戳, GeoInfo | None)，OrderedDict 用于 LRU 淘汰
         self._cache: OrderedDict[str, tuple[float, GeoInfo | None]] = OrderedDict()
-        # ip -> 负缓存过期时间戳（被限流/校验失败时短期不再重试）
         self._negative: OrderedDict[str, float] = OrderedDict()
-        # 在线地址安全校验结论：模板 -> 过期时间戳
         self._url_safe_until: dict[str, float] = {}
-        # 校验失败结论：模板 -> (过期时间戳, 错误文案)，避免每个事件重复解析
         self._url_error_until: dict[str, tuple[float, str]] = {}
-        # 已经打过「不安全」告警的模板，避免每条事件刷一次日志
         self._url_warned: set[str] = set()
         self._not_ready_logged = False
         self._last_request = 0.0
         self._client: httpx.AsyncClient | None = None
         self._client_timeout: int | None = None
-        # 懒创建：在事件循环里创建可避免绑定到旧的/不存在的事件循环
         self._rate_lock: asyncio.Lock | None = None
         self._client_lock: asyncio.Lock | None = None
         self.last_error = ""
@@ -509,10 +455,9 @@ class GeoIPResolver:
         elif db_path:
             logger.warning("GeoIP 数据库文件不存在: %s", db_path)
 
-    # ---------------------------------------------------------------- 配置热更新
 
     def apply_config(self, config: OnlineGeoConfig) -> None:
-        """热更新在线解析配置；接口变了就清空缓存，避免旧结果与旧失败被沿用。"""
+        """热更新在线解析配置；接口变了就清空缓存。"""
         self.online = config
         self._cache.clear()
         self._negative.clear()
@@ -523,17 +468,14 @@ class GeoIPResolver:
         self.last_error = ""
 
     async def close(self) -> None:
-        """释放资源。"""
         if self._client:
             await self._client.aclose()
             self._client = None
         if self._reader:
             self._reader.close()
 
-    # ---------------------------------------------------------------- 解析
 
     async def resolve(self, ip: str | None) -> GeoInfo | None:
-        """解析 IP 归属地，内网/非法 IP 直接返回 None。"""
         if not ip or not is_valid_ip(ip) or is_internal_ip(ip):
             return None
         cached = self._cache.get(ip)
@@ -544,7 +486,6 @@ class GeoIPResolver:
                 return geo
             self._cache.pop(ip, None)
 
-        # 开启“离线优先”且离线库已加载时，未命中的 IP 直接放弃，不再联网解析
         skip_online = self.offline_only and self._reader is not None
         # 配置没就绪（缺 {ip}/缺 key/已关闭）时不要发请求：直接走离线或 None，
         # 并且只 debug 一次，避免每个事件都刷日志
@@ -552,7 +493,6 @@ class GeoIPResolver:
         if self.online_fallback and not skip_online and not online_ready:
             self._log_not_ready_once()
         if self.prefer_online and online_ready:
-            # 用户选择「优先在线」：先请求接口，失败或没取到再回退本地库
             geo = await self._resolve_online(ip)
             if geo is None:
                 geo = self._resolve_offline(ip)
@@ -569,7 +509,6 @@ class GeoIPResolver:
         return geo
 
     def _online_ready(self) -> bool:
-        """在线通道是否可用：开关打开、模板含 {ip}、需要 Key 的预设已填 Key。"""
         config = self.online
         if not config.is_ready():
             return False
@@ -579,7 +518,6 @@ class GeoIPResolver:
         return True
 
     def _log_not_ready_once(self) -> None:
-        """在线配置未就绪时只提示一次（debug 级别，不干扰正常日志）。"""
         if self._not_ready_logged:
             return
         self._not_ready_logged = True
@@ -594,12 +532,10 @@ class GeoIPResolver:
         logger.debug("在线 GeoIP 未就绪，已跳过在线解析：%s", "；".join(missing) or "配置未启用")
 
     def _trim_cache(self) -> None:
-        """缓存超过 MAX_CACHE_ENTRIES 时按 LRU 淘汰最久未使用的条目。"""
         while len(self._cache) > MAX_CACHE_ENTRIES:
             self._cache.popitem(last=False)
 
     def _is_negative(self, ip: str) -> bool:
-        """该 IP 是否处于短期负缓存中（限流/校验失败后不再打网络）。"""
         expire_at = self._negative.get(ip)
         if expire_at is None:
             return False
@@ -609,14 +545,12 @@ class GeoIPResolver:
         return False
 
     def _mark_negative(self, ip: str, seconds: float = NEGATIVE_CACHE_SECONDS) -> None:
-        """把 IP 放进短期负缓存，并做容量控制（超过上限淘汰最旧的）。"""
         self._negative[ip] = time.monotonic() + max(0.0, seconds)
         self._negative.move_to_end(ip)
         while len(self._negative) > MAX_CACHE_ENTRIES:
             self._negative.popitem(last=False)
 
     def _resolve_offline(self, ip: str) -> GeoInfo | None:
-        """使用本地 mmdb 查询城市级位置。"""
         if not self._reader:
             return None
         try:
@@ -634,11 +568,7 @@ class GeoIPResolver:
         )
 
     def _build_url(self, ip: str) -> str:
-        """按模板拼出请求地址，并把 API Key 填进去。
-
-        `{key}` 一律用 `quote_plus` 编码后替换，避免明文 Key 里的 `&`、`#`、空格等
-        字符篡改查询串（也是注入到别的参数里的入口）。
-        """
+        """按模板拼出请求地址，API Key 用 quote_plus 编码后替换（防止查询串注入）。"""
         config = self.online
         url = config.url_template.replace("{ip}", quote(ip, safe=""))
         if "{key}" in url:
@@ -646,12 +576,7 @@ class GeoIPResolver:
         return url
 
     async def _ensure_url_safe(self) -> None:
-        """请求前校验在线地址（SSRF 防护），成功结果按模板缓存 URL_VALIDATE_TTL 秒。
-
-        getaddrinfo 会阻塞事件循环，放到线程池里执行；校验失败抛 RuntimeError。
-        失败结论也短暂缓存（URL_VALIDATE_FAIL_TTL），避免模板配错/DNS 故障时
-        每个事件都重复解析一次，但仍然继续拒绝请求。
-        """
+        """请求前校验在线地址（SSRF 防护），校验结果与失败结论均短暂缓存；getaddrinfo 放到线程池。"""
         template = self.online.url_template
         now = time.monotonic()
         failure = self._url_error_until.get(template)
@@ -674,7 +599,7 @@ class GeoIPResolver:
         self._url_safe_until[template] = time.monotonic() + URL_VALIDATE_TTL
 
     def _note_unsafe_url(self, message: str) -> None:
-        """记录地址不安全的状态，同一模板只 warning 一次（否则每条事件刷一条）。"""
+        """记录地址不安全状态，同一模板只警告一次。"""
         self.last_error = message
         template = self.online.url_template
         if template in self._url_warned:
@@ -685,7 +610,6 @@ class GeoIPResolver:
         logger.warning("在线解析地址不安全，已跳过在线查询：%s", message)
 
     def _parse_payload(self, ip: str, payload: Any) -> GeoInfo | None:
-        """按配置的字段路径把 JSON 转换成 GeoInfo。"""
         config = self.online
         if not isinstance(payload, dict):
             return None
@@ -711,10 +635,7 @@ class GeoIPResolver:
         return GeoInfo(country=country, country_code=country_code, city=city, lat=lat, lon=lon)
 
     async def _ensure_client(self, config: OnlineGeoConfig) -> httpx.AsyncClient:
-        """按配置的 timeout 复用/重建 HTTP 客户端。
-
-        加锁：并发事件同时进来时可能各建一个 AsyncClient，旧的没人关就泄漏了。
-        """
+        """按配置的 timeout 加锁复用/重建 HTTP 客户端，避免并发时泄漏连接。"""
         lock = self._client_lock
         if lock is None:
             lock = self._client_lock = asyncio.Lock()
@@ -730,11 +651,7 @@ class GeoIPResolver:
             return self._client
 
     async def _acquire_slot(self, config: OnlineGeoConfig) -> bool:
-        """检查并占用一次请求配额；被限流返回 False。
-
-        「读 _last_request → 判断 → 写 _last_request」必须原子：并发事件同时通过检查
-        会直接打爆对方接口的免费额度（ip-api 45 次/分钟），所以用 asyncio.Lock 包住。
-        """
+        """检查并占用一次请求配额（被限流返回 False）；必须用锁保证原子，避免并发打爆接口额度。"""
         if config.min_interval <= 0:
             return True
         lock = self._rate_lock
@@ -748,7 +665,6 @@ class GeoIPResolver:
             return True
 
     async def _fetch(self, ip: str) -> GeoInfo | None:
-        """真正发一次在线请求（含地址校验、节流与负缓存）。"""
         config = self.online
         try:
             await self._ensure_url_safe()
@@ -756,7 +672,6 @@ class GeoIPResolver:
             self._note_unsafe_url(str(exc))
             return None
         if self._is_negative(ip):
-            # 短期负缓存：同一批事件里同一个 IP 不再反复打网络
             return None
         if not await self._acquire_slot(config):
             self._mark_negative(ip)
@@ -781,7 +696,6 @@ class GeoIPResolver:
             response.raise_for_status()
             payload = response.json()
         except (httpx.HTTPError, ValueError) as exc:
-            # httpx 的异常信息里带完整 URL（含 key），必须打码后再落日志/last_error
             detail = _mask_text(f"{type(exc).__name__}: {exc}", config.api_key)
             self.last_error = detail
             logger.debug("在线 GeoIP 查询失败 %s: %s", ip, detail)
@@ -797,11 +711,7 @@ class GeoIPResolver:
         return await self._fetch(ip)
 
     async def test(self, ip: str, force_online: bool = False) -> dict[str, Any]:
-        """手动测试一次解析：不过缓存、不受节流影响，返回中间信息便于排错。
-
-        force_online 为真时跳过本地离线库，直接请求在线接口——配置页测的就是在线通道，
-        否则常见的公网 IP 会被离线库直接命中，看起来像「测了个假的」。
-        """
+        """手动测试一次解析（不过缓存、不受节流），force_online 为真时跳过本地离线库。"""
         if not is_valid_ip(ip):
             return {
                 "ok": False,
@@ -889,7 +799,6 @@ class GeoIPResolver:
     async def test_with(
         self, ip: str, config: OnlineGeoConfig, force_online: bool = False
     ) -> dict[str, Any]:
-        """用临时配置测试（不清缓存、不影响已保存配置）。"""
         original = self.online
         self.online = config
         try:
@@ -898,9 +807,7 @@ class GeoIPResolver:
             self.online = original
 
     def offline_loaded(self) -> bool:
-        """离线库是否已成功加载。"""
         return self._reader is not None
 
     def cache_size(self) -> int:
-        """当前缓存条数（用于界面展示）。"""
         return len(self._cache)

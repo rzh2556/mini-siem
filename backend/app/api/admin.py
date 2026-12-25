@@ -1,4 +1,4 @@
-"""管理后台接口：运行参数查看/修改、采集令牌重置、系统信息、AI 分析配置。"""
+"""管理后台接口：运行参数、采集令牌、系统信息、AI 配置、防火墙与在线解析配置、用户账号。"""
 from __future__ import annotations
 
 import asyncio
@@ -50,12 +50,10 @@ _PROCESS_STARTED_AT = time.time()
 
 
 def _current_settings() -> dict[str, Any]:
-    """读取当前运行参数（含后台覆盖后的实时值）。"""
     return {key: getattr(settings, key) for key in EDITABLE_SETTINGS}
 
 
 def _read_only_settings() -> dict[str, Any]:
-    """读取不允许在后台直接修改、只能通过部署配置调整的参数（仅展示）。"""
     return {
         "storage_backend": settings.storage_backend,
         "sqlite_path": settings.sqlite_path,
@@ -70,7 +68,6 @@ def _read_only_settings() -> dict[str, Any]:
 
 
 def _file_size(path_text: str) -> int:
-    """统计数据库文件及其 WAL 文件的总字节数，路径不存在时返回 0。"""
     path = Path(path_text)
     total = 0
     for suffix in ("", "-wal", "-shm"):
@@ -82,7 +79,6 @@ def _file_size(path_text: str) -> int:
 
 @router.get("/settings", summary="获取系统运行参数")
 async def get_settings() -> dict[str, Any]:
-    """返回可编辑参数当前值、只读部署参数，以及需重启生效的键名列表。"""
     return {
         "editable": _current_settings(),
         "read_only": _read_only_settings(),
@@ -92,13 +88,10 @@ async def get_settings() -> dict[str, Any]:
 
 @router.put("/settings", summary="保存系统运行参数")
 async def update_settings(payload: SettingsUpdate) -> dict[str, Any]:
-    """保存运行参数：能热生效的立即生效，部分参数提示需重启。"""
     assert state.system is not None
     changes = payload.model_dump(exclude_none=True)
     if "log_level" in changes and changes["log_level"].upper() not in _VALID_LOG_LEVELS:
         changes["log_level"] = "INFO"
-    # 采集令牌不允许被改成空值：require_agent_token 对空令牌是 fail-closed 的，
-    # 一旦保存空值会让所有 Agent 立即失效（且原因不明显）。
     if "agent_token" in changes and not str(changes["agent_token"]).strip():
         raise HTTPException(
             status_code=400, detail="Agent 采集令牌不能为空，如需更换请使用「重新生成令牌」"
@@ -111,7 +104,6 @@ async def update_settings(payload: SettingsUpdate) -> dict[str, Any]:
         if key in RESTART_REQUIRED_KEYS:
             restart_hint = True
 
-    # ---- 热生效到运行期组件 ----
     if state.aggregator is not None:
         if "alert_cooldown" in changes:
             state.aggregator.cooldown = settings.alert_cooldown
@@ -130,17 +122,14 @@ async def update_settings(payload: SettingsUpdate) -> dict[str, Any]:
             state.geoip.prefer_online = settings.geoip_prefer_online
     if "log_level" in changes:
         logging.getLogger().setLevel(getattr(logging, settings.log_level.upper(), logging.INFO))
-    # 资产自动发现：热切换调度器，无需重启
     if "asset_auto_discovery" in changes and state.asset_discovery is not None:
         state.asset_discovery.set_enabled(settings.asset_auto_discovery)
-    # 风险评分参数：热更新聚合器持有的权重（只影响之后新产生的告警，历史告警保留原口径）
     if state.aggregator is not None and any(
         key in changes
         for key in ("risk_half_life_hours", "risk_severity_weights", "risk_importance_weights")
     ):
         state.aggregator.risk_params = RiskParams.from_settings(settings)
 
-    # 同步回写 .env：方便直接在文件中查看与备份；不可写时仅记录日志，不影响系统库中的保存结果
     env_written = update_env_file(default_env_path(), changes)
 
     logger.info("管理员更新了 %d 项运行参数：%s", len(changes), ", ".join(changes))
@@ -162,12 +151,10 @@ async def update_settings(payload: SettingsUpdate) -> dict[str, Any]:
 
 @router.post("/agent-token/regenerate", summary="重新生成 Agent 采集令牌")
 async def regenerate_agent_token() -> dict[str, str]:
-    """生成新的随机采集令牌并立即生效，旧令牌同时失效。"""
     assert state.system is not None
     token = secrets.token_urlsafe(32)
     settings.agent_token = token
     state.system.set_value("agent_token", token)
-    # 同步回写 .env，避免重启后又用回旧令牌
     update_env_file(default_env_path(), {"agent_token": token})
     logger.info("管理员重新生成了 Agent 采集令牌")
     return {"agent_token": token, "message": "新令牌已生效，请同步更新各 Agent 的 config.yml"}
@@ -183,7 +170,6 @@ async def list_audit(
     keyword: str | None = Query(default=None, description="路径 / 详情 / 动作模糊搜索"),
     days: int = Query(default=7, ge=1, le=3650, description="只查最近 N 天"),
 ) -> dict[str, Any]:
-    """分页查询写操作审计记录（从新到旧）。"""
     if state.assets is None:
         raise HTTPException(status_code=503, detail="审计库尚未就绪")
     since = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
@@ -205,7 +191,6 @@ async def purge_audit(
     days: int = Query(default=0, ge=0, le=3650, description="保留最近 N 天，0 表示全部清空"),
     operator: str = Depends(require_admin),
 ) -> dict[str, Any]:
-    """按保留期清理审计记录（清理动作本身也会被记入审计）。"""
     if state.assets is None:
         raise HTTPException(status_code=503, detail="审计库尚未就绪")
     before = (
@@ -218,7 +203,6 @@ async def purge_audit(
 
 @router.get("/system", summary="获取系统信息")
 async def system_info() -> dict[str, Any]:
-    """返回版本、主机、运行时长、存储状态与数据库占用等运维信息。"""
     storage_ok = await state.storage.ping() if state.storage else False
     info = get_version_info()
     return {
@@ -241,11 +225,9 @@ async def system_info() -> dict[str, Any]:
     }
 
 
-# ---------------------------------------------------------------- AI 分析配置
 
 
 def _require_ai_state() -> tuple[Any, ai.AIConfig]:
-    """取出系统库与当前 AI 配置，未初始化时回 503。"""
     if state.system is None:
         raise HTTPException(status_code=503, detail="系统尚未初始化完成，请稍后重试")
     if state.ai is None:
@@ -255,7 +237,6 @@ def _require_ai_state() -> tuple[Any, ai.AIConfig]:
 
 @router.get("/ai", summary="获取 AI 分析配置")
 async def get_ai_config() -> dict[str, Any]:
-    """返回 AI 开关、掩码后的密钥、服务商预设与是否可直接使用。"""
     _, config = _require_ai_state()
     return {
         "config": config.public(),
@@ -274,7 +255,6 @@ async def get_ai_config() -> dict[str, Any]:
 
 @router.put("/ai", summary="保存 AI 分析配置")
 async def update_ai_config(payload: AIConfigUpdate) -> dict[str, Any]:
-    """增量保存 AI 配置；api_key 传空串表示清空，未传表示保持原值。"""
     system, config = _require_ai_state()
     changes = payload.model_dump(exclude_unset=True)
     updated = ai.apply_update(config, changes)
@@ -296,7 +276,6 @@ async def update_ai_config(payload: AIConfigUpdate) -> dict[str, Any]:
 
 @router.post("/ai/test", summary="测试 AI 接口连通性")
 async def test_ai_config(payload: AITestRequest) -> dict[str, Any]:
-    """用当前（或请求中携带的）配置真实调用一次模型，验证地址/密钥/模型名。"""
     _, config = _require_ai_state()
     merged = ai.apply_update(config, payload.model_dump(exclude_unset=True))
     if not merged.effective_base_url:
@@ -305,7 +284,6 @@ async def test_ai_config(payload: AITestRequest) -> dict[str, Any]:
         raise HTTPException(status_code=400, detail="请先填写模型名称")
     started = time.monotonic()
     prompt = "这是一次连通性测试。请只回复四个字：连通性正常。"
-    # 走全局并发闸门：连通性测试同样会打真实模型额度，自己另起一个闸门会绕过限流
     gate = state.ai_gate or ai.AnalysisGate()
     state.ai_gate = gate
     try:
@@ -326,7 +304,6 @@ async def test_ai_config(payload: AITestRequest) -> dict[str, Any]:
 
 @router.delete("/ai", summary="清空 AI 分析配置")
 async def reset_ai_config() -> dict[str, Any]:
-    """清空 AI 配置（含密钥），并删除全部历史分析结果。"""
     system, _ = _require_ai_state()
     ai.save_config(system, ai.AIConfig())
     state.ai = ai.AIConfig()
@@ -338,11 +315,9 @@ async def reset_ai_config() -> dict[str, Any]:
     }
 
 
-# ---------------------------------------------------------------- 防火墙封禁
 
 
 def _require_firewall() -> FirewallManager:
-    """取出防火墙管理器，未初始化时回 503。"""
     if state.firewall is None:
         raise HTTPException(status_code=503, detail="系统尚未初始化完成，请稍后重试")
     return state.firewall
@@ -350,7 +325,6 @@ def _require_firewall() -> FirewallManager:
 
 @router.get("/firewall", summary="获取防火墙封禁状态")
 async def get_firewall() -> dict[str, Any]:
-    """返回配置、各主机 Agent 状态与当前生效的封禁列表（服务端不执行防火墙）。"""
     manager = _require_firewall()
     status = await manager.status()
     status["bans"] = [format_ban_row(row) for row in status.get("active_bans", [])]
@@ -363,7 +337,6 @@ async def get_firewall() -> dict[str, Any]:
 
 @router.put("/firewall", summary="保存防火墙封禁配置")
 async def update_firewall(payload: FirewallConfigUpdate) -> dict[str, Any]:
-    """增量保存封禁策略（默认关闭；封禁动作由 Agent 执行，服务端不再有演练模式）。"""
     manager = _require_firewall()
     changes = payload.model_dump(exclude_none=True)
     try:
@@ -384,7 +357,6 @@ async def update_firewall(payload: FirewallConfigUpdate) -> dict[str, Any]:
 
 @router.post("/firewall/detect", summary="刷新 Agent 防火墙能力")
 async def detect_firewall() -> dict[str, Any]:
-    """服务端没有本机防火墙；此接口返回各主机 Agent 上报的可用防火墙能力。"""
     manager = _require_firewall()
     providers = manager.providers(force=True)
     online = [item for item in providers if item["available"]]
@@ -401,7 +373,6 @@ async def detect_firewall() -> dict[str, Any]:
 
 @router.get("/firewall/bans", summary="获取封禁记录")
 async def list_firewall_bans(limit: int = 100) -> dict[str, Any]:
-    """返回生效中的封禁与最近的历史记录（按主机归属）。"""
     _require_firewall()
     limit = max(1, min(limit, 500))
     active = [format_ban_row(row) for row in state.system.active_firewall_bans()]  # type: ignore[union-attr]
@@ -415,7 +386,6 @@ async def list_firewall_bans(limit: int = 100) -> dict[str, Any]:
 async def create_firewall_ban(
     payload: FirewallBanRequest, operator: str = Depends(require_admin)
 ) -> dict[str, Any]:
-    """向指定主机的 Agent 下发封禁指令（内网/回环地址会被拒绝）。"""
     manager = _require_firewall()
     if not payload.hostname:
         raise HTTPException(status_code=400, detail="必须指定 hostname：封禁由目标主机的 Agent 执行")
@@ -444,7 +414,6 @@ async def delete_firewall_ban(
     hostname: str = Query(min_length=1, max_length=255),
     operator: str = Depends(require_admin),
 ) -> dict[str, Any]:
-    """向指定主机的 Agent 下发解封指令并关闭该主机的封禁记录。"""
     manager = _require_firewall()
     try:
         result = await manager.request_unban(hostname, ip, reason="手动解封", operator=operator)
@@ -459,7 +428,6 @@ async def delete_firewall_ban(
 
 @router.get("/agents", summary="Agent 列表（在线上报状态）")
 async def list_agents() -> dict[str, Any]:
-    """返回已注册 Agent 的在线状态、可用防火墙与版本（服务端不探测本机防火墙）。"""
     if state.system is None:
         return {"total": 0, "items": []}
     status = await _require_firewall().status()
@@ -468,7 +436,6 @@ async def list_agents() -> dict[str, Any]:
 
 @router.get("/agents/commands", summary="Agent 指令记录")
 async def list_agent_commands(hostname: str | None = None, limit: int = 100) -> dict[str, Any]:
-    """返回最近下发给 Agent 的指令及其执行结果（可按主机过滤）。"""
     if state.system is None:
         return {"total": 0, "items": []}
     items = state.system.list_agent_commands(hostname, max(1, min(limit, 500)))
@@ -477,12 +444,6 @@ async def list_agent_commands(hostname: str | None = None, limit: int = 100) -> 
 
 @router.put("/agents/{agent_id}/config", summary="设置 Agent 远程配置")
 async def set_agent_config(agent_id: str, payload: dict[str, Any]) -> dict[str, Any]:
-    """设置某 Agent 的远程配置（采集源启停/采集间隔等），Agent 下次心跳生效。
-
-    支持字段：``sources``（启用的采集源名称列表，空=全部按本地配置）、
-    ``interval``（采集间隔秒）、``max_bytes_per_round``、``max_events_per_round``、
-    ``upgrade``（`{version, url, sha256}` 自升级指令，可选）。
-    """
     if state.system is None:
         raise HTTPException(status_code=503, detail="系统尚未初始化完成")
     allowed = {"sources", "interval", "max_bytes_per_round", "max_events_per_round", "upgrade"}
@@ -496,7 +457,6 @@ async def set_agent_config(agent_id: str, payload: dict[str, Any]) -> dict[str, 
 
 @router.delete("/agents/{agent_id}/config", summary="清除 Agent 远程配置")
 async def clear_agent_config(agent_id: str) -> dict[str, Any]:
-    """清除某 Agent 的远程配置，让 Agent 回到本地 config.yml。"""
     if state.system is None:
         raise HTTPException(status_code=503, detail="系统尚未初始化完成")
     try:
@@ -508,7 +468,6 @@ async def clear_agent_config(agent_id: str) -> dict[str, Any]:
 
 @router.post("/agents/upgrade", summary="向 Agent 下发自升级指令")
 async def upgrade_agent(payload: dict[str, Any]) -> dict[str, Any]:
-    """给指定主机的 Agent 下发升级：Agent 下载校验后替换自身文件并回报。"""
     if state.system is None:
         raise HTTPException(status_code=503, detail="系统尚未初始化完成")
     hostname = str(payload.get("hostname") or "").strip()
@@ -527,11 +486,9 @@ async def upgrade_agent(payload: dict[str, Any]) -> dict[str, Any]:
     return {"message": f"已向主机 {hostname} 的 Agent 下发升级指令", "command_id": record.get("id")}
 
 
-# ---------------------------------------------------------------- 在线 IP 解析
 
 
 def _require_geoip() -> Any:
-    """取出 GeoIP 解析器，未初始化时回 503。"""
     if state.geoip is None:
         raise HTTPException(status_code=503, detail="系统尚未初始化完成，请稍后重试")
     return state.geoip
@@ -539,7 +496,6 @@ def _require_geoip() -> Any:
 
 @router.get("/geoip", summary="获取在线 IP 解析配置")
 async def get_geoip_config() -> dict[str, Any]:
-    """返回当前在线解析配置（密钥掩码）、预设接口列表与运行状态。"""
     resolver = _require_geoip()
     config = resolver.online
     providers = [
@@ -576,7 +532,6 @@ async def get_geoip_config() -> dict[str, Any]:
 
 @router.put("/geoip", summary="保存在线 IP 解析配置")
 async def update_geoip_config(payload: GeoConfigUpdate) -> dict[str, Any]:
-    """增量保存在线解析配置并立即热生效（清空旧缓存）。"""
     resolver = _require_geoip()
     changes = payload.model_dump(exclude_none=True)
     config = geo_engine.apply_update(resolver.online, changes)
@@ -596,7 +551,6 @@ async def update_geoip_config(payload: GeoConfigUpdate) -> dict[str, Any]:
 
 @router.post("/geoip/test", summary="测试解析一个 IP")
 async def test_geoip(payload: GeoTestRequest) -> dict[str, Any]:
-    """用当前配置（或请求里携带的临时配置）真实解析一个 IP，便于排查字段映射。"""
     resolver = _require_geoip()
     if payload.config is not None:
         changes = payload.config.model_dump(exclude_none=True)
@@ -607,18 +561,15 @@ async def test_geoip(payload: GeoTestRequest) -> dict[str, Any]:
     return await resolver.test(payload.ip, force_online=payload.force_online)
 
 
-# ---------------- 多用户与主机归属 ----------------
 
 
 def _require_system():
-    """取系统库；未初始化时 503。"""
     if state.system is None:
         raise HTTPException(status_code=503, detail="系统尚未初始化完成，请稍后重试")
     return state.system
 
 
 def _user_info(row: dict[str, Any], hosts: list[str]) -> UserInfo:
-    """把账号行 + 主机归属拼成接口返回结构。"""
     return UserInfo(
         username=row["username"],
         role=row.get("role") or "operator",
@@ -634,7 +585,6 @@ def _user_info(row: dict[str, Any], hosts: list[str]) -> UserInfo:
 
 @router.get("/users", response_model=UserList, summary="账号列表")
 async def list_users() -> dict[str, Any]:
-    """列出所有账号及其负责的主机（管理员专用）。"""
     system = _require_system()
     items = [_user_info(row, system.user_hosts(row["username"])) for row in system.list_users()]
     return {"items": items}
@@ -642,7 +592,6 @@ async def list_users() -> dict[str, Any]:
 
 @router.post("/users", response_model=UserInfo, status_code=201, summary="创建账号")
 async def create_user(payload: UserCreate) -> dict[str, Any]:
-    """管理员创建新账号并分配负责的主机范围。"""
     system = _require_system()
     try:
         row = system.create_user(
@@ -663,7 +612,6 @@ async def create_user(payload: UserCreate) -> dict[str, Any]:
 
 @router.patch("/users/{username}", response_model=UserInfo, summary="修改账号")
 async def update_user(username: str, payload: UserUpdate) -> dict[str, Any]:
-    """修改账号角色 / 显示名 / 启用状态 / 重置密码 / 调整负责主机。"""
     system = _require_system()
     row = system.get_user(username)
     if not row:
@@ -692,7 +640,6 @@ async def update_user(username: str, payload: UserUpdate) -> dict[str, Any]:
 
 @router.delete("/users/{username}", summary="删除账号")
 async def delete_user(username: str) -> dict[str, Any]:
-    """删除账号（不能删除内置管理员）。"""
     system = _require_system()
     if username == settings.admin_username:
         raise HTTPException(status_code=400, detail="不能删除内置管理员账号")

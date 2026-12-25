@@ -35,7 +35,6 @@ def _conflict(exc: TicketError) -> HTTPException:
 
 @router.get("/stats", response_model=TicketStats, summary="工单统计")
 async def ticket_stats(operator: str = Depends(require_api_token)) -> dict[str, Any]:
-    """各状态数量、超期数量与处理人分布（按账号可见主机统计）。"""
     return await asyncio.to_thread(_store().stats, visible_hosts(operator))
 
 
@@ -50,7 +49,6 @@ async def list_tickets(
     overdue_only: bool = Query(default=False, description="只看已超期未关闭的工单"),
     operator: str = Depends(require_api_token),
 ) -> dict[str, Any]:
-    """按状态 / 处理人 / 优先级 / 关键词筛选并分页。"""
     total, items = await asyncio.to_thread(
         _store().list,
         page=page,
@@ -84,7 +82,6 @@ async def ticket_by_alert(alert_id: str, operator: str = Depends(require_api_tok
 
 @router.post("", status_code=201, summary="创建工单")
 async def create_ticket(payload: TicketCreate, operator: str = Depends(require_operator)) -> dict[str, Any]:
-    """新建工单；可从告警详情页带出告警上下文。"""
     store = _store()
     data = payload.model_dump()
     # 传入 alert_id 时自动补齐告警上的上下文，前端不必重复传
@@ -107,11 +104,6 @@ async def create_ticket(payload: TicketCreate, operator: str = Depends(require_o
             if not can_access_host(operator, data.get("host")):
                 raise HTTPException(status_code=403, detail="无权为该主机的告警创建工单")
 
-    # 分配人规则：
-    # - 未指定分配人时，默认分配给该工单主机（host）对应的负责人账号；
-    #   该主机没有负责人时，非管理员创建的工单默认分配给创建人自己，管理员创建则留空；
-    # - 管理员创建时可以显式指定分配人（前端用用户下拉框选择，服务端校验账号存在）；
-    # - 非管理员创建时不能指定他人，固定为默认负责人（只能处理自己负责的主机）。
     requested_assignee = str(data.get("assignee") or "").strip()
     assignee = ""
     if state.system is not None:
@@ -155,7 +147,6 @@ async def create_ticket(payload: TicketCreate, operator: str = Depends(require_o
 async def get_ticket(
     ticket_id: int, operator: str = Depends(require_api_token)
 ) -> dict[str, Any]:
-    """返回工单及其全部处置记录。"""
     ticket = await asyncio.to_thread(_store().get, ticket_id)
     if not ticket:
         raise HTTPException(status_code=404, detail="工单不存在")
@@ -170,7 +161,6 @@ async def get_ticket(
 async def update_ticket(
     ticket_id: int, payload: TicketUpdate, operator: str = Depends(require_operator)
 ) -> dict[str, Any]:
-    """状态流转 / 指派 / 调整优先级 / 填写处置结论。"""
     store = _store()
     existing = await asyncio.to_thread(store.get, ticket_id)
     if existing and operator != "__api_token__" and state.system is not None:
@@ -207,7 +197,6 @@ async def update_ticket(
 async def add_comment(
     ticket_id: int, payload: TicketComment, operator: str = Depends(require_operator)
 ) -> dict[str, Any]:
-    """在工单上追加一条处置记录。"""
     existing = await asyncio.to_thread(_store().get, ticket_id)
     if existing and operator != "__api_token__" and state.system is not None:
         if state.system.role_of(operator) != "admin":
@@ -223,7 +212,6 @@ async def add_comment(
 
 @router.delete("/{ticket_id}", summary="删除工单")
 async def delete_ticket(ticket_id: int, _: str = Depends(require_admin)) -> dict[str, Any]:
-    """删除工单及其处置记录。"""
     if not await asyncio.to_thread(_store().delete, ticket_id):
         raise HTTPException(status_code=404, detail="工单不存在")
     return {"deleted": True}

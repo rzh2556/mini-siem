@@ -1,4 +1,3 @@
-"""存储层包初始化：提供 Elasticsearch 与 SQLite 两种可互换的存储后端。"""
 from app.storage.es_client import ESStorage
 from app.storage.sqlite_client import SQLiteStorage
 

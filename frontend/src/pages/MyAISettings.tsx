@@ -1,9 +1,4 @@
-/**
- * 个人设置：每个账号可以配置自己的大模型 API，用于告警的 AI 研判。
- *
- * 优先级：自己的 API（启用且完整）→ 被管理员授权后可使用管理员配置的 AI。
- * 管理员在「用户与权限」里勾选「可使用管理员 AI」来授权某个用户。
- */
+/** 研判时优先用自己的 API，未配置或未启用时才回退到获授权的管理员 AI。 */
 import { useCallback, useEffect, useState } from 'react';
 import {
   Alert,
@@ -29,7 +24,6 @@ import {
 } from '../api/endpoints';
 import type { AIConfig, AIProvider } from '../api/types';
 
-/** 表单字段（与后端 AIConfigUpdate 对应） */
 interface AIFormValues {
   enabled: boolean;
   provider: string;
@@ -43,7 +37,6 @@ interface AIFormValues {
   system_prompt?: string;
 }
 
-/** 渲染个人 AI 配置页面。 */
 export default function MyAISettings() {
   const [form] = Form.useForm<AIFormValues>();
   const [providers, setProviders] = useState<AIProvider[]>([]);
@@ -74,7 +67,7 @@ export default function MyAISettings() {
         system_prompt: data.config.system_prompt,
       });
     } catch {
-      // 错误提示由 axios 拦截器统一处理
+      // 错误由 axios 拦截器统一提示
     } finally {
       setLoading(false);
     }
@@ -122,7 +115,7 @@ export default function MyAISettings() {
       form.setFieldValue('api_key', undefined);
       message.success(result.message);
     } catch {
-      // 错误提示由 axios 拦截器统一处理
+      // 错误由 axios 拦截器统一提示
     } finally {
       setSaving(false);
     }
@@ -143,7 +136,7 @@ export default function MyAISettings() {
       });
       setTestResult(`✅ ${result.message}｜模型回复：${result.reply}`);
     } catch {
-      // 错误提示由 axios 拦截器统一处理
+      // 错误由 axios 拦截器统一提示
     } finally {
       setTesting(false);
     }
@@ -158,7 +151,7 @@ export default function MyAISettings() {
       await load();
       message.success(result.message);
     } catch {
-      // 错误提示由 axios 拦截器统一处理
+      // 错误由 axios 拦截器统一提示
     }
   };
 

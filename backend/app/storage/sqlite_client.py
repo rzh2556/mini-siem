@@ -1,11 +1,4 @@
-"""SQLite 存储层：零外部依赖的轻量实现，用于替代 Elasticsearch 降低服务器负载。
-
-设计要点：
-1. 只使用标准库 sqlite3，无需额外服务与 JVM，常驻内存仅几 MB，适合 1-2 GB 内存的小服务器；
-2. 对外暴露与 ESStorage 完全一致的方法签名与返回结构，上层 API、管道与前端无需改动；
-3. 内部查询翻译委托给 `QueryTranslator`（见 sqlite_query.py），表结构委托给 sqlite_schema.py；
-4. 所有 SQL 值均使用参数绑定，列名来自白名单映射，避免注入。
-"""
+"""SQLite 存储层：仅依赖标准库，接口与 ESStorage 一致；查询翻译与表结构分别委托给 sqlite_query / sqlite_schema。"""
 from __future__ import annotations
 
 import asyncio
@@ -44,9 +37,6 @@ __all__ = [
     "_translate_query",
 ]
 
-# ---------------- 向后兼容别名 ----------------
-# 实现已拆分到 sqlite_schema / sqlite_query，这里保留原来的私有名，
-# 避免既有调用方与测试需要同步修改。
 from .sqlite_schema import FIELD_MAP, TIME_FIELDS  # noqa: E402,F401
 from .sqlite_schema import alert_row_values as _alert_row_values  # noqa: E402,F401
 from .sqlite_schema import chunked as _chunked  # noqa: E402,F401
@@ -56,10 +46,6 @@ from .sqlite_query import translate_query as _translate_query  # noqa: E402,F401
 
 
 class SQLiteStorage:
-    """基于 SQLite 的日志与告警存储，接口与 ESStorage 保持一致。
-
-    内部将查询翻译委托给 ``QueryTranslator``，表结构管理委托给 ``sqlite_schema``。
-    """
 
     def __init__(self, path: str, prefix: str = "siem", retention_days: int = 30) -> None:
         self.prefix = prefix
@@ -76,14 +62,8 @@ class SQLiteStorage:
         init_schema(self._conn)
         self._query = QueryTranslator(self._conn, self.prefix)
 
-    # ---------------- 内部工具 ----------------
 
     async def _run_in_thread(self, func, *args) -> Any:
-        """在线程中加锁执行同步数据库操作，避免阻塞事件循环。
-
-        SQLite 的单连接写入必须串行化，因此统一在这里持锁；
-        所有 ``*_sync`` 方法都只做纯同步计算，不自行加锁。
-        """
         def runner() -> Any:
             with self._lock:
                 return func(*args)
@@ -101,7 +81,6 @@ class SQLiteStorage:
         ts = ts or datetime.now(timezone.utc)
         return f"{self.prefix}-logs-{ts.strftime('%Y.%m.%d')}"
 
-    # ---------------- 生命周期 ----------------
 
     async def ping(self) -> bool:
         return True
@@ -112,7 +91,6 @@ class SQLiteStorage:
     async def ensure_indices(self) -> None:
         await self._run_in_thread(init_schema, self._conn)
 
-    # ---------------- 写入 ----------------
 
     async def bulk_index_logs(self, docs: list[tuple[str, dict[str, Any]]]) -> int:
         if not docs:
@@ -129,7 +107,6 @@ class SQLiteStorage:
         self._conn.commit()
         return len(rows)
 
-    # ---------------- 上传批次与删除 ----------------
 
     async def record_upload_batch(self, meta: dict[str, Any]) -> str:
         return await self._run_in_thread(self._record_upload_batch_sync, meta)
@@ -312,7 +289,6 @@ class SQLiteStorage:
         self._conn.commit()
         return True
 
-    # ---------------- 查询（委托 QueryTranslator） ----------------
 
     async def search(
         self,
@@ -365,7 +341,6 @@ class SQLiteStorage:
         self._conn.commit()
         return updated
 
-    # ---------------- 维护 ----------------
 
     async def cleanup_old_indices(self) -> list[str]:
         return await self._run_in_thread(self._cleanup_sync)

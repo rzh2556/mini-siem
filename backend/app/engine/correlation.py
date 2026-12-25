@@ -1,16 +1,4 @@
-"""关联分析与溯源：把孤立的告警串成攻击链，还原攻击路径。
-
-三个层次：
-
-1. **关联（correlate）**：以 ``src_ip`` 为实体，把时间窗内命中的多条不同规则按顺序
-   串成「攻击链」。单条扫描器告警只是噪音，而「探测 → 注入 → 命令执行」才是攻击。
-2. **溯源（trace）**：从攻击链反推攻击路径——源 IP 打到了哪些资产、按什么顺序、
-   用了哪些手法；以及哪些内网资产可能已经失陷。
-3. **影响范围（impact）**：给定一个源 IP 或资产，列出所有被波及的资产与告警。
-
-全部基于现有的告警数据计算，不引入新的存储（告警里已经有 host / src_ip /
-rule_id / 时间 / 风险分，足够还原大部分攻击路径）。
-"""
+"""关联分析与溯源：把孤立的告警按源 IP 串成攻击链，还原攻击路径与影响范围（基于现有告警计算）。"""
 from __future__ import annotations
 
 import logging
@@ -51,7 +39,6 @@ ATTACK_STAGES: tuple[tuple[str, str, tuple[str, ...]], ...] = (
 
 
 def _match_stage(text: str) -> tuple[str, str]:
-    """按关键词匹配阶段；关键词按长度降序尝试，避免被短词抢先命中。"""
     candidates: list[tuple[int, str, str]] = []
     for key, label, keywords in ATTACK_STAGES:
         for word in keywords:
@@ -77,7 +64,6 @@ COMPROMISE_STAGES = {"execution", "lateral", "persistence", "impact"}
 
 
 def classify_stage(rule_name: str | None, tags: list[str] | None = None) -> tuple[str, str]:
-    """把一条告警归类到攻击阶段，返回 (阶段键, 中文名)。"""
     text = f"{rule_name or ''} {' '.join(tags or [])}".lower()
     return _match_stage(text)
 
@@ -87,7 +73,6 @@ _STAGE_ORDER = ("recon", "exploit", "credential", "execution", "lateral", "persi
 
 
 def stage_depth(stage_key: str) -> int:
-    """攻击阶段在链条中的推进深度（越大代表越接近得手）。"""
     try:
         return _STAGE_ORDER.index(stage_key) + 1
     except ValueError:
@@ -95,13 +80,11 @@ def stage_depth(stage_key: str) -> int:
 
 
 def stage_labels(stages: list[str]) -> list[str]:
-    """把阶段键转成中文名，并按攻击推进顺序输出。"""
     labels = {key: label for key, label, _keywords in ATTACK_STAGES}
     return [labels[key] for key in _STAGE_ORDER if key in stages and key in labels]
 
 
 def _parse_time(value: Any) -> datetime | None:
-    """解析告警里的时间字符串，失败返回 None。"""
     if not value:
         return None
     if isinstance(value, datetime):
@@ -114,7 +97,6 @@ def _parse_time(value: Any) -> datetime | None:
 
 
 def _alert_view(alert: dict[str, Any]) -> dict[str, Any]:
-    """把告警文档裁剪成攻击链需要的字段。"""
     rule_name = alert.get("rule_name")
     stage_key, stage_label = classify_stage(rule_name, alert.get("tags"))
     return {
@@ -141,16 +123,6 @@ def build_chains(
     max_chain: int = MAX_CHAIN_ALERTS,
     include_single: bool = False,
 ) -> list[dict[str, Any]]:
-    """以源 IP 为实体，把时间窗内的告警串成攻击链。
-
-    规则：
-    - 同一 ``src_ip`` 的告警按首次发生时间排序；
-    - 若相邻两条告警的时间间隔超过窗口，则切分成不同的链（同一次攻击不应跨度过长）；
-    - 链内按阶段推进深度计算「攻击进度」，并给出建议优先级。
-
-    ``include_single=False``（默认）时过滤掉只有一条规则的链——单条告警本身已经在
-    告警列表里，没必要再当成「攻击链」重复展示；详情页传 True 以展示单规则源。
-    """
     window = timedelta(minutes=max(1, window_minutes))
     by_source: dict[str, list[dict[str, Any]]] = {}
     for alert in alerts:
@@ -179,7 +151,6 @@ def build_chains(
 
 
 def _summarize(items: list[dict[str, Any]], src_ip: str, window_minutes: int) -> dict[str, Any]:
-    """汇总一条攻击链：阶段序列、涉及资产、总风险。"""
     stages: list[str] = []
     for item in items:
         if not stages or stages[-1] != item["stage"]:
@@ -211,7 +182,6 @@ def _summarize(items: list[dict[str, Any]], src_ip: str, window_minutes: int) ->
 
 
 def trace_path(chain: dict[str, Any]) -> dict[str, Any]:
-    """把攻击链转换为「攻击路径」：按时间顺序列出每一步打到了哪台资产。"""
     steps = []
     for index, item in enumerate(chain["alerts"], start=1):
         steps.append(
@@ -285,7 +255,6 @@ def detect_compromised(chain: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 def impact_of(chain: dict[str, Any]) -> dict[str, Any]:
-    """影响范围：这条攻击链波及的资产、涉及的规则与阶段。"""
     hosts = chain["hosts"]
     severe = [
         item

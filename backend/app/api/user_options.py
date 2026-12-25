@@ -25,7 +25,6 @@ def _label(row: dict[str, Any]) -> str:
 
 @router.get("", summary="可选的用户列表（工单分配人下拉）")
 async def user_options(operator: str = Depends(require_api_token)) -> dict[str, Any]:
-    """返回可选分配人；管理员为全部启用账号，其他账号为与其负责主机相关的账号 + 自己。"""
     if state.system is None:
         return {"total": 0, "items": []}
     rows = state.system.list_users()

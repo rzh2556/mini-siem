@@ -1,15 +1,4 @@
-"""配置合规检查：基于已采集的日志推断主机配置是否符合安全基线。
-
-为什么从日志推断而不是重新扫描主机：
-
-1. 本项目定位是「日志分析平台」，不强求在被监控主机上装额外探针；
-2. 很多基线项本来就能从日志里看出来（是否允许 root 远程登录、SSH 是否靠密码
-   认证、是否有账号被加进管理员组、审计日志是否被清空……）；
-3. 用户没有做相应的采集时，该项结论为 ``unknown``——明确标出「不知道」，
-   而不是假装通过。
-
-每条基线项都是一个纯函数，输入是「该主机近期日志的聚合特征」，输出 pass/fail/unknown。
-"""
+"""配置合规检查：基于已采集的告警/日志推断主机配置是否符合安全基线；无采集时结论为 unknown。"""
 from __future__ import annotations
 
 import logging
@@ -21,18 +10,15 @@ logger = logging.getLogger(__name__)
 
 @dataclass
 class BaselineItem:
-    """一条基线检查项。"""
 
     item_id: str
     title: str
     description: str
-    # 判定函数：入参是该主机的日志特征，返回 (状态, 说明)
     evaluator: Callable[[dict[str, Any]], tuple[str, str]]
 
 
 @dataclass
 class Baseline:
-    """一组基线（如 CIS-Linux / Windows 安全基线）。"""
 
     key: str
     name: str
@@ -40,16 +26,12 @@ class Baseline:
 
 
 def _unknown(reason: str) -> tuple[str, str]:
-    """无法判断时统一返回 unknown，并说明原因。"""
     return "unknown", reason
 
 
-# ---------------- 判定函数 ----------------
-# 入参 features 是某主机近期日志的统计特征，字段见 _collect_features 的文档
 
 
 def check_root_remote_login(features: dict[str, Any]) -> tuple[str, str]:
-    """基线：禁止 root 账号远程登录。"""
     if not features.get("has_ssh"):
         return _unknown("该主机没有 SSH 登录日志，无法判断")
     if features.get("root_login_success", 0) > 0:
@@ -59,7 +41,6 @@ def check_root_remote_login(features: dict[str, Any]) -> tuple[str, str]:
 
 
 def check_password_auth(features: dict[str, Any]) -> tuple[str, str]:
-    """基线：SSH 应使用密钥认证，避免密码暴破风险。"""
     if not features.get("has_ssh"):
         return _unknown("该主机没有 SSH 登录日志，无法判断")
     failed = features.get("ssh_failed", 0)
@@ -69,7 +50,6 @@ def check_password_auth(features: dict[str, Any]) -> tuple[str, str]:
 
 
 def check_failed_login_volume(features: dict[str, Any]) -> tuple[str, str]:
-    """基线：失败登录次数异常时应引起关注。"""
     total = features.get("failed_login", 0)
     if not features.get("has_auth_log"):
         return _unknown("该主机没有认证日志，无法判断")
@@ -81,7 +61,6 @@ def check_failed_login_volume(features: dict[str, Any]) -> tuple[str, str]:
 
 
 def check_privilege_escalation(features: dict[str, Any]) -> tuple[str, str]:
-    """基线：不应出现大量 sudo 提权失败。"""
     sudo_failed = features.get("sudo_failed", 0)
     if not features.get("has_linux"):
         return _unknown("该主机没有 sudo 日志，无法判断")
@@ -91,7 +70,6 @@ def check_privilege_escalation(features: dict[str, Any]) -> tuple[str, str]:
 
 
 def check_new_accounts(features: dict[str, Any]) -> tuple[str, str]:
-    """基线：账号变更应可追溯，出现新建账号需确认。"""
     created = features.get("account_created", 0)
     if not features.get("has_auth_log"):
         return _unknown("该主机没有账号变更日志，无法判断")
@@ -101,7 +79,6 @@ def check_new_accounts(features: dict[str, Any]) -> tuple[str, str]:
 
 
 def check_admin_group(features: dict[str, Any]) -> tuple[str, str]:
-    """基线：管理员组增员属于高危变更。"""
     added = features.get("admin_group_added", 0)
     if not features.get("has_windows"):
         return _unknown("该主机没有 Windows 安全日志，无法判断")
@@ -111,7 +88,6 @@ def check_admin_group(features: dict[str, Any]) -> tuple[str, str]:
 
 
 def check_audit_log_cleared(features: dict[str, Any]) -> tuple[str, str]:
-    """基线：安全日志不应被清空。"""
     if not features.get("has_windows"):
         return _unknown("该主机没有 Windows 安全日志，无法判断")
     if features.get("log_cleared", 0) > 0:
@@ -120,7 +96,6 @@ def check_audit_log_cleared(features: dict[str, Any]) -> tuple[str, str]:
 
 
 def check_webshell_activity(features: dict[str, Any]) -> tuple[str, str]:
-    """基线：Web 服务器不应出现 WebShell 特征访问。"""
     if not features.get("has_web"):
         return _unknown("该主机没有 Web 访问日志，无法判断")
     if features.get("webshell_hits", 0) > 0:
@@ -129,7 +104,6 @@ def check_webshell_activity(features: dict[str, Any]) -> tuple[str, str]:
 
 
 def check_scan_exposure(features: dict[str, Any]) -> tuple[str, str]:
-    """基线：暴露在公网的服务不应被大规模扫描而未做防护。"""
     if not features.get("has_web"):
         return _unknown("该主机没有 Web 访问日志，无法判断")
     scans = features.get("scan_hits", 0)
@@ -138,7 +112,6 @@ def check_scan_exposure(features: dict[str, Any]) -> tuple[str, str]:
     return "pass", f"目录扫描告警 {scans} 次"
 
 
-# ---------------- 基线定义 ----------------
 
 BASELINES: tuple[Baseline, ...] = (
     Baseline(
@@ -229,7 +202,6 @@ BASELINES: tuple[Baseline, ...] = (
 
 
 def baseline_by_key(key: str) -> Baseline | None:
-    """按 key 取基线。"""
     for baseline in BASELINES:
         if baseline.key == key:
             return baseline
@@ -239,10 +211,6 @@ def baseline_by_key(key: str) -> Baseline | None:
 async def run_baselines(
     features_by_host: dict[str, dict[str, Any]], baseline_key: str | None = None
 ) -> list[dict[str, Any]]:
-    """对每台主机跑一遍基线，返回检查结果列表。
-
-    ``baseline_key`` 为空表示跑全部基线；不匹配主机类型的基线项会得到 unknown。
-    """
     targets = [baseline_by_key(baseline_key)] if baseline_key else list(BASELINES)
     results: list[dict[str, Any]] = []
     for baseline in targets:
@@ -271,11 +239,6 @@ async def run_baselines(
 async def collect_features(
     search: Callable[..., Awaitable[dict[str, Any]]], alert_index: str, hours: int
 ) -> dict[str, dict[str, Any]]:
-    """从告警数据聚合出每台主机的日志特征，供基线判定使用。
-
-    直接复用告警而不是原始日志：告警已经做过规则匹配，``matched_rules`` / ``rule_name``
-    里就有「root 登录」「WebShell」这些语义，比重新扫日志快得多也准得多。
-    """
     from datetime import datetime, timedelta, timezone
 
     start = (datetime.now(timezone.utc) - timedelta(hours=hours)).isoformat()

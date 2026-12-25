@@ -1,4 +1,3 @@
-/** 规则格式说明抽屉：展示内部 YAML 规则标准、算子清单，并提供模板下载。 */
 import { Button, Drawer, Space, Table, Tag, Typography } from 'antd';
 import { DownloadOutlined } from '@ant-design/icons';
 
@@ -7,7 +6,6 @@ interface RuleFormatHelpDrawerProps {
   onClose: () => void;
 }
 
-/** 可下载的 YAML 规则模板内容（覆盖三种规则类型的写法）。 */
 const RULE_TEMPLATE = `# Mini-SIEM 检测规则模板
 # 一个文件可放多条规则（顶层 rules: 列表），也可只写单条规则（直接写字段）。
 # 文件放入 backend/rules/ 目录（英文文件名、.yml 后缀），60 秒内热加载，也可在规则页手动点“重新加载”。
@@ -82,7 +80,6 @@ rules:
   #   mode: outside              # outside=时间窗外才告警 / inside=时间窗内告警
 `;
 
-/** 算子清单表格数据 */
 const OPERATOR_ROWS = [
   { op: 'equals', meaning: '精确相等', example: 'equals: 4625' },
   { op: 'contains', meaning: '包含子串（大小写不敏感）', example: 'contains: admin' },
@@ -93,13 +90,12 @@ const OPERATOR_ROWS = [
   { op: 'gt / lt', meaning: '数值大于 / 小于', example: 'gt: 500' },
 ];
 
-/** 常用归一化字段 */
 const COMMON_FIELDS = [
   'raw', 'message', 'host', 'src_ip', 'dst_ip', 'user', 'method', 'url', 'path',
   'status_code', 'user_agent', 'event_id', 'channel', 'process', 'command',
 ];
 
-/** 触发浏览器下载 YAML 模板文件。 */
+/** 模板为内联资源，通过 Blob URL 触发浏览器下载。 */
 function downloadTemplate() {
   const blob = new Blob([RULE_TEMPLATE], { type: 'text/yaml;charset=utf-8' });
   const url = URL.createObjectURL(blob);
@@ -110,7 +106,6 @@ function downloadTemplate() {
   URL.revokeObjectURL(url);
 }
 
-/** 渲染规则格式说明抽屉。 */
 export default function RuleFormatHelpDrawer({ open, onClose }: RuleFormatHelpDrawerProps) {
   return (
     <Drawer

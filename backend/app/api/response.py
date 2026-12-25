@@ -31,7 +31,6 @@ def _engine():
 
 @router.get("/meta", summary="动作与触发条件枚举")
 async def response_meta() -> dict[str, Any]:
-    """返回前端编辑器需要的动作类型与触发条件说明。"""
     return {
         "actions": [{"value": key, "label": label} for key, label in ACTION_TYPES.items()],
         "triggers": [{"value": key, "label": label} for key, label in TRIGGER_FIELDS.items()],
@@ -40,13 +39,11 @@ async def response_meta() -> dict[str, Any]:
 
 @router.get("/stats", summary="响应编排统计")
 async def response_stats(operator: str = Depends(require_api_token)) -> dict[str, Any]:
-    """剧本数、执行次数与成功率（非管理员只统计自己负责主机的运行）。"""
     return _engine().stats(visible_hosts(operator))
 
 
 @router.get("/playbooks", summary="剧本列表")
 async def list_playbooks() -> dict[str, Any]:
-    """列出全部响应剧本。"""
     items = [item.to_dict() for item in _engine().list()]
     return {"total": len(items), "items": items}
 
@@ -55,7 +52,6 @@ async def list_playbooks() -> dict[str, Any]:
 async def create_playbook(
     payload: PlaybookSave, operator: str = Depends(require_admin)
 ) -> dict[str, Any]:
-    """新建一个响应剧本。"""
     if not ID_RE.match(payload.id):
         raise HTTPException(status_code=400, detail="剧本 ID 需为 2~64 位小写字母、数字或中划线")
     engine = _engine()
@@ -82,7 +78,6 @@ async def create_playbook(
 async def update_playbook(
     playbook_id: str, payload: PlaybookSave, operator: str = Depends(require_admin)
 ) -> dict[str, Any]:
-    """整体更新一个响应剧本。"""
     engine = _engine()
     current = engine.get(playbook_id)
     if not current:
@@ -107,7 +102,6 @@ async def update_playbook(
 
 @router.delete("/playbooks/{playbook_id}", summary="删除剧本")
 async def delete_playbook(playbook_id: str, operator: str = Depends(require_admin)) -> dict[str, Any]:
-    """删除一个响应剧本。"""
     engine = _engine()
     if not engine.delete(playbook_id):
         raise HTTPException(status_code=404, detail="剧本不存在")
@@ -120,7 +114,6 @@ async def delete_playbook(playbook_id: str, operator: str = Depends(require_admi
 async def run_playbook(
     playbook_id: str, payload: PlaybookRunRequest, operator: str = Depends(require_operator)
 ) -> dict[str, Any]:
-    """对指定告警手动执行一次剧本（常用于演练与补救）；operator 仅限自己负责主机的告警。"""
     engine = _engine()
     playbook = engine.get(playbook_id)
     if not playbook:
@@ -141,7 +134,6 @@ async def run_playbook(
 async def list_runs(
     limit: int = Query(default=50, ge=1, le=200), operator: str = Depends(require_api_token)
 ) -> dict[str, Any]:
-    """最近的剧本执行记录（最新在前）；非管理员只看自己负责主机的执行记录。"""
     items = _engine().recent_runs(limit)
     hosts = visible_hosts(operator)
     if hosts is not None:
@@ -154,5 +146,4 @@ def _persist(engine) -> None:
     if state.system is None:
         return
     with side_channel("持久化响应剧本"):
-        # 直接存剧本字典列表：set_value 内部会做 JSON 序列化
         state.system.set_value("response_playbooks", [item.to_dict() for item in engine.list()])

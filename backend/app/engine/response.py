@@ -1,18 +1,4 @@
-"""自动化响应编排：把「条件 → 动作」串成可复用的剧本（playbook）。
-
-三层结构：
-
-1. **动作（action）**：原子处置能力，如封禁 IP、转工单、发通知、打标签；
-2. **剧本（playbook）**：一组有序动作 + 触发条件，例如「critical 告警 → 封禁源 IP 并开工单并通知」；
-3. **执行（run）**：每次触发产生一条执行记录，逐动作记录成功 / 失败 / 跳过。
-
-设计约束：
-
-- **失败隔离**：单个动作失败不中断后续动作（除非剧本声明 ``stop_on_error``），
-  处置动作失败不应该连带把工单也开不成；
-- **可演练**：剧本支持 ``dry_run``，只记录「本该做什么」而不真正下发；
-- **幂等**：封禁、开单等动作内部自带判重，重复触发不会产生重复副作用。
-"""
+"""自动化响应编排：把「触发条件 → 有序动作」组成剧本；支持 dry_run、失败隔离与幂等动作。"""
 from __future__ import annotations
 
 import json
@@ -24,7 +10,6 @@ from typing import Any, Awaitable, Callable
 
 logger = logging.getLogger(__name__)
 
-# 支持的原子动作及其说明
 ACTION_TYPES: dict[str, str] = {
     "ban_ip": "封禁源 IP（联动防火墙）",
     "unban_ip": "解封 IP",
@@ -36,7 +21,6 @@ ACTION_TYPES: dict[str, str] = {
     "wait": "等待若干秒",
 }
 
-# 触发条件：可用的匹配维度
 TRIGGER_FIELDS: dict[str, str] = {
     "min_risk_level": "最低风险等级",
     "min_risk_score": "最低风险分",
@@ -53,33 +37,25 @@ MAX_RUNS = 500
 
 
 def now_iso() -> str:
-    """统一时间字符串。"""
     return datetime.now(timezone.utc).isoformat()
 
 
 @dataclass
 class Playbook:
-    """一个响应剧本。"""
 
     id: str
     name: str
     description: str = ""
     enabled: bool = True
-    # 触发条件
     trigger: dict[str, Any] = field(default_factory=dict)
-    # 有序动作列表
     actions: list[dict[str, Any]] = field(default_factory=list)
-    # 单个动作失败后是否停止后续动作
     stop_on_error: bool = False
-    # 演练模式：只记录不执行
     dry_run: bool = False
-    # 冷却：同一告警在该时间内只触发一次
     cooldown_seconds: int = 300
     created_at: str = field(default_factory=now_iso)
     updated_at: str = field(default_factory=now_iso)
 
     def to_dict(self) -> dict[str, Any]:
-        """序列化为字典。"""
         return {
             "id": self.id,
             "name": self.name,
@@ -96,7 +72,6 @@ class Playbook:
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any]) -> "Playbook":
-        """从字典还原（忽略未知字段）。"""
         known = {
             "id", "name", "description", "enabled", "trigger", "actions",
             "stop_on_error", "dry_run", "cooldown_seconds", "created_at", "updated_at",
@@ -105,7 +80,7 @@ class Playbook:
 
 
 def matches(trigger: dict[str, Any], alert: dict[str, Any], realtime: bool = False) -> tuple[bool, str]:
-    """判断告警是否满足剧本的触发条件，返回 (是否命中, 原因说明)。"""
+    """判断告警是否满足剧本触发条件，返回 (是否命中, 原因说明)。"""
     if not trigger:
         return True, "无触发条件"
 
@@ -139,30 +114,22 @@ def matches(trigger: dict[str, Any], alert: dict[str, Any], realtime: bool = Fal
 
 
 class ResponseEngine:
-    """响应编排引擎：持有剧本、判定触发、顺序执行动作。"""
 
     def __init__(self) -> None:
-        """初始化剧本存储与执行记录。"""
         self.playbooks: dict[str, Playbook] = {}
-        # 执行记录（内存环形，最新在前）
         self.runs: list[dict[str, Any]] = []
-        # (playbook_id, rule_id, host) -> 上次触发时间，用于冷却
         self._last_fired: dict[tuple[str, str, str], datetime] = {}
         self._lock = threading.RLock()
         self._registry: dict[str, Callable[[dict[str, Any], dict[str, Any]], Awaitable[dict[str, Any]]]] = {}
 
-    # ---------------- 动作注册 ----------------
 
     def register(
         self, action_type: str, handler: Callable[[dict[str, Any], dict[str, Any]], Awaitable[dict[str, Any]]]
     ) -> None:
-        """注册一个动作处理器（由 main 装配时注入，避免引擎直接依赖具体组件）。"""
         self._registry[action_type] = handler
 
-    # ---------------- 剧本管理 ----------------
 
     def upsert(self, playbook: Playbook) -> Playbook:
-        """新增或更新剧本。"""
         playbook.updated_at = now_iso()
         with self._lock:
             if playbook.id in self.playbooks:
@@ -171,25 +138,18 @@ class ResponseEngine:
         return playbook
 
     def delete(self, playbook_id: str) -> bool:
-        """删除剧本。"""
         with self._lock:
             return self.playbooks.pop(playbook_id, None) is not None
 
     def get(self, playbook_id: str) -> Playbook | None:
-        """按 ID 取剧本。"""
         return self.playbooks.get(playbook_id)
 
     def list(self) -> list[Playbook]:
-        """列出全部剧本。"""
         return sorted(self.playbooks.values(), key=lambda item: item.id)
 
-    # ---------------- 执行 ----------------
 
     async def handle_alert(self, alert: dict[str, Any], realtime: bool = False) -> list[dict[str, Any]]:
-        """对一条告警依次判定所有启用的剧本，命中则执行。
-
-        返回本次触发的执行记录列表（可能为空）。
-        """
+        """对一条告警依次判定所有启用的剧本，命中则执行，返回本次的执行记录列表。"""
         fired: list[dict[str, Any]] = []
         for playbook in self.list():
             if not playbook.enabled:
@@ -203,7 +163,6 @@ class ResponseEngine:
         return fired
 
     def _in_cooldown(self, playbook: Playbook, alert: dict[str, Any]) -> bool:
-        """同一剧本 + 同规则 + 同主机在冷却期内不重复执行。"""
         key = (playbook.id, str(alert.get("rule_id") or ""), str(alert.get("host") or ""))
         now = datetime.now(timezone.utc)
         last = self._last_fired.get(key)
@@ -215,7 +174,6 @@ class ResponseEngine:
     async def execute(
         self, playbook: Playbook, alert: dict[str, Any], trigger_reason: str = "手动执行"
     ) -> dict[str, Any]:
-        """执行一个剧本，返回执行记录。"""
         started = now_iso()
         results: list[dict[str, Any]] = []
         stopped = False
@@ -296,11 +254,9 @@ class ResponseEngine:
         return record
 
     def recent_runs(self, limit: int = 50) -> list[dict[str, Any]]:
-        """最近的执行记录。"""
         return self.runs[:limit]
 
     def stats(self, hostnames: list[str] | None = None) -> dict[str, Any]:
-        """执行统计：剧本数、今日触发次数、成功率。hostnames 非 None 时只统计这些主机的运行。"""
         runs = self.runs if hostnames is None else [
             run for run in self.runs if str(run.get("host") or "") in hostnames
         ]
@@ -317,13 +273,11 @@ class ResponseEngine:
         }
 
     def prune(self) -> None:
-        """清理过期的冷却记录。"""
         cutoff = datetime.now(timezone.utc).timestamp() - 3600
         for key in [key for key, moment in self._last_fired.items() if moment.timestamp() < cutoff]:
             self._last_fired.pop(key, None)
 
 
-# ---------------- 内置默认剧本 ----------------
 
 DEFAULT_PLAYBOOKS: tuple[dict[str, Any], ...] = (
     {
@@ -359,7 +313,6 @@ DEFAULT_PLAYBOOKS: tuple[dict[str, Any], ...] = (
 
 
 def load_default_playbooks(engine: ResponseEngine) -> int:
-    """把内置默认剧本装入引擎（仅当引擎为空时），返回装入数量。"""
     if engine.playbooks:
         return 0
     for raw in DEFAULT_PLAYBOOKS:
@@ -368,12 +321,10 @@ def load_default_playbooks(engine: ResponseEngine) -> int:
 
 
 def dump_playbooks(engine: ResponseEngine) -> str:
-    """序列化剧本用于持久化。"""
     return json.dumps([item.to_dict() for item in engine.list()], ensure_ascii=False)
 
 
 def restore_playbooks(engine: ResponseEngine, payload: str | None) -> int:
-    """从持久化内容恢复剧本，返回恢复数量。"""
     if not payload:
         return 0
     try:

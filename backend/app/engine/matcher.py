@@ -20,7 +20,6 @@ LOCAL_TZ = resolve_local_tz(getattr(settings, "local_timezone", ""), "Asia/Shang
 
 @dataclass
 class RuleHit:
-    """一次规则命中结果。"""
 
     rule: Rule
     event: LogEvent
@@ -41,7 +40,6 @@ _NESTED_QUANTIFIER_RE = re.compile(
 
 
 def regex_risk(pattern: str) -> str | None:
-    """返回正则的安全风险说明；安全时返回 None。"""
     if len(pattern) > MAX_REGEX_CHARS:
         return f"表达式长度 {len(pattern)} 超过 {MAX_REGEX_CHARS} 字符上限"
     if _NESTED_QUANTIFIER_RE.search(pattern):
@@ -50,19 +48,13 @@ def regex_risk(pattern: str) -> str | None:
 
 
 class RuleEngine:
-    """规则集合管理器，负责编译正则并执行匹配。"""
 
     def __init__(self) -> None:
-        """初始化内部规则缓存。"""
         self._rules: list[Rule] = []
         self._regex_cache: dict[int, re.Pattern[str]] = {}
 
     def set_rules(self, rules: list[Rule]) -> None:
-        """更新规则集合并预编译正则表达式。
-
-        先构造新规则表与新缓存，最后一次赋值切换：规则热加载期间正在匹配的工作线程
-        要么看到旧规则表，要么看到新规则表，不会读到“规则已换、缓存已清空”的半成品状态。
-        """
+        """更新规则集合并预编译正则；构造完成后一次赋值切换，热加载期间匹配线程不会看到半成品状态。"""
         new_rules = [r for r in rules if r.enabled]
         new_cache: dict[tuple[int, int], re.Pattern[str]] = {}
         for idx, rule in enumerate(new_rules):
@@ -77,7 +69,6 @@ class RuleEngine:
 
     @staticmethod
     def _compile(pattern: str, rule_id: str) -> re.Pattern[str] | None:
-        """编译正则表达式；非法或存在 ReDoS 风险时返回 None。"""
         risk = regex_risk(pattern)
         if risk:
             logger.error("规则 %s 的正则已被拒绝（%s）: %.120s", rule_id, risk, pattern)
@@ -90,11 +81,9 @@ class RuleEngine:
 
     @property
     def rules(self) -> list[Rule]:
-        """返回当前启用中的规则列表。"""
         return list(self._rules)
 
     def evaluate(self, event: LogEvent) -> list[RuleHit]:
-        """对单条日志执行全部规则匹配，返回命中列表。"""
         hits: list[RuleHit] = []
         for idx, rule in enumerate(self._rules):
             if not self._log_type_match(rule, event):
@@ -106,13 +95,11 @@ class RuleEngine:
 
     @staticmethod
     def _log_type_match(rule: Rule, event: LogEvent) -> bool:
-        """校验日志类型是否符合规则声明的范围。"""
         if not rule.log_types or "any" in rule.log_types:
             return True
         return event.source_type in rule.log_types
 
     def _match_rule(self, idx: int, rule: Rule, event: LogEvent) -> RuleHit | None:
-        """按 all_of / any_of / time_window 判断规则是否命中。"""
         if rule.time_window and not self._in_time_window(rule, event):
             return None
 
@@ -146,7 +133,6 @@ class RuleEngine:
         event: LogEvent,
         extracted: dict[str, str],
     ) -> bool:
-        """执行单个条件判断：支持 regex / equals / contains / in / gt / lt。"""
         value = get_field_value(event, cond.field, extracted)
 
         if cond.regex:
@@ -175,10 +161,7 @@ class RuleEngine:
 
     @staticmethod
     def _in_time_window(rule: Rule, event: LogEvent) -> bool:
-        """判断事件时间是否落在规则声明的时间窗内/外。
-
-        时间窗格式非法时返回 True（不因一条坏规则丢掉整批日志），并记录告警。
-        """
+        """判断事件时间是否落在规则时间窗内/外；窗口格式非法时返回 True 并记录告警。"""
         window = rule.time_window
         if window is None:
             return True
@@ -195,12 +178,7 @@ class RuleEngine:
 
 
 def _build_group_key(rule: Rule, event: LogEvent, extracted: dict[str, str]) -> str:
-    """构造聚合分组键。
-
-    只使用规则 ``group_by`` 声明的字段（默认 src_ip），字段值直接从事件与正则
-    提取结果中读取。正则命名分组不得参与分组键，否则用户名轮换的攻击会永远
-    达不到阈值。
-    """
+    """构造聚合分组键：只用规则 group_by 声明的字段，正则命名分组不得参与。"""
     fields = (rule.threshold.group_by if rule.threshold else None) or DEFAULT_GROUP_FIELDS
     parts: list[str] = []
     for name in fields:
@@ -212,7 +190,6 @@ def _build_group_key(rule: Rule, event: LogEvent, extracted: dict[str, str]) -> 
 
 
 def get_field_value(event: LogEvent, field_name: str, extracted: dict[str, str] | None = None) -> Any:
-    """从事件或已提取字段中取值，支持 detail.xxx 形式的嵌套取值。"""
     if extracted and field_name in extracted:
         return extracted[field_name]
     value: Any = event
@@ -226,7 +203,6 @@ def get_field_value(event: LogEvent, field_name: str, extracted: dict[str, str] 
 
 
 def _compare(value: Any, threshold: float, op: str) -> bool:
-    """数值比较辅助函数。"""
     try:
         num = float(value)
     except (TypeError, ValueError):
@@ -257,20 +233,13 @@ _DESCRIPTION_FIELDS = (
 
 
 class _PlaceholderValues(dict):
-    """模板渲染用的字典：未知占位符回退成 "-"，避免整段描述退化成原始模板。"""
 
     def __missing__(self, key: str) -> str:
         return "-"
 
 
 def format_description(rule: Rule, hit: RuleHit) -> str:
-    """用命中事件的字段渲染规则描述模板。
-
-    取值优先级：正则命名分组 / 分组键 > 事件字段。早先固定字段（src_ip、user 等）
-    会覆盖正则抽出来的值，导致 `{user}` 之类占位符被渲染成 "-"；模板里出现
-    事件对象上不存在的占位符（如 {user_agent}）时也直接抛 KeyError 并把原始
-    模板吐给用户，这里一并修掉。
-    """
+    """用命中字段渲染规则描述模板：正则命名分组/分组键 > 事件字段，未知占位符回退为 "-"。"""
     values: _PlaceholderValues = _PlaceholderValues()
     for name in _DESCRIPTION_FIELDS:
         value = getattr(hit.event, name, None)
@@ -295,7 +264,6 @@ def format_description(rule: Rule, hit: RuleHit) -> str:
 
 
 def local_day_range(days: int = 1) -> tuple[datetime, datetime]:
-    """返回本地时区下最近 N 天的起止时间（UTC）。"""
     now = datetime.now(LOCAL_TZ)
     start = (now - timedelta(days=days)).replace(hour=0, minute=0, second=0, microsecond=0)
     return start.astimezone(timezone.utc), now.astimezone(timezone.utc)

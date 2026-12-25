@@ -1,4 +1,3 @@
-"""Mini SIEM 后端应用包。"""
 
 # 语义版本：只在发版时递增（MAJOR.MINOR.PATCH）。
 # 界面上展示的完整版本号由 app/version.py 追加 git 短哈希与提交日期，

@@ -1,19 +1,10 @@
-"""跨模块共用的等级 / 严重度常量。
-
-这些映射原先分散在 parsers.py、sigma.py、aggregator.py、firewall.py、api/stats.py
-四处各写一份（且字面顺序、默认值不完全一致），集中到一处后：
-* 新增日志来源或设备格式只需改这里；
-* 「合法严重度」直接由模型 ``Severity`` 的 Literal 推导，不再手抄一份字符串元组。
-"""
+"""跨模块共用的等级 / 严重度常量。"""
 from __future__ import annotations
 
 from typing import get_args
 
 from app.models.schemas import Severity
 
-# ---------------------------------------------------------------------------
-# 告警严重度（与 models.schemas.Severity 单一来源）
-# ---------------------------------------------------------------------------
 
 # 严重度排序权重：数值越大越严重
 SEVERITY_ORDER: dict[str, int] = {"low": 1, "medium": 2, "high": 3, "critical": 4}
@@ -23,9 +14,6 @@ SEVERITY_VALUES: tuple[str, ...] = tuple(get_args(Severity))
 # 便于 O(1) 成员判断
 SEVERITY_SET: frozenset[str] = frozenset(SEVERITY_VALUES)
 
-# ---------------------------------------------------------------------------
-# 日志等级归一化映射：各来源的等级表示 -> 本项目统一的 critical/error/warning/info
-# ---------------------------------------------------------------------------
 
 # syslog 数字等级（0-7，越大越不严重）
 LEVEL_NUM_MAP: dict[str, str] = {

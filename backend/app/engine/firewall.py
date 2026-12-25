@@ -1,19 +1,4 @@
-"""防火墙封禁编排（服务端）。
-
-C/S 拆分后，**服务端不再执行任何本机防火墙命令**（没有 nft/iptables/子进程调用）。
-封禁/解封统一变成「向对应主机的 Agent 下发指令」：
-
-- 服务端负责：策略配置、指令/记录落库、按主机归属过滤、到期扫描与补发解封指令；
-- 客户端（Agent）负责：在**被监控主机本机**执行防火墙动作并回报结果。
-
-职责边界：
-- ``request_ban`` 只是把 ``firewall_ban`` 指令排队（或演练模式只记录）；
-- ``request_unban`` 下发 ``firewall_unban`` 指令；
-- ``record_agent_result`` 把 Agent 回报的结果落到封禁记录里。
-
-封禁记录带 ``hostname`` / ``agent_id``，这样「主机负责人」（operator）可以只看和管理
-自己负责主机上的封禁，而不是服务端所在的那台机器。
-"""
+"""防火墙封禁编排（服务端）：不执行本机防火墙命令，只向目标主机的 Agent 下发封禁/解封指令并记录结果。"""
 from __future__ import annotations
 
 import json
@@ -63,7 +48,6 @@ class FirewallError(RuntimeError):
 
 
 def _parse_expiry(value: Any) -> str:
-    """把 ISO 过期时间变成人类可读文案（空表示永久）。"""
     if not value:
         return "永久"
     try:
@@ -76,7 +60,6 @@ def _parse_expiry(value: Any) -> str:
 
 
 def format_ban_row(row: dict[str, Any]) -> dict[str, Any]:
-    """给接口输出补上人类可读字段。"""
     return {
         **row,
         "dry_run": bool(row.get("dry_run")),
@@ -86,7 +69,6 @@ def format_ban_row(row: dict[str, Any]) -> dict[str, Any]:
 
 
 def is_internal_ip(ip: str) -> bool:
-    """判断是否为内网/回环/保留地址（这些地址不封禁，避免切断管理通道）。"""
     import ipaddress
 
     try:
@@ -104,7 +86,6 @@ def is_internal_ip(ip: str) -> bool:
 
 
 def is_valid_ip(ip: str) -> bool:
-    """判断是否为合法 IPv4/IPv6 地址。"""
     import ipaddress
 
     try:
@@ -115,7 +96,6 @@ def is_valid_ip(ip: str) -> bool:
 
 
 def _offline(agent: dict[str, Any] | None) -> bool:
-    """Agent 是否离线（超过阈值未心跳）。"""
     if not agent:
         return True
     try:
@@ -128,13 +108,11 @@ def _offline(agent: dict[str, Any] | None) -> bool:
 
 
 class FirewallManager:
-    """防火墙封禁编排器：只管指令与记录，不碰本机防火墙。"""
 
     def __init__(self, system: Any) -> None:
         self.system = system
         self.config = self._load_config()
 
-    # ---------------- 配置 ----------------
 
     def _load_config(self) -> dict[str, Any]:
         raw = self.system.get_value(FIREWALL_CONFIG_KEY, {}) if self.system else {}
@@ -158,10 +136,7 @@ class FirewallManager:
         return dict(self.config)
 
     def provider_param(self, hostname: str | None = None) -> dict[str, Any]:
-        """当前选择下发给 Agent 的防火墙实现参数（auto 表示不限制，由 Agent 自选）。
-
-        优先级：该主机负责人配置的实现（host_firewall_settings）→ 管理员全局默认 provider。
-        """
+        """下发给 Agent 的防火墙实现：优先该主机负责人配置，其次管理员全局默认；auto 由 Agent 自选。"""
         provider = ""
         if hostname and self.system is not None:
             try:
@@ -172,10 +147,8 @@ class FirewallManager:
             provider = str(self.config.get("provider") or "auto")
         return {"provider": provider} if provider and provider != "auto" else {}
 
-    # ---------------- 状态 ----------------
 
     async def status(self) -> dict[str, Any]:
-        """返回配置、Agent 列表与封禁统计（服务端不再探测本机防火墙）。"""
         agents = self.system.list_agents() if self.system else []
         host_providers: dict[str, str] = {}
         if self.system is not None:
@@ -213,10 +186,8 @@ class FirewallManager:
         ]
 
     def active_provider(self) -> Any:
-        """服务端不持本机防火墙；始终返回 None（保留方法签名以兼容旧调用）。"""
         return None
 
-    # ---------------- 指令 ----------------
 
     def _target_agent(self, hostname: str) -> dict[str, Any]:
         """取出该主机注册的 Agent；没有则报错（封禁必须由 Agent 执行）。"""
@@ -230,7 +201,6 @@ class FirewallManager:
         return agent
 
     def _validate_ip(self, ip: str) -> str:
-        """校验 IP 是否可封禁，返回规范化后的 IP。"""
         ip = str(ip or "").strip()
         if not is_valid_ip(ip):
             raise FirewallError(f"不是合法的 IP 地址：{ip or '(空)'}")
@@ -257,10 +227,6 @@ class FirewallManager:
         operator: str = "manual",
         respect_dry_run: bool = True,
     ) -> dict[str, Any]:
-        """向某主机的 Agent 下发封禁指令；返回指令与封禁记录。
-
-        演练模式下不真正排队，只写一条 dry_run 记录（保留原有行为语义）。
-        """
         host = str(hostname or "").strip()
         if not host:
             raise FirewallError("缺少主机名：封禁必须指定执行封禁的主机（Agent 所在主机）")
@@ -304,7 +270,6 @@ class FirewallManager:
                 "dry_run": False,
                 "status": "queued",
             }
-        # 演练：只记录，不发指令
         record = self.system.upsert_firewall_ban(
             ip,
             hostname=host,
@@ -332,7 +297,6 @@ class FirewallManager:
     async def request_unban(
         self, hostname: str, ip: str, *, reason: str = "", operator: str = "manual"
     ) -> dict[str, Any]:
-        """向某主机的 Agent 下发解封指令。"""
         host = str(hostname or "").strip()
         if not host:
             raise FirewallError("缺少主机名：解封必须指定执行解封的主机")
@@ -354,7 +318,6 @@ class FirewallManager:
         }
 
     async def record_agent_result(self, command: dict[str, Any]) -> None:
-        """把 Agent 回报的结果写成封禁记录（成功封禁才记；解封成功后关闭记录）。"""
         action = str(command.get("action") or "")
         params = command.get("params") or {}
         result = command.get("result") or {}
@@ -377,17 +340,14 @@ class FirewallManager:
             self.system.close_firewall_ban(ip, "Agent 解封", hostname=host)
 
     def _banned_recently(self, hostname: str, window_seconds: int = 3600) -> int:
-        """统计某主机窗口内的封禁次数（用于每小时上限）。"""
         since = datetime.now(timezone.utc) - timedelta(seconds=window_seconds)
         rows = self.system.firewall_ban_history(limit=2000, hostname=hostname)
         return sum(1 for row in rows if str(row.get("created_at") or "") >= since.isoformat())
 
-    # ---------------- 告警联动 ----------------
 
     async def auto_ban_on_alert(
         self, alert: dict[str, Any], rule_id: str, rule_name: str
     ) -> dict[str, Any] | None:
-        """实时采集产生新告警时调用：满足策略则向告警主机的 Agent 下发封禁。"""
         if not self.config.get("enabled"):
             return None
         host = str(alert.get("host") or "").strip()
@@ -422,7 +382,6 @@ class FirewallManager:
             logger.warning("自动封禁 %s 失败：%s", ip, exc)
             return None
 
-    # ---------------- 到期扫描 ----------------
 
     async def sweep(self) -> int:
         """到期解封：对每台主机已到期的封禁记录补发解封指令。"""
@@ -431,7 +390,6 @@ class FirewallManager:
         for row in due:
             host = str(row.get("hostname") or "").strip()
             if not host or row.get("dry_run"):
-                # 旧的本机记录（无主机）或演练记录：服务端不再执行本机命令，直接关闭本地记录
                 self.system.close_firewall_ban(row["ip"], "已过期（服务端无本机防火墙）", hostname=host or None)
                 handled += 1
                 continue
@@ -451,7 +409,6 @@ class FirewallManager:
 
 
 def _parse_ban_expiry(seconds: Any) -> str | None:
-    """根据封禁秒数算出过期时间（<=0 表示永久）。"""
     try:
         ttl = int(seconds)
     except (TypeError, ValueError):
@@ -461,7 +418,6 @@ def _parse_ban_expiry(seconds: Any) -> str | None:
     return (datetime.now(timezone.utc) + timedelta(seconds=ttl)).isoformat()
 
 
-# 兼容旧引用的辅助函数（服务端不再执行任何本机命令）
 def _process_user() -> str:
     return "server"
 

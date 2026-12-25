@@ -1,12 +1,4 @@
-"""Agent 控制通道接口（服务端）。
-
-C/S 架构下，被监控主机上的 Agent 主动轮询服务端：
-- ``POST /agent/heartbeat``：登记/刷新 Agent（主机名/版本/平台/能力/本机可用防火墙/权限）；
-- ``POST /agent/commands/{id}/result``：回报某条指令的执行结果。
-
-Agent 复用 ``X-Agent-Token`` 鉴权（与 /ingest 同一个采集令牌）。
-服务端**不执行任何本机防火墙命令**：封禁/解封都只是把指令排队，等 Agent 拉取执行。
-"""
+"""Agent 控制通道接口（服务端）：心跳登记与指令结果回报；服务端只排队指令，不执行本机防火墙命令。"""
 from __future__ import annotations
 
 import asyncio
@@ -22,7 +14,6 @@ router = APIRouter(prefix="/agent", tags=["Agent 控制"])
 
 
 class AgentHeartbeat(BaseModel):
-    """Agent 心跳/注册入参。"""
 
     agent_id: str = Field(min_length=1, max_length=128)
     hostname: str = Field(min_length=1, max_length=255)
@@ -38,7 +29,6 @@ class AgentHeartbeat(BaseModel):
 
 
 class AgentCommandResult(BaseModel):
-    """Agent 回报执行结果入参。"""
 
     agent_id: str = Field(min_length=1, max_length=128)
     status: str = Field(default="done", pattern="^(done|failed)$")
@@ -46,7 +36,6 @@ class AgentCommandResult(BaseModel):
 
 
 def _require_system():
-    """取系统库（Agent 注册表与指令队列都在里面）。"""
     if state.system is None:
         raise HTTPException(status_code=503, detail="系统尚未初始化完成，请稍后重试")
     return state.system
@@ -58,7 +47,6 @@ def _require_system():
     dependencies=[Depends(require_agent_token)],
 )
 async def agent_heartbeat(payload: AgentHeartbeat, request: Request) -> dict[str, Any]:
-    """Agent 定期上报自身信息并拉取留给它的指令。"""
     system = _require_system()
     client_ip = request.client.host if request.client else ""
     await asyncio.to_thread(
@@ -91,7 +79,6 @@ async def agent_heartbeat(payload: AgentHeartbeat, request: Request) -> dict[str
     dependencies=[Depends(require_agent_token)],
 )
 async def agent_command_result(cmd_id: str, payload: AgentCommandResult) -> dict[str, Any]:
-    """Agent 回报某条指令的执行结果；成功封禁/解封会同步落到封禁记录。"""
     system = _require_system()
     record = await asyncio.to_thread(
         system.finish_agent_command, cmd_id, payload.agent_id, payload.status, payload.result

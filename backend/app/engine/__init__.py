@@ -1,4 +1,3 @@
-"""规则引擎包初始化。"""
 from app.engine.aggregator import AlertAggregator
 from app.engine.geoip import GeoIPResolver
 from app.engine.matcher import RuleEngine

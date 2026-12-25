@@ -1,10 +1,4 @@
-/**
- * 告警静默管理：查看与解除静默规则。
- *
- * 静默的目的不是「消灭告警」而是「降低噪音」——被静默的告警仍然完整入库，
- * 因此本页面要能把「哪些告警正被忽略、忽略了多少次」讲清楚，
- * 避免静默规则越堆越多变成监控盲区。
- */
+/** 静默只降低提醒噪音，被静默的告警仍完整入库。 */
 import { useCallback, useEffect, useState } from 'react';
 import {
   Alert,
@@ -38,7 +32,6 @@ import type { SilenceRule } from '../api/types';
 import { formatTime } from '../utils/format';
 import { usePermissions } from '../components/RequireAuth';
 
-/** 有效期选项 */
 const DURATION_OPTIONS = [
   { value: '1h', label: '1 小时' },
   { value: '1d', label: '1 天' },
@@ -47,7 +40,6 @@ const DURATION_OPTIONS = [
   { value: '', label: '永久' },
 ];
 
-/** 渲染告警静默管理页面。 */
 export default function Silence() {
   const { isAdmin, readOnly } = usePermissions();
   const [items, setItems] = useState<SilenceRule[]>([]);
@@ -66,7 +58,6 @@ export default function Silence() {
     duration?: string;
   }>();
 
-  /** 加载规则与统计 */
   const load = useCallback(async () => {
     setLoading(true);
     try {
@@ -77,7 +68,7 @@ export default function Silence() {
       setItems(rules.items);
       setStats(stat);
     } catch {
-      // 错误提示由 axios 拦截器统一处理
+      // 错误由 axios 拦截器统一提示
     } finally {
       setLoading(false);
     }
@@ -87,7 +78,6 @@ export default function Silence() {
     load();
   }, [load]);
 
-  /** 新建规则 */
   const handleCreate = async () => {
     const values = await form.validateFields();
     try {
@@ -101,7 +91,7 @@ export default function Silence() {
     }
   };
 
-  /** 仅解除规则：历史告警的静默标记保留 */
+  // 只解除规则，历史告警的静默标记保留
   const handleDelete = (record: SilenceRule) => {
     deleteSilenceRule(record.id)
       .then(() => {
@@ -111,7 +101,7 @@ export default function Silence() {
       .catch(() => undefined);
   };
 
-  /** 解除规则并把历史告警恢复正常 */
+  // 同时恢复历史告警
   const handleRelease = (record: SilenceRule) => {
     releaseSilenceRule(record.id)
       .then((result) => {
@@ -121,7 +111,6 @@ export default function Silence() {
       .catch(() => undefined);
   };
 
-  /** 规则表格列 */
   const columns: ColumnsType<SilenceRule> = [
     {
       title: '规则',
@@ -202,7 +191,7 @@ export default function Silence() {
       width: 150,
       fixed: 'right',
       render: (_value, record) => {
-        // 只读账号不能解除；非管理员不能解除全局（无主机）规则
+        // 非管理员不能解除全局（无主机）规则
         if (readOnly) {
           return <Typography.Text type="secondary">只读</Typography.Text>;
         }

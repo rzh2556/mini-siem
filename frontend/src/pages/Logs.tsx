@@ -1,4 +1,3 @@
-/** 日志检索页面：全文检索 + 多维筛选 + 服务端分页，筛选条件与 URL 查询参数保持同步。 */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import type { ReactNode } from 'react';
@@ -38,7 +37,6 @@ import { usePermissions } from '../components/RequireAuth';
 /** 默认不限时间：检索属于主动查询，默认加 24 小时窗口会导致导入历史日志后“查不到内容” */
 const DEFAULT_FROM = '';
 
-/** 筛选表单字段（全部按字符串处理，提交时由后端解析） */
 interface LogFilterForm {
   source_type?: string;
   host?: string;
@@ -50,7 +48,6 @@ interface LogFilterForm {
   from?: string;
 }
 
-/** 根据 HTTP 状态码返回展示颜色 */
 function statusColor(code?: number | null): string {
   if (code === undefined || code === null) {
     return 'default';
@@ -67,7 +64,6 @@ function statusColor(code?: number | null): string {
   return 'green';
 }
 
-/** 渲染日志检索页面。 */
 export default function Logs() {
   const { isAdmin } = usePermissions();
   const [searchParams, setSearchParams] = useSearchParams();
@@ -78,21 +74,18 @@ export default function Logs() {
   const [filters, setFilters] = useState<LogFilters>({ source_types: [], hosts: [], levels: [] });
   const [keyword, setKeyword] = useState('');
   const [uploadOpen, setUploadOpen] = useState(false);
-  // 上传批次管理抽屉：展示每次文件上传的记录，支持整批删除
   const [batchOpen, setBatchOpen] = useState(false);
   const [batches, setBatches] = useState<UploadBatchItem[]>([]);
   const [batchTotal, setBatchTotal] = useState(0);
   const [batchPage, setBatchPage] = useState(1);
   const [batchLoading, setBatchLoading] = useState(false);
-  // 表格勾选的日志 ID：支持跨页选择后批量删除
   const [selectedRowKeys, setSelectedRowKeys] = useState<string[]>([]);
   const [batchDeleting, setBatchDeleting] = useState(false);
 
-  /** 从 URL 查询参数解析检索条件，默认不限时间 */
   const query: LogQuery = useMemo(() => {
     const statusCode = searchParams.get('status_code');
     const size = Number(searchParams.get('size') ?? 20);
-    // 空字符串代表“不限时间”，转成 undefined 后不会作为请求参数发送
+    // 空字符串表示不限时间，传递时省略 from
     const from = (searchParams.get('from') ?? DEFAULT_FROM) || undefined;
     return {
       q: searchParams.get('q') ?? undefined,
@@ -112,7 +105,6 @@ export default function Logs() {
     };
   }, [searchParams]);
 
-  /** 按当前条件检索日志 */
   const load = useCallback(async () => {
     setLoading(true);
     try {
@@ -120,7 +112,7 @@ export default function Logs() {
       setItems(data.items);
       setTotal(data.total);
     } catch {
-      // 错误提示已由 axios 拦截器统一处理
+      // 错误由 axios 拦截器统一提示
     } finally {
       setLoading(false);
     }
@@ -130,9 +122,8 @@ export default function Logs() {
     load();
   }, [load]);
 
-  /** 加载筛选项（来源类型、主机、等级） */
   const loadFilters = useCallback(() => {
-    // 筛选项覆盖最近 30 天，避免导入历史日志后下拉框里看不到对应的来源类型 / 主机
+    // 筛选项固定取最近 30 天（720 小时），与检索的时间范围无关
     fetchLogFilters(720)
       .then(setFilters)
       .catch(() => undefined);
@@ -142,13 +133,11 @@ export default function Logs() {
     loadFilters();
   }, [loadFilters]);
 
-  /** 上传解析成功后的处理：刷新筛选项与当前检索结果，让新入库日志立即可见 */
   const handleUploadSuccess = () => {
     loadFilters();
     load();
   };
 
-  /** 加载上传批次列表（按页拉取，默认每页 10 条） */
   const loadBatches = useCallback((page = 1) => {
     setBatchLoading(true);
     listUploadBatches(page, 10)
@@ -161,7 +150,6 @@ export default function Logs() {
       .finally(() => setBatchLoading(false));
   }, []);
 
-  /** 删除某条日志，成功后刷新检索结果与批次列表 */
   const handleDeleteLog = (id: string) => {
     deleteLog(id)
       .then(() => {
@@ -174,7 +162,6 @@ export default function Logs() {
       .catch(() => undefined);
   };
 
-  /** 删除某次上传产生的全部日志，成功后刷新批次列表与检索结果 */
   const handleDeleteBatch = (batchId: string) => {
     deleteUploadBatch(batchId)
       .then((res) => {
@@ -185,7 +172,6 @@ export default function Logs() {
       .catch(() => undefined);
   };
 
-  /** 批量删除勾选的日志，成功后清空选择并刷新 */
   const handleBulkDelete = () => {
     setBatchDeleting(true);
     bulkDeleteLogs(selectedRowKeys)
@@ -205,7 +191,7 @@ export default function Logs() {
   useEffect(() => {
     const nextKeyword = query.q ?? '';
     if (pendingKeyword.current !== null) {
-      // 这次变更可能只是自己刚写入的防抖结果：URL 追平就不要再回填，避免打断输入
+      // URL 追上防抖写入时不回填输入框，否则会回退用户已输入的新字符
       const isOwnWrite = nextKeyword === pendingKeyword.current;
       pendingKeyword.current = null;
       if (!isOwnWrite) {
@@ -226,7 +212,6 @@ export default function Logs() {
     });
   }, [form, query]);
 
-  /** 合并写入 URL 查询参数并触发重新检索，默认回到第一页 */
   const applyParams = useCallback(
     (patch: Record<string, unknown>, resetPage = true) => {
       const next = new URLSearchParams(searchParams);
@@ -255,7 +240,6 @@ export default function Logs() {
   // 否则后一次调用会把前一次的 patch 覆盖掉（例如刚输入的关键词被下拉框的改动吞掉）
   const pendingPatch = useRef<Record<string, unknown>>({});
 
-  /** 取消尚未触发的防抖检索（已累积的改动一并丢弃） */
   const cancelDebounce = useCallback(() => {
     if (debounceTimer.current !== null) {
       window.clearTimeout(debounceTimer.current);
@@ -264,7 +248,6 @@ export default function Logs() {
     pendingPatch.current = {};
   }, []);
 
-  /** 防抖版 applyParams：把窗口内的改动合并后只发一次检索 */
   const applyParamsDebounced = useCallback(
     (patch: Record<string, unknown>) => {
       if (debounceTimer.current !== null) {
@@ -284,21 +267,18 @@ export default function Logs() {
   // 卸载时清掉未触发的定时器，避免离开页面后仍去改写 URL
   useEffect(() => cancelDebounce, [cancelDebounce]);
 
-  /** 提交全文检索关键字（回车或点搜索时立即生效，不再等待防抖） */
   const handleSearchKeyword = (value: string) => {
     cancelDebounce();
     pendingKeyword.current = value.trim();
     applyParams({ q: value.trim() || undefined });
   };
 
-  /** 关键词输入：输入框立即回显，检索请求走防抖 */
   const handleKeywordChange = (value: string) => {
     setKeyword(value);
     pendingKeyword.current = value.trim();
     applyParamsDebounced({ q: value.trim() || undefined });
   };
 
-  /** 重置全部检索条件 */
   const handleReset = () => {
     cancelDebounce();
     pendingKeyword.current = null;
@@ -317,7 +297,6 @@ export default function Logs() {
     });
   };
 
-  /** 行展开内容：归一化字段 + 命中规则 + 原始日志 */
   const renderExpanded = (record: LogEvent) => {
     const detailItems: { label: string; value: ReactNode }[] = [
       { label: '事件 ID', value: record.id || '-' },
@@ -388,7 +367,6 @@ export default function Logs() {
     );
   };
 
-  /** 表格列定义 */
   const columns: ColumnsType<LogEvent> = [
     {
       title: '时间',

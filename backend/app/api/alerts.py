@@ -61,7 +61,6 @@ async def list_alerts(
     ),
     operator: str = Depends(require_api_token),
 ) -> dict[str, Any]:
-    """按条件分页查询告警，默认按最近发生时间倒序。"""
     sort_field = sort if sort in SORT_FIELDS else DEFAULT_SORT_FIELD
     order_by: list[dict[str, Any]] = [{sort_field: {"order": order}}]
     if sort_field != DEFAULT_SORT_FIELD:
@@ -87,7 +86,6 @@ async def list_alerts(
         filters.append({"bool": {"must_not": [{"term": {"silenced": True}}]}})
     elif silenced is True:
         filters.append({"term": {"silenced": True}})
-    # 数据范围：非管理员只能看到分配给自己负责的主机
     scope = host_filter(operator, host)
     if scope:
         filters.append(scope)
@@ -121,7 +119,6 @@ async def list_alerts(
 
 @router.get("/{alert_id}", summary="告警详情")
 async def get_alert(alert_id: str, operator: str = Depends(require_api_token)) -> dict[str, Any]:
-    """获取单条告警详情（含原始日志样本）。"""
     alert = await state.storage.get_doc(state.storage.alert_index, alert_id)
     if not alert:
         raise HTTPException(status_code=404, detail="告警不存在")
@@ -133,7 +130,6 @@ async def get_alert(alert_id: str, operator: str = Depends(require_api_token)) -
 async def update_alert(
     alert_id: str, payload: AlertUpdate, operator: str = Depends(require_operator)
 ) -> dict[str, Any]:
-    """更新告警处理状态与备注（open/acknowledged/closed）。"""
     alert = await state.storage.get_doc(state.storage.alert_index, alert_id)
     if not alert:
         raise HTTPException(status_code=404, detail="告警不存在")
@@ -151,10 +147,6 @@ async def update_alert(
 async def bulk_update(
     payload: BulkAlertUpdate, operator: str = Depends(require_operator)
 ) -> dict[str, Any]:
-    """批量修改告警状态，用于一键处理同类告警（id 列表由存储层分块处理）。
-
-    非管理员只能批量处理自己负责的主机的告警，越权 ID 会被忽略。
-    """
     ids = list(payload.ids)
     if operator != "__api_token__" and state.system is not None:
         role = state.system.role_of(operator)
@@ -179,15 +171,6 @@ async def bulk_update(
 
 @router.post("/purge", summary="清空全部告警", dependencies=[Depends(require_admin)])
 async def purge_alerts() -> dict[str, Any]:
-    """一次性清空全部告警记录，返回被清除的告警条数与随同清理的 AI 研判条数。
-
-    与「清空全部日志」不同的是这个操作方向相反：日志库不受影响，只删告警。
-    还需要同时处理两处派生状态，否则清空后会出问题：
-
-    * 聚合器内存里的冷却表保存着「已有告警 ID」，不重置的话后续命中会对
-      已不存在的告警做增量更新，增量失败后事件被静默丢弃；
-    * AI 研判结果按 alert_id 存放在系统库，告警删掉后会变成查不到的孤儿记录。
-    """
     removed = await state.storage.purge_alerts()
     if state.aggregator is not None:
         state.aggregator.reset()
@@ -196,11 +179,9 @@ async def purge_alerts() -> dict[str, Any]:
     return {"deleted": removed, "analyses": analyses}
 
 
-# ---------------------------------------------------------------- AI 研判
 
 
 def _ai_ready() -> ai.AIConfig:
-    """取出可用的 AI 配置，未启用或信息不全时抛出可直接展示的错误。"""
     if state.system is None:
         raise HTTPException(status_code=503, detail="系统尚未初始化完成，请稍后重试")
     config = state.ai if state.ai is not None else ai.load_config(state.system)
@@ -217,7 +198,6 @@ def _ai_ready() -> ai.AIConfig:
 
 
 async def _load_alert(alert_id: str) -> dict[str, Any]:
-    """读取告警文档，不存在时 404。"""
     alert = await state.storage.get_doc(state.storage.alert_index, alert_id)
     if not alert:
         raise HTTPException(status_code=404, detail="告警不存在")
@@ -225,14 +205,12 @@ async def _load_alert(alert_id: str) -> dict[str, Any]:
 
 
 def _require_firewall() -> FirewallManager:
-    """取出防火墙管理器；未初始化时 503。"""
     if state.firewall is None:
         raise HTTPException(status_code=503, detail="系统尚未初始化完成，请稍后重试")
     return state.firewall
 
 
 def _active_ban_for(ip: str, hostname: str | None = None) -> dict[str, Any] | None:
-    """在生效中的封禁列表里找这个 IP；给出主机时只找该主机上的封禁。"""
     if not ip or state.system is None:
         return None
     rows = state.system.active_firewall_bans(hostname=hostname) if hostname else state.system.active_firewall_bans()
@@ -246,7 +224,6 @@ def _active_ban_for(ip: str, hostname: str | None = None) -> dict[str, Any] | No
 async def get_analysis(
     alert_id: str, limit: int = Query(default=5, ge=1, le=20), operator: str = Depends(require_api_token)
 ) -> dict[str, Any]:
-    """返回某条告警最近一次的研判结果与历史记录（不会触发新的模型调用）。"""
     if state.system is None:
         raise HTTPException(status_code=503, detail="系统尚未初始化完成，请稍后重试")
     alert = await _load_alert(alert_id)
@@ -319,7 +296,6 @@ async def analyze_alert(
     dependencies=[Depends(require_admin)],
 )
 async def delete_analysis(alert_id: str) -> dict[str, Any]:
-    """删除某条告警的全部 AI 研判记录。"""
     if state.system is None:
         raise HTTPException(status_code=503, detail="系统尚未初始化完成，请稍后重试")
     removed = state.system.purge_analyses(alert_id)
@@ -330,7 +306,6 @@ async def delete_analysis(alert_id: str) -> dict[str, Any]:
 async def get_alert_firewall(
     alert_id: str, operator: str = Depends(require_api_token)
 ) -> dict[str, Any]:
-    """返回该告警源 IP 当前是否处于封禁中，供详情页展示按钮状态。"""
     firewall = _require_firewall()
     alert = await _load_alert(alert_id)
     require_host_access(operator, alert.get("host"))
@@ -410,7 +385,6 @@ async def ban_alert_source(
     summary="解封该告警的源 IP",
 )
 async def unban_alert_source(alert_id: str, operator: str = Depends(require_operator)) -> dict[str, Any]:
-    """解封该告警源 IP：向该告警主机的 Agent 下发解封指令。"""
     firewall = _require_firewall()
     alert = await _load_alert(alert_id)
     require_host_access(operator, alert.get("host"))

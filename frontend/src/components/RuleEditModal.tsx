@@ -1,4 +1,3 @@
-/** 规则新增/编辑弹窗：通过表单组装规则条件，保存为后台自定义规则。 */
 import { useEffect, useMemo, useState } from 'react';
 import {
   AutoComplete,
@@ -32,25 +31,21 @@ const DEFAULT_TIME_WINDOW: TimeWindowConfig = { start: '08:00', end: '20:00', mo
 /** HH:MM（24 小时制），后端用 time.fromisoformat 解析，格式错会让规则直接失效 */
 const HHMM_PATTERN = /^([01]\d|2[0-3]):[0-5]\d$/;
 
-/** 时间窗模式选项 */
 const TIME_WINDOW_MODE_OPTIONS = [
   { label: '仅在窗口内检测（inside）', value: 'inside' },
   { label: '仅在窗口外检测（outside）', value: 'outside' },
 ];
 
-/** 规则类型选项 */
 const TYPE_OPTIONS = [
   { label: '特征匹配（命中即告警）', value: 'match' },
   { label: '阈值统计（窗口内达次数）', value: 'threshold' },
   { label: '首次出现（回溯期内首次）', value: 'first_seen' },
 ];
 
-/** 常见日志类型 */
 const LOG_TYPE_OPTIONS = ['nginx', 'apache', 'ssh', 'windows', 'syslog', 'linux', 'any'].map(
   (value) => ({ label: value, value }),
 );
 
-/** 条件运算符选项（值与后端 RuleCondition 字段对应） */
 const OPERATOR_OPTIONS = [
   { label: '正则匹配 regex', value: 'regex' },
   { label: '等于 equals', value: 'equals' },
@@ -62,14 +57,12 @@ const OPERATOR_OPTIONS = [
   { label: '小于 lt', value: 'lt' },
 ];
 
-/** 常用字段提示，供输入参考 */
 const FIELD_SUGGESTIONS = [
   'raw', 'message', 'host', 'source_type', 'level', 'src_ip', 'dst_ip', 'user',
   'method', 'url', 'path', 'status_code', 'user_agent', 'event_id', 'channel',
   'process', 'command',
 ].map((value) => ({ label: value, value }));
 
-/** 编辑表单内部使用的扁平化条件结构 */
 interface FlatCondition {
   field: string;
   op: string;
@@ -109,7 +102,6 @@ interface RuleEditModalProps {
   onSaved: () => void;
 }
 
-/** 把数字样的字符串转成数字，其余保持字符串。 */
 function smartValue(raw: string): string | number {
   const text = raw.trim();
   if (/^-?\d+$/.test(text)) {
@@ -118,7 +110,7 @@ function smartValue(raw: string): string | number {
   return text;
 }
 
-/** 把扁平化条件转换为后端 RuleCondition；字段缺失的条件被跳过。 */
+/** 字段为空的条件会被跳过。 */
 function buildConditions(conditions: FlatCondition[] | undefined): RuleCondition[] {
   return (conditions ?? [])
     .filter((item) => item && item.field.trim() && item.op)
@@ -156,7 +148,6 @@ function buildConditions(conditions: FlatCondition[] | undefined): RuleCondition
     });
 }
 
-/** 把后端条件列表扁平化为表单结构。 */
 function flattenConditions(conditions: RuleCondition[] | undefined): FlatCondition[] {
   return (conditions ?? []).map((condition) => {
     let op = 'contains';
@@ -190,7 +181,6 @@ function flattenConditions(conditions: RuleCondition[] | undefined): FlatConditi
   });
 }
 
-/** 渲染条件编辑器（all_of / any_of 共用）。 */
 function ConditionList({ name, label, hint }: { name: 'all_of' | 'any_of'; label: string; hint: string }) {
   return (
     <>
@@ -243,7 +233,6 @@ function ConditionList({ name, label, hint }: { name: 'all_of' | 'any_of'; label
   );
 }
 
-/** 渲染规则新增/编辑弹窗。 */
 export default function RuleEditModal({ open, initial, onClose, onSaved }: RuleEditModalProps) {
   const [form] = Form.useForm<RuleFormValues>();
   const [submitting, setSubmitting] = useState(false);
@@ -307,13 +296,12 @@ export default function RuleEditModal({ open, initial, onClose, onSaved }: RuleE
     }
   }, [open, initial, form]);
 
-  /** 组装规则载荷并提交到后端。 */
   const handleOk = async () => {
     let values: RuleFormValues;
     try {
       values = await form.validateFields();
     } catch {
-      // validateFields 校验失败是 reject 而非业务错误，不接住就会变成 unhandled rejection
+      // validateFields 校验失败会 reject，需要自行接住
       message.warning('请检查表单中标记为红字的必填项');
       return;
     }
@@ -324,7 +312,7 @@ export default function RuleEditModal({ open, initial, onClose, onSaved }: RuleE
       return;
     }
 
-    // PUT /rules/{id} 是整体替换，任何字段漏传都会被后端当成「删除该字段」，因此这里必须与 Rule 结构一一对应
+    // PUT /rules/{id} 是整体替换，漏传字段会被后端当成删除
     const payload: RuleSavePayload = {
       id: values.id.trim(),
       name: values.name.trim(),
@@ -372,7 +360,7 @@ export default function RuleEditModal({ open, initial, onClose, onSaved }: RuleE
       onSaved();
       onClose();
     } catch {
-      // 错误提示由 axios 拦截器统一处理
+      // 错误由 axios 拦截器统一提示
     } finally {
       setSubmitting(false);
     }

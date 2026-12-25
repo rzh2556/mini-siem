@@ -1,9 +1,4 @@
-"""把后台保存的运行参数同步回写 .env 文件。
-
-后台配置本身持久化在 data/system.db 的 kv 表中（服务启动时覆盖环境变量生效），
-这里额外把改动同步写回 .env，方便用户直接在文件中查看与备份。
-只在 .env 已存在且可写时回写（Docker 等场景自动跳过），失败也不影响主流程。
-"""
+"""把后台保存的运行参数同步回写 .env；仅在 .env 已存在且可写时回写，失败不影响主流程。"""
 from __future__ import annotations
 
 import logging
@@ -18,18 +13,12 @@ def default_env_path() -> Path:
 
 
 def _format_value(value: object) -> str:
-    """把 Python 值转成 .env 中的文本形式（布尔转 true/false，换行转空格）。"""
     if isinstance(value, bool):
         return "true" if value else "false"
     return str(value).replace("\r", " ").replace("\n", " ")
 
 
 def update_env_file(path: Path, updates: dict[str, object]) -> bool:
-    """把 updates 中的键值写回 .env，保留注释与原有行，仅替换对应 key 的值行。
-
-    键名统一转大写匹配（与 .env 约定一致）；文件不存在时直接跳过，不新建。
-    返回是否写入成功。
-    """
     if not updates:
         return True
     if not path.exists():
@@ -47,7 +36,6 @@ def update_env_file(path: Path, updates: dict[str, object]) -> bool:
     result: list[str] = []
     for line in original:
         stripped = line.strip()
-        # 注释、空行以及非 KEY=VALUE 形式原样保留
         if not stripped or stripped.startswith("#") or "=" not in stripped:
             result.append(line)
             continue
@@ -58,7 +46,6 @@ def update_env_file(path: Path, updates: dict[str, object]) -> bool:
         else:
             result.append(line)
 
-    # .env 中原本没有的键，追加到文件末尾
     missing = [key for key in upper if key not in handled]
     if missing:
         if result and result[-1].strip():

@@ -1,8 +1,4 @@
-"""安全运营数据：漏洞生命周期、配置合规、安全知识库。
-
-三个子功能都属于「台账型」数据——结构简单、写入不频繁、查询以筛选为主，
-因此合并在一个模块里共用同一个 ops.db 连接与锁，避免每个功能单独起一套样板代码。
-"""
+"""安全运营数据：漏洞生命周期、配置合规、安全知识库（共用 ops.db 连接与锁）。"""
 from __future__ import annotations
 
 import json
@@ -13,7 +9,6 @@ from typing import Any
 
 logger = logging.getLogger(__name__)
 
-# 漏洞生命周期：发现 → 评估 → 修复中 → 已修复 → 已复核（可忽略）
 VULN_STATUSES = ("discovered", "assessing", "fixing", "fixed", "verified", "ignored")
 # 允许的状态迁移
 VULN_TRANSITIONS: dict[str, tuple[str, ...]] = {
@@ -25,7 +20,6 @@ VULN_TRANSITIONS: dict[str, tuple[str, ...]] = {
     "ignored": ("discovered",),
 }
 
-# 综合风险分：CVSS 加权（越高越危险）
 SEVERITY_BY_CVSS: tuple[tuple[float, str], ...] = (
     (9.0, "critical"),
     (7.0, "high"),
@@ -35,12 +29,10 @@ SEVERITY_BY_CVSS: tuple[tuple[float, str], ...] = (
 
 
 def now_iso() -> str:
-    """统一时间字符串。"""
     return datetime.now(timezone.utc).isoformat()
 
 
 def severity_from_cvss(cvss: float) -> str:
-    """按 CVSS 分值推断漏洞严重等级。"""
     for threshold, severity in SEVERITY_BY_CVSS:
         if cvss >= threshold:
             return severity
@@ -52,17 +44,13 @@ class OpsError(ValueError):
 
 
 class OperationsStore:
-    """漏洞 / 合规 / 知识库的统一访问层。"""
 
     def __init__(self, conn, lock: threading.RLock) -> None:
-        """复用 ops.db 的连接与锁。"""
         self._conn = conn
         self._lock = lock
 
-    # ---------------- 漏洞 ----------------
 
     def add_vuln(self, payload: dict[str, Any], source: str | None = None) -> dict[str, Any]:
-        """新增一条漏洞记录。"""
         title = (payload.get("title") or "").strip()
         if not title:
             raise OpsError("漏洞标题不能为空")
@@ -92,7 +80,6 @@ class OperationsStore:
             return self._get_vuln_sync(int(cursor.lastrowid))  # type: ignore[return-value]
 
     def bulk_add_vulns(self, items: list[dict[str, Any]], source: str | None = None) -> dict[str, int]:
-        """批量导入漏洞，返回 {imported, skipped}。"""
         imported = skipped = 0
         for item in items:
             try:
@@ -109,7 +96,6 @@ class OperationsStore:
         return self._vuln_view(row) if row else None
 
     def get_vuln(self, vuln_id: int) -> dict[str, Any] | None:
-        """按 ID 读取漏洞。"""
         with self._lock:
             row = self._conn.execute(
                 "SELECT * FROM vulnerabilities WHERE id = ?", (vuln_id,)
@@ -133,7 +119,6 @@ class OperationsStore:
         keyword: str | None = None,
         hostnames: list[str] | None = None,
     ) -> tuple[int, list[dict[str, Any]]]:
-        """分页查询漏洞；hostnames 非 None 时只返回这些主机（空列表表示无可见数据）。"""
         clauses: list[str] = []
         params: list[Any] = []
         for column, value in (("status", status), ("severity", severity), ("hostname", hostname)):
@@ -167,7 +152,6 @@ class OperationsStore:
         return total, [self._vuln_view(row) for row in rows]
 
     def update_vuln(self, vuln_id: int, changes: dict[str, Any]) -> dict[str, Any]:
-        """更新漏洞：状态迁移校验 + 时间戳维护。"""
         current = self.get_vuln(vuln_id)
         if not current:
             raise OpsError("漏洞不存在")
@@ -199,17 +183,12 @@ class OperationsStore:
         return self.get_vuln(vuln_id)  # type: ignore[return-value]
 
     def delete_vuln(self, vuln_id: int) -> bool:
-        """删除漏洞。"""
         with self._lock:
             cursor = self._conn.execute("DELETE FROM vulnerabilities WHERE id = ?", (vuln_id,))
             self._conn.commit()
         return cursor.rowcount > 0
 
     def vuln_stats(self, hostnames: list[str] | None = None) -> dict[str, Any]:
-        """漏洞统计：状态 / 严重性 / 主机分布与逾期未修数量。
-
-        hostnames 非 None 时只统计这些主机（空列表表示无可见数据）。
-        """
         scope_sql = ""
         scope_params: list[Any] = []
         if hostnames is not None:
@@ -247,7 +226,6 @@ class OperationsStore:
                     "SELECT COUNT(*) FROM vulnerabilities WHERE 1=1" + scope_sql, scope_params
                 ).fetchone()[0]
             )
-            # 逾期未修：高危以上、发现超过 30 天仍未修复
             overdue_days = 30
             cutoff = (datetime.now(timezone.utc) - timedelta(days=overdue_days)).isoformat()
             overdue = int(
@@ -266,10 +244,8 @@ class OperationsStore:
             "overdue_days": overdue_days,
         }
 
-    # ---------------- 配置合规 ----------------
 
     def save_compliance(self, results: list[dict[str, Any]], baseline: str) -> int:
-        """覆盖保存某次基线检查结果（同一基线 + 主机 + 检查项只留最新一条）。"""
         stamp = now_iso()
         with self._lock:
             self._conn.execute("DELETE FROM compliance_checks WHERE baseline = ?", (baseline,))
@@ -296,7 +272,6 @@ class OperationsStore:
     def list_compliance(
         self, baseline: str | None = None, hostnames: list[str] | None = None
     ) -> list[dict[str, Any]]:
-        """列出合规检查结果；hostnames 非 None 时只返回这些主机（空列表表示无可见数据）。"""
         clauses: list[str] = []
         params: list[Any] = []
         if baseline:
@@ -317,7 +292,6 @@ class OperationsStore:
         return [dict(row) for row in rows]
 
     def compliance_stats(self, hostnames: list[str] | None = None) -> dict[str, Any]:
-        """合规统计：整体通过率与各基线、各检查项的通过情况（可按主机范围过滤）。"""
         scope_sql = ""
         scope_params: list[Any] = []
         if hostnames is not None:
@@ -355,11 +329,9 @@ class OperationsStore:
             "by_item": sorted(by_item.values(), key=lambda item: item["fail"], reverse=True),
         }
 
-    # ---------------- 知识库 ----------------
 
     def add_article(self, payload: dict[str, Any], author: str | None = None,
                     source: str = "manual") -> dict[str, Any]:
-        """新增知识条目。"""
         title = (payload.get("title") or "").strip()
         content = (payload.get("content") or "").strip()
         if not title or not content:
@@ -394,7 +366,6 @@ class OperationsStore:
         return item
 
     def get_article(self, article_id: int) -> dict[str, Any] | None:
-        """按 ID 读取知识条目。"""
         with self._lock:
             row = self._conn.execute(
                 "SELECT * FROM kb_articles WHERE id = ?", (article_id,)
@@ -408,7 +379,6 @@ class OperationsStore:
         category: str | None = None,
         keyword: str | None = None,
     ) -> tuple[int, list[dict[str, Any]], dict[str, int]]:
-        """分页查询知识条目，返回 (总数, 本页条目, 各分类计数)。"""
         clauses: list[str] = []
         params: list[Any] = []
         if category:
@@ -439,13 +409,11 @@ class OperationsStore:
         items = []
         for row in rows:
             item = self._article_view(row)
-            # 列表不返回完整正文，避免响应过大
             item["excerpt"] = (item.pop("content") or "")[:200]
             items.append(item)
         return total, items, categories
 
     def update_article(self, article_id: int, payload: dict[str, Any]) -> dict[str, Any]:
-        """更新知识条目。"""
         fields: dict[str, Any] = {}
         for key in ("title", "category", "content"):
             if payload.get(key) is not None:
@@ -467,7 +435,6 @@ class OperationsStore:
         return self.get_article(article_id)  # type: ignore[return-value]
 
     def delete_article(self, article_id: int) -> bool:
-        """删除知识条目。"""
         with self._lock:
             cursor = self._conn.execute("DELETE FROM kb_articles WHERE id = ?", (article_id,))
             self._conn.commit()

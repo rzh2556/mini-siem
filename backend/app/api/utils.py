@@ -28,7 +28,6 @@ __all__ = [
 
 
 def time_range_filter(field: str, start: datetime | None, end: datetime | None) -> dict[str, Any] | None:
-    """构造时间范围查询片段。"""
     if not start and not end:
         return None
     bounds: dict[str, str] = {}
@@ -40,12 +39,10 @@ def time_range_filter(field: str, start: datetime | None, end: datetime | None) 
 
 
 def parse_page(size: int, maximum: int = 200) -> int:
-    """限制分页大小，防止单次拉取过多数据。"""
     return max(1, min(size, maximum))
 
 
 def _bearer_token(authorization: str) -> str:
-    """从 Authorization 头中提取 Bearer 令牌。"""
     return authorization.removeprefix("Bearer").strip()
 
 
@@ -53,14 +50,7 @@ AGENT_TOKEN_PLACEHOLDER = "change-me-agent-token"
 
 
 async def require_agent_token(x_agent_token: str = Header(default="")) -> None:
-    """校验 Agent 上报令牌（与后台登录账号相互独立）。
-
-    先看总开关，再看令牌：
-    1. 后台关闭「Agent 自动采集」后，无论令牌是否正确一律 403，
-       这样 Agent 侧能明确知道是采集被停用，而不是令牌配错；
-    2. 安全默认：令牌未配置或仍是示例占位值时**拒绝**上报，而不是放行，
-       避免“忘了配 AGENT_TOKEN”直接变成人人可写日志。
-    """
+    """校验 Agent 令牌：采集总开关关闭时一律 403；令牌未配置或为示例占位值时拒绝上报（fail-closed）。"""
     if not settings.agent_ingest_enabled:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
@@ -94,11 +84,6 @@ async def require_login(authorization: str = Header(default="")) -> str:
 
 
 async def require_admin(authorization: str = Header(default="")) -> str:
-    """要求管理员登录且已完成首次改密，返回登录用户名。
-
-    初始密码是启动日志里打印的随机串。前端会弹窗强制修改，但直接调接口就能绕过，
-    所以服务端也拦一道：令牌里 ``mc`` 为真时，除改密与 /auth/me 外一律 403。
-    """
     token = _bearer_token(authorization)
     if not token or state.system is None:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="请先登录")
@@ -124,12 +109,6 @@ async def require_admin(authorization: str = Header(default="")) -> str:
 
 
 async def require_operator(authorization: str = Header(default="")) -> str:
-    """要求非只读账号（admin 或 operator）且已完成首次改密，返回登录用户名。
-
-    用于「处置类」写操作：确认/关闭/批量关闭告警、创建或流转工单、AI 研判、封禁/解封等。
-    只读观察者（viewer）只能看，不能做这些动作。系统级配置（规则、用户、防火墙策略等）
-    仍然只允许管理员（require_admin）。
-    """
     token = _bearer_token(authorization)
     if not token or state.system is None:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="请先登录")
@@ -154,7 +133,6 @@ async def require_operator(authorization: str = Header(default="")) -> str:
 
 
 async def require_api_token(authorization: str = Header(default="")) -> str:
-    """前端/API 访问鉴权：接受登录 JWT，或配置的静态 API_TOKEN。"""
     token = _bearer_token(authorization)
     if token and state.system is not None:
         username = state.system.verify_token(token)

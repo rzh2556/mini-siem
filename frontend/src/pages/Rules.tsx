@@ -1,4 +1,3 @@
-/** 规则管理页面：查看规则、启停/调整等级、新增编辑删除自定义规则、导入 Sigma、热加载。 */
 import { useCallback, useEffect, useState } from 'react';
 import type { ReactNode } from 'react';
 import {
@@ -36,14 +35,12 @@ import SeverityTag from '../components/SeverityTag';
 import SigmaImportModal from '../components/SigmaImportModal';
 import { formatSeconds } from '../utils/format';
 
-/** 规则类型 -> 中文文案 */
 const TYPE_LABELS: Record<RuleType, string> = {
   match: '特征匹配',
   threshold: '阈值统计',
   first_seen: '首次出现',
 };
 
-/** 把规则阈值配置转成中文描述 */
 function thresholdText(rule: Rule): string {
   if (!rule.threshold) {
     return '-';
@@ -52,7 +49,6 @@ function thresholdText(rule: Rule): string {
   return `${formatSeconds(window)}内 ${count} 次，按 ${group_by.join('、')} 分组`;
 }
 
-/** 渲染 JSON 代码块，空值显示占位文案 */
 function renderJson(value: unknown, emptyText = '无'): ReactNode {
   const isEmpty =
     value === null ||
@@ -65,7 +61,6 @@ function renderJson(value: unknown, emptyText = '无'): ReactNode {
   return <pre className="json-block">{JSON.stringify(value, null, 2)}</pre>;
 }
 
-/** 渲染规则管理页面。 */
 export default function Rules() {
   const [items, setItems] = useState<Rule[]>([]);
   const [total, setTotal] = useState(0);
@@ -77,7 +72,6 @@ export default function Rules() {
   const [sigmaOpen, setSigmaOpen] = useState(false);
   const [helpOpen, setHelpOpen] = useState(false);
 
-  /** 加载全部规则 */
   const load = useCallback(async () => {
     setLoading(true);
     try {
@@ -86,7 +80,7 @@ export default function Rules() {
       setTotal(data.total);
       setEnabledCount(data.enabled);
     } catch {
-      // 错误提示已由 axios 拦截器统一处理
+      // 错误由 axios 拦截器统一提示
     } finally {
       setLoading(false);
     }
@@ -96,14 +90,12 @@ export default function Rules() {
     load();
   }, [load]);
 
-  /** 用后端返回的最新规则替换本地条目，并同步启用数量 */
   const replaceRuleState = (updated: Rule) => {
     const next = items.map((item) => (item.id === updated.id ? updated : item));
     setItems(next);
     setEnabledCount(next.filter((item) => item.enabled).length);
   };
 
-  /** 切换规则启用状态 */
   const handleToggleEnabled = (rule: Rule, enabled: boolean) => {
     updateRule(rule.id, { enabled })
       .then((updated) => {
@@ -113,7 +105,6 @@ export default function Rules() {
       .catch(() => undefined);
   };
 
-  /** 在线调整规则严重等级 */
   const handleChangeSeverity = (rule: Rule, severity: Severity) => {
     updateRule(rule.id, { severity })
       .then((updated) => {
@@ -123,7 +114,6 @@ export default function Rules() {
       .catch(() => undefined);
   };
 
-  /** 删除自定义规则并刷新列表 */
   const handleDelete = (rule: Rule) => {
     removeRule(rule.id)
       .then(() => {
@@ -133,19 +123,16 @@ export default function Rules() {
       .catch(() => undefined);
   };
 
-  /** 打开新增规则弹窗 */
   const handleCreate = () => {
     setEditingRule(null);
     setEditOpen(true);
   };
 
-  /** 打开编辑自定义规则弹窗 */
   const handleEdit = (rule: Rule) => {
     setEditingRule(rule);
     setEditOpen(true);
   };
 
-  /** 触发后端重新加载规则文件 */
   const handleReload = () => {
     setReloading(true);
     reloadRules()
@@ -157,7 +144,6 @@ export default function Rules() {
       .finally(() => setReloading(false));
   };
 
-  /** 表格列定义 */
   const columns: ColumnsType<Rule> = [
     {
       title: '规则 ID',
@@ -194,7 +180,7 @@ export default function Rules() {
       key: 'severity',
       width: 150,
       render: (severity: Severity, record) => (
-        // 等级标签即修改入口：点击标签弹出下拉选择等级，避免标签与下拉框重复显示同一等级
+        // 点击等级标签即弹出下拉，避免与下拉框重复展示当前等级
         <Dropdown
           trigger={['click']}
           menu={{

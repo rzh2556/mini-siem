@@ -1,4 +1,3 @@
-/** 日志上传弹窗：选择单个日志文件提交后端解析，并在同一弹窗内展示解析结果与命中规则预览。 */
 import { useState } from 'react';
 import {
   Alert,
@@ -22,7 +21,6 @@ import { uploadLogFile } from '../api/endpoints';
 import type { UploadPreviewItem, UploadResult } from '../api/types';
 import { formatTime } from '../utils/format';
 
-/** 日志类型可选项，第一项为后端自动识别 */
 const SOURCE_TYPE_OPTIONS = [
   { label: '自动识别', value: 'auto' },
   { label: 'Nginx', value: 'nginx' },
@@ -33,23 +31,17 @@ const SOURCE_TYPE_OPTIONS = [
   { label: '通用 Syslog', value: 'syslog' },
 ];
 
-/** 上传表单字段 */
 interface UploadForm {
   host?: string;
   source_type?: string;
 }
 
-/** 上传弹窗属性 */
 interface UploadLogModalProps {
-  /** 是否可见 */
   open: boolean;
-  /** 关闭弹窗回调 */
   onClose: () => void;
-  /** 上传解析成功后的回调（用于外部刷新日志列表） */
   onSuccess: () => void;
 }
 
-/** 渲染日志上传弹窗。 */
 export default function UploadLogModal({ open, onClose, onSuccess }: UploadLogModalProps) {
   const [form] = Form.useForm<UploadForm>();
   const [file, setFile] = useState<File | null>(null);
@@ -58,7 +50,6 @@ export default function UploadLogModal({ open, onClose, onSuccess }: UploadLogMo
   const [percent, setPercent] = useState(0);
   const [result, setResult] = useState<UploadResult | null>(null);
 
-  /** 重置表单、待上传文件与解析结果 */
   const resetAll = () => {
     form.resetFields();
     setFile(null);
@@ -67,13 +58,11 @@ export default function UploadLogModal({ open, onClose, onSuccess }: UploadLogMo
     setResult(null);
   };
 
-  /** 关闭弹窗并清理内部状态 */
   const handleClose = () => {
     resetAll();
     onClose();
   };
 
-  /** 开始上传：提交文件并根据进度与结果更新界面 */
   const handleUpload = () => {
     if (!file) {
       message.warning('请先选择要上传的日志文件');
@@ -89,11 +78,10 @@ export default function UploadLogModal({ open, onClose, onSuccess }: UploadLogMo
         message.success(`解析完成：入库 ${data.accepted} 条，新增告警 ${data.alerts} 条`);
         onSuccess();
       })
-      .catch(() => undefined) // 错误提示已由 axios 拦截器统一处理
+      .catch(() => undefined) // 错误由 axios 拦截器统一提示
       .finally(() => setUploading(false));
   };
 
-  /** 预览表格列定义 */
   const columns: ColumnsType<UploadPreviewItem> = [
     {
       title: '时间',
@@ -147,7 +135,6 @@ export default function UploadLogModal({ open, onClose, onSuccess }: UploadLogMo
     },
   ];
 
-  /** 渲染底部操作按钮：未出结果时显示上传动作，出结果后显示重置动作 */
   const renderFooter = () => {
     if (result) {
       return (
@@ -257,7 +244,7 @@ export default function UploadLogModal({ open, onClose, onSuccess }: UploadLogMo
             beforeUpload={(selected) => {
               setFile(selected);
               setFileList([selected]);
-              // EVTX 固定按 Windows 事件处理，自动纠正用户可能选错的日志类型
+              // EVTX 固定按 Windows 事件处理，覆盖用户选择
               if (selected.name.toLowerCase().endsWith('.evtx')) {
                 form.setFieldValue('source_type', 'windows');
               }

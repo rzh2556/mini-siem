@@ -25,20 +25,17 @@ RULE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,63}$")
 
 
 def _rule_payload(rule: Rule) -> dict[str, Any]:
-    """在规则序列化结果上补充“是否为自定义规则”标记。"""
     data = rule_to_dict(rule)
     data["managed"] = state.loader.is_managed(rule.id)
     return data
 
 
 def _refresh_engine() -> None:
-    """把加载器中的最新规则同步到匹配引擎。"""
     state.engine.set_rules(state.loader.rules)
 
 
 @router.get("", summary="获取规则列表")
 async def list_rules() -> dict[str, Any]:
-    """返回全部已加载规则及其启停状态。"""
     rules = [_rule_payload(rule) for rule in state.loader.rules]
     return {
         "total": len(rules),
@@ -49,7 +46,6 @@ async def list_rules() -> dict[str, Any]:
 
 @router.post("", summary="新增自定义规则", dependencies=[Depends(require_admin)])
 async def create_rule(payload: Rule) -> dict[str, Any]:
-    """在后台新增一条自定义规则，持久化到 custom_managed.yml 并立即生效。"""
     if not RULE_ID_RE.match(payload.id):
         raise HTTPException(status_code=400, detail="规则 ID 需为 2~64 位小写字母、数字、中划线或下划线")
     if any(rule.id == payload.id for rule in state.loader.rules):
@@ -66,7 +62,6 @@ async def create_rule(payload: Rule) -> dict[str, Any]:
 
 @router.put("/{rule_id}", summary="修改自定义规则", dependencies=[Depends(require_admin)])
 async def replace_rule(rule_id: str, payload: Rule) -> dict[str, Any]:
-    """整体更新一条后台自定义规则；内置规则不允许在此修改。"""
     if payload.id != rule_id:
         raise HTTPException(status_code=400, detail="请求体中的规则 ID 与路径不一致")
     if not state.loader.is_managed(rule_id):
@@ -83,7 +78,6 @@ async def replace_rule(rule_id: str, payload: Rule) -> dict[str, Any]:
 
 @router.delete("/{rule_id}", summary="删除自定义规则", dependencies=[Depends(require_admin)])
 async def delete_rule(rule_id: str) -> dict[str, bool]:
-    """删除一条后台自定义规则；内置规则不允许删除。"""
     if not state.loader.is_managed(rule_id):
         raise HTTPException(status_code=400, detail="内置规则不能删除，可在列表中停用")
     if not state.loader.delete_managed(rule_id):
@@ -94,7 +88,6 @@ async def delete_rule(rule_id: str) -> dict[str, bool]:
 
 @router.patch("/{rule_id}", summary="调整规则配置", dependencies=[Depends(require_admin)])
 async def update_rule(rule_id: str, payload: RuleUpdate) -> dict[str, Any]:
-    """在线启停规则、调整等级或阈值，并立即生效。"""
     rule = state.loader.update(rule_id, payload.enabled, payload.severity, payload.threshold)
     if rule is None:
         raise HTTPException(status_code=404, detail="规则不存在")
@@ -104,7 +97,6 @@ async def update_rule(rule_id: str, payload: RuleUpdate) -> dict[str, Any]:
 
 @router.post("/reload", summary="重新加载规则", dependencies=[Depends(require_admin)])
 async def reload_rules() -> dict[str, int]:
-    """从磁盘重新加载规则文件（修改 YAML 后无需重启服务）。"""
     count = state.pipeline.reload_rules()
     return {"loaded": count}
 
@@ -116,11 +108,6 @@ async def reload_rules() -> dict[str, int]:
     dependencies=[Depends(require_admin)],
 )
 async def import_sigma_rules(payload: SigmaImportRequest) -> SigmaImportResponse:
-    """把 Sigma 格式 YAML 转换为内部规则并写入自定义规则文件，立即生效。
-
-    支持一个文件内用 ``---`` 分隔多条 Sigma 规则；OR 型 condition 可能拆分为多条
-    内部规则。转换失败的文档会在 items 中给出原因，不影响其他文档导入。
-    """
     if not payload.content.strip():
         raise HTTPException(status_code=400, detail="导入内容为空，请粘贴 Sigma YAML 或上传 .yml 文件")
 

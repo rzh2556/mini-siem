@@ -1,9 +1,3 @@
-/**
- * 工单中心：把安全事件转为工单，跟踪处置流程并形成闭环。
- *
- * 页面分两部分：上方统计条（各状态数量 / 超期数），下方工单表格 + 详情抽屉。
- * 状态流转遵循后端状态机，只展示当前状态允许的下一步按钮。
- */
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Button,
@@ -58,7 +52,6 @@ const NEXT_STATUSES: Record<TicketStatus, TicketStatus[]> = {
   closed: [],
 };
 
-/** 渲染工单中心页面。 */
 export default function Tickets() {
   const { readOnly, isAdmin } = usePermissions();
   const [userOptions, setUserOptions] = useState<UserOption[]>([]);
@@ -73,14 +66,12 @@ export default function Tickets() {
   const [keyword, setKeyword] = useState('');
   const [overdueOnly, setOverdueOnly] = useState(false);
 
-  // 详情抽屉
   const [detail, setDetail] = useState<Ticket | null>(null);
   const [detailOpen, setDetailOpen] = useState(false);
   const [commentText, setCommentText] = useState('');
   const [createOpen, setCreateOpen] = useState(false);
   const [createForm] = Form.useForm();
 
-  /** 加载列表与统计 */
   const load = useCallback(async () => {
     setLoading(true);
     try {
@@ -99,7 +90,7 @@ export default function Tickets() {
       setTotal(list.total);
       setStats(stat);
     } catch {
-      // 错误提示由 axios 拦截器统一处理
+      // 错误由 axios 拦截器统一提示
     } finally {
       setLoading(false);
     }
@@ -109,7 +100,6 @@ export default function Tickets() {
     load();
   }, [load]);
 
-  /** 加载可选用户（分配人 / 处理人下拉框） */
   useEffect(() => {
     let cancelled = false;
     fetchUserOptions()
@@ -129,7 +119,7 @@ export default function Tickets() {
     [userOptions],
   );
 
-  /** 打开详情并拉取完整数据（含处置记录） */
+  // 列表项不含处置记录，打开详情时需要补拉
   const openDetail = (ticket: Ticket) => {
     setDetail(ticket);
     setDetailOpen(true);
@@ -138,7 +128,6 @@ export default function Tickets() {
       .catch(() => undefined);
   };
 
-  /** 状态流转 */
   const changeStatus = (ticket: Ticket, status: TicketStatus) => {
     updateTicket(ticket.id, { status })
       .then((updated) => {
@@ -149,7 +138,6 @@ export default function Tickets() {
       .catch(() => undefined);
   };
 
-  /** 指派处理人 */
   const assign = (ticket: Ticket, assignee: string) => {
     updateTicket(ticket.id, { assignee })
       .then((updated) => {
@@ -160,7 +148,6 @@ export default function Tickets() {
       .catch(() => undefined);
   };
 
-  /** 追加处置记录 */
   const submitComment = () => {
     if (!detail || !commentText.trim()) {
       message.warning('请输入处置记录内容');
@@ -175,7 +162,6 @@ export default function Tickets() {
       .catch(() => undefined);
   };
 
-  /** 新建工单（手工，不关联告警） */
   const handleCreate = async () => {
     const values = await createForm.validateFields();
     createTicket(values)
@@ -188,7 +174,6 @@ export default function Tickets() {
       .catch(() => undefined);
   };
 
-  /** 表格列 */
   const columns: ColumnsType<Ticket> = useMemo(
     () => [
       {
@@ -264,7 +249,7 @@ export default function Tickets() {
       { title: '创建时间', dataIndex: 'created_at', key: 'created_at', width: 170,
         render: (value: string) => formatTime(value) },
     ],
-    // openDetail 是稳定的一次性定义，随 items 刷新即可
+    // 依赖数组按现有刷新策略固定，显式豁免 lint
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [],
   );

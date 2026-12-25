@@ -1,10 +1,4 @@
-"""日志归一化解析器：把 Nginx/Apache/SSH/Windows/Syslog 等原始日志解析为统一的 LogEvent。
-
-设计要点：
-1. 所有解析函数只负责“原始文本 -> 字段字典”，字段组装统一由 build_event 完成；
-2. 解析失败不抛异常，而是退化为只保留 raw/message 的通用事件，保证日志不丢；
-3. url 字段保留原始请求串，query 字段保存 URL 解码后的请求串，便于规则检测编码后的攻击载荷。
-"""
+"""日志归一化解析器：把 Nginx/Apache/SSH/Windows/Syslog 等原始日志解析为统一的 LogEvent。"""
 from __future__ import annotations
 
 import re
@@ -35,9 +29,7 @@ MAX_PARSE_CHARS = 8192
 # raw 字段入库上限：既保留足够上下文，又避免单条日志撑爆数据库/索引。
 MAX_RAW_CHARS = 16384
 
-# ---------------- 正则定义 ----------------
 
-# Nginx/Apache 通用访问日志: combined 格式
 ACCESS_RE = re.compile(
     r'^(?P<src_ip>\S+) \S+ (?P<user>\S+) \[(?P<ts>[^\]]+)\] '
     r'"(?P<method>[A-Za-z]+) (?P<request>[^"]*?)(?: (?P<proto>HTTP/[\d.]+))?" '
@@ -45,7 +37,6 @@ ACCESS_RE = re.compile(
     r'(?: "(?P<referer>[^"]*)" "(?P<ua>[^"]*)")?'
 )
 
-# 简化格式（无 referer/ua）
 ACCESS_SIMPLE_RE = re.compile(
     r'^(?P<src_ip>\S+) \S+ (?P<user>\S+) \[(?P<ts>[^\]]+)\] '
     r'"(?P<method>[A-Za-z]+) (?P<request>[^"]*?)" (?P<status>\d{3}) (?P<size>\S+)'
@@ -62,13 +53,11 @@ NGINX_CLIENT_RE = re.compile(r", client: (?P<src_ip>[^,\s]+)")
 NGINX_SERVER_RE = re.compile(r", server: (?P<server>[^,\s]+)")
 NGINX_REQUEST_RE = re.compile(r', request: "(?P<request>[^"]*)"')
 
-# Apache error log
 APACHE_ERROR_RE = re.compile(
     r"^\[(?P<ts>\w{3} \w{3} \d{2} \d{2}:\d{2}:\d{2}(?:\.\d+)? \d{4})\] "
     r"\[(?P<module>[\w:]+)\] \[pid (?P<pid>\d+)\](?: \[client (?P<src_ip>[^\]:]+)(?::\d+)?\])? (?P<message>.*)$"
 )
 
-# SSH 认证相关
 SSH_FAILED_RE = re.compile(
     r"Failed (?P<method>password|publickey|none) for (?:invalid user )?(?P<user>\S+) from (?P<src_ip>\S+) port (?P<port>\d+)"
 )
@@ -91,7 +80,6 @@ SUDO_RE = re.compile(
     r"^(?P<user>\S+) : .*?USER=(?P<target>\S+) ; COMMAND=(?P<command>.+)$"
 )
 
-# Syslog RFC3164 / RFC5424
 SYSLOG_RFC3164_RE = re.compile(
     r"^(?P<ts>\w{3}\s+\d{1,2} \d{2}:\d{2}:\d{2}) (?P<host>\S+) (?P<process>[\w\-/\.]+)(?:\[(?P<pid>\d+)\])?: ?(?P<message>.*)$"
 )
@@ -100,7 +88,6 @@ SYSLOG_RFC5424_RE = re.compile(
 )
 
 def parse_ts(value: str) -> datetime:
-    """解析多种日志时间格式，失败时回退为当前 UTC 时间。"""
     value = (value or "").strip()
     # ISO8601 的 Z 后缀表示 UTC；原先直接吃 "%Y-%m-%dT%H:%M:%SZ" 得到 naive 时间，
     # 再按 LOCAL_TZ 打标会把 UTC 日志整体偏移 +8h，这里统一改写成 +0000 再交给 %z 处理。
@@ -130,7 +117,6 @@ def parse_ts(value: str) -> datetime:
 
 
 def safe_int(value: Any) -> int | None:
-    """把任意值安全转换成 int，失败返回 None。"""
     if value is None or value == "-":
         return None
     try:
@@ -140,10 +126,7 @@ def safe_int(value: Any) -> int | None:
 
 
 def normalize_level(value: Any) -> str:
-    """把各种来源的等级表示统一成 critical/error/warning/info。
-
-    兼容 Windows 事件 Level(1-5)、syslog 数字等级(0-7)、文本等级字符串。
-    """
+    """把各种来源的等级统一成 critical/error/warning/info（兼容 Windows Level、syslog 数字与文本等级）。"""
     if isinstance(value, str) and not value.strip().isdigit():
         mapped = WINDOWS_LEVEL_MAP.get(value.strip().lower())
         return mapped or value.strip().lower() or "info"
@@ -156,7 +139,6 @@ def normalize_level(value: Any) -> str:
 
 
 def split_request(request: str) -> dict[str, str | None]:
-    """拆分请求串为 path(带查询串) 与 path_only 两部分。"""
     if not request:
         return {"url": None, "path": None}
     try:
@@ -170,7 +152,6 @@ def split_request(request: str) -> dict[str, str | None]:
 
 
 def parse_access_log(line: str) -> dict[str, Any]:
-    """解析 Nginx/Apache 访问日志（combined 或 simplified 格式）。"""
     match = ACCESS_RE.match(line) or ACCESS_SIMPLE_RE.match(line)
     if not match:
         return {}
@@ -203,12 +184,7 @@ _HTTP_METHOD_RE = re.compile(r"^[A-Z]{3,8}$")
 
 
 def _split_request_line(text: str) -> tuple[str | None, dict[str, str | None]]:
-    """把 ``GET /a?b=1 HTTP/1.1`` 这类完整请求行拆成 (method, split_request(path))。
-
-    nginx error.log 的 ``request:`` 是完整请求行，直接交给 split_request 会把
-    "GET /a HTTP/1.1" 整体当成路径。access 日志里的 request 已由正则去掉方法，
-    所以只在这类带方法的场景使用。
-    """
+    """把完整请求行拆成 (method, split_request(path))；仅用于 error.log 这类带方法的场景。"""
     parts = text.split(" ")
     if len(parts) >= 2 and _HTTP_METHOD_RE.match(parts[0]):
         return parts[0], split_request(parts[1])
@@ -216,7 +192,6 @@ def _split_request_line(text: str) -> tuple[str | None, dict[str, str | None]]:
 
 
 def parse_nginx_error(line: str) -> dict[str, Any]:
-    """解析 Nginx error.log。"""
     match = NGINX_ERROR_RE.match(line)
     if not match:
         return {}
@@ -225,7 +200,6 @@ def parse_nginx_error(line: str) -> dict[str, Any]:
     client = NGINX_CLIENT_RE.search(message)
     request = NGINX_REQUEST_RE.search(message)
     method, req = _split_request_line(request.group("request") if request else "")
-    # 去掉 message 尾部的 ", client: …"、", server: …"、", request: …" 装饰，只留人读主体
     cleaned = NGINX_REQUEST_RE.sub("", NGINX_SERVER_RE.sub("", NGINX_CLIENT_RE.sub("", message))).strip()
     return {
         "timestamp": parse_ts(data.get("ts", "")),
@@ -241,7 +215,6 @@ def parse_nginx_error(line: str) -> dict[str, Any]:
 
 
 def parse_apache_error(line: str) -> dict[str, Any]:
-    """解析 Apache error.log。"""
     match = APACHE_ERROR_RE.match(line)
     if not match:
         return {}
@@ -259,7 +232,6 @@ def parse_apache_error(line: str) -> dict[str, Any]:
     }
 
 
-# syslog 前缀（时间 + 主机 + 进程[pid]），SSH/认证日志共用
 SSH_HEADER_RE = re.compile(
     r"^(?P<ts>\w{3}\s+\d{1,2} \d{2}:\d{2}:\d{2}) (?P<host>\S+) "
     r"(?P<proc>[\w\-/\.]+)(?:\[(?P<pid>\d+)\])?: ?(?P<body>.*)$"
@@ -267,10 +239,6 @@ SSH_HEADER_RE = re.compile(
 
 
 def _ssh_header(line: str) -> tuple[datetime, str | None, str, str]:
-    """解析认证日志的 syslog 前缀，返回 (时间, 主机, 进程名, 正文)。
-
-    无法匹配前缀时按“整行都是正文”处理，进程名默认 sshd。
-    """
     match = SSH_HEADER_RE.match(line)
     if not match:
         return datetime.now(timezone.utc), None, "sshd", line
@@ -282,11 +250,9 @@ def _ssh_header(line: str) -> tuple[datetime, str | None, str, str]:
     )
 
 
-# ---- 单个 SSH 事件类型的字段提取器：命中返回字段字典，未命中返回 {} ----
 
 
 def _ssh_failed(body: str) -> dict[str, Any]:
-    """SSH 登录失败。"""
     match = SSH_FAILED_RE.search(body)
     if not match:
         return {}
@@ -300,7 +266,6 @@ def _ssh_failed(body: str) -> dict[str, Any]:
 
 
 def _ssh_accepted(body: str) -> dict[str, Any]:
-    """SSH 登录成功。"""
     match = SSH_ACCEPTED_RE.search(body)
     if not match:
         return {}
@@ -313,7 +278,6 @@ def _ssh_accepted(body: str) -> dict[str, Any]:
 
 
 def _ssh_invalid_user(body: str) -> dict[str, Any]:
-    """SSH 无效用户名（账号枚举特征）。"""
     match = SSH_INVALID_USER_RE.search(body)
     if not match:
         return {}
@@ -327,7 +291,6 @@ def _ssh_invalid_user(body: str) -> dict[str, Any]:
 
 
 def _ssh_sudo(body: str) -> dict[str, Any]:
-    """sudo 提权记录。"""
     match = SUDO_RE.search(body)
     if not match:
         return {}
@@ -340,7 +303,6 @@ def _ssh_sudo(body: str) -> dict[str, Any]:
 
 
 def _ssh_pam_failure(body: str) -> dict[str, Any]:
-    """pam_unix 认证失败（含 rhost / user 独立提取，避免超长行正则退化）。"""
     if not SSH_PAM_FAIL_RE.search(body):
         return {}
     fields: dict[str, Any] = {"level": "warning", "tags": ["auth.failed"]}
@@ -355,7 +317,6 @@ def _ssh_pam_failure(body: str) -> dict[str, Any]:
 
 
 def _ssh_disconnect(body: str) -> dict[str, Any]:
-    """连接断开 / 被切断。"""
     match = SSH_DISCONNECT_RE.search(body)
     if not match:
         return {}
@@ -366,7 +327,6 @@ def _ssh_disconnect(body: str) -> dict[str, Any]:
     }
 
 
-# 按优先级依次尝试：先判“更具体”的事件，命中即停止
 SSH_EVENT_HANDLERS = (
     _ssh_failed,
     _ssh_accepted,
@@ -378,7 +338,6 @@ SSH_EVENT_HANDLERS = (
 
 
 def parse_ssh(line: str) -> dict[str, Any]:
-    """解析 Linux 认证日志（/var/log/secure、auth.log 中的 sshd/sudo/systemd-logind）。"""
     ts, host, process, body = _ssh_header(line)
     result: dict[str, Any] = {
         "timestamp": ts,
@@ -401,7 +360,6 @@ def parse_ssh(line: str) -> dict[str, Any]:
 
 
 def parse_syslog(line: str) -> dict[str, Any]:
-    """解析通用 syslog 文本（RFC3164 / RFC5424）。"""
     if match := SYSLOG_RFC5424_RE.match(line):
         data = match.groupdict()
         pri = safe_int(data.get("pri")) or 13
@@ -428,7 +386,6 @@ def parse_syslog(line: str) -> dict[str, Any]:
     }
 
 
-# ---------------- Windows 事件 XML 提取 ----------------
 # 上传的 .xml/.txt 文本日志没有采集端结构化字段，只有原始 XML。这里用正则做轻量提取：
 # 不引入额外 XML 解析依赖，畸形片段也不会抛异常，取不到的字段留空由上层兜底。
 WINDOWS_XML_SIMPLE: dict[str, re.Pattern[str]] = {
@@ -456,7 +413,6 @@ WINDOWS_XML_DATA: dict[str, re.Pattern[str]] = {
 
 
 def parse_windows_xml(raw: str) -> dict[str, Any]:
-    """从 Windows 事件 XML 文本中提取关键字段；不是 XML 时返回空表。"""
     if not raw or "<" not in raw:
         return {}
     found: dict[str, Any] = {}
@@ -474,7 +430,6 @@ def parse_windows_xml(raw: str) -> dict[str, Any]:
 
 
 def parse_windows(fields: dict[str, Any], raw: str) -> dict[str, Any]:
-    """解析 Windows 事件日志（采集端结构化字段优先，上传原始 XML 时用轻量提取补齐）。"""
     # 页面上传的 Windows XML 没有结构化字段，不补这一步就只能得到 raw + message，
     # event_id/user/src_ip 全空，基于事件 ID 的内置规则一条都不会命中。
     xml_fields = parse_windows_xml(raw)
@@ -491,7 +446,6 @@ def parse_windows(fields: dict[str, Any], raw: str) -> dict[str, Any]:
         ips = extract_ips(str(fields.get("message", "")) + " " + raw)
         src_ip = ips[0] if ips else None
 
-    # 依据常见安全事件 ID 推断严重级别
     if level is None:
         if event_id in (1102, 4625, 4719, 4720, 4728, 4732, 4756, 4697):
             level = "warning"
@@ -513,7 +467,6 @@ def parse_windows(fields: dict[str, Any], raw: str) -> dict[str, Any]:
     }
 
 
-# ---------------- 网络与安全设备日志 ----------------
 
 # CEF（Common Event Format）：CEF:0|厂商|产品|版本|事件签名|事件名|严重度|扩展键值对
 CEF_RE = re.compile(
@@ -564,13 +517,11 @@ AUDITD_RE = re.compile(
 )
 
 def parse_cef(line: str) -> dict[str, Any]:
-    """解析 ArcSight CEF 格式（多数商业安全设备都支持导出）。"""
     match = CEF_RE.match(line.strip())
     if not match:
         return {}
     extension = match.group("extension") or ""
     ext: dict[str, str] = {}
-    # 先找出所有 key= 的位置，再按位置切片取 value（value 内允许有空格）
     marks = list(CEF_KEY_SPLIT_RE.finditer(extension))
     for index, mark in enumerate(marks):
         start = mark.end()
@@ -585,8 +536,6 @@ def parse_cef(line: str) -> dict[str, Any]:
         "message": f"{match.group('name') or match.group('signature')}",
         "level": LEVEL_BY_DEVICE_SEVERITY.get(severity_text, "medium"),
     }
-    # 常见扩展字段映射到统一字段。CEF 里 src/dst 是最常用的简写，
-# 不同厂商还会用 sourceAddress/destinationAddress 等标准名，两者都要覆盖。
     for source_key, target in (
         ("src", "src_ip"), ("sourceAddress", "src_ip"),
         ("dst", "dst_ip"), ("dhost", "dst_ip"), ("destinationAddress", "dst_ip"),
@@ -598,7 +547,6 @@ def parse_cef(line: str) -> dict[str, Any]:
             fields[target] = ext[source_key]
     if ext.get("msg"):
         fields["message"] = ext["msg"]
-    # 端口转成整数（字段类型不匹配会导致 LogEvent 校验失败）
     coerce_ports(fields, "src_port", "dst_port")
     if fields.get("src_ip") and not is_valid_ip(str(fields["src_ip"])):
         fields.pop("src_ip", None)
@@ -608,7 +556,6 @@ def parse_cef(line: str) -> dict[str, Any]:
 
 
 def parse_leef(line: str) -> dict[str, Any]:
-    """解析 IBM QRadar LEEF 格式。"""
     match = LEEF_RE.match(line.strip())
     if not match:
         return {}
@@ -639,10 +586,7 @@ def parse_leef(line: str) -> dict[str, Any]:
 
 
 def parse_ids(line: str) -> dict[str, Any]:
-    """解析 Snort / Suricata fast 日志。
-
-    优先级 1 最严重，映射到 critical；4 最轻。
-    """
+    """解析 Snort/Suricata fast 日志（优先级 1 最严重映射为 critical）。"""
     match = IDS_RE.search(line)
     if not match:
         return {}
@@ -662,7 +606,6 @@ def parse_ids(line: str) -> dict[str, Any]:
         if value:
             fields[port_key] = int(value)
     if match.group("sid"):
-        # SID 是设备的规则标识，放进 event_id 便于按签名聚合
         sid = match.group("sid").split(":")[1] if ":" in match.group("sid") else match.group("sid")
         if sid.isdigit():
             fields["event_id"] = int(sid)
@@ -672,7 +615,6 @@ def parse_ids(line: str) -> dict[str, Any]:
 
 
 def parse_firewall(line: str) -> dict[str, Any]:
-    """解析防火墙日志（iptables / ufw / pfsense 等）。"""
     fields: dict[str, Any] = {}
     action_match = FW_ACTION_RE.search(line)
     looks_like_firewall = "SRC=" in line or "[UFW " in line or "filterlog" in line
@@ -691,7 +633,6 @@ def parse_firewall(line: str) -> dict[str, Any]:
             value = iptables_match.group(key)
             if value and is_valid_ip(value):
                 fields[target] = value
-        # 端口先按正则分组取值，再统一转 int（转换失败会被移除）
         for port_key in ("src_port", "dst_port"):
             value = iptables_match.group(port_key)
             if value:
@@ -708,7 +649,6 @@ def parse_firewall(line: str) -> dict[str, Any]:
 
 
 def parse_auditd(line: str) -> dict[str, Any]:
-    """解析 Linux auditd 记录（type=SYSCALL/USER_AUTH 等）。"""
     match = AUDITD_RE.search(line)
     if not match:
         return {}
@@ -717,18 +657,15 @@ def parse_auditd(line: str) -> dict[str, Any]:
         "channel": match.group("type"),
         "level": "info",
     }
-    # 各字段单独提取：audit 记录里字段顺序不固定
     comm = re.search(r'\bcomm="?([^"\s]+)"?', line)
     if comm:
         fields["process"] = comm.group(1)
-    # 命令优先用 cmd=，没有时退回 proctitle（hex 编码）
     cmd = re.search(r'\bcmd="?([^"]+)"?', line)
     if cmd:
         fields["command"] = cmd.group(1).strip()
     exe = re.search(r'\bexe="?([^"\s]+)"?', line)
     if exe and "process" not in fields:
         fields["process"] = exe.group(1).rsplit("/", 1)[-1]
-    # USER_AUTH 类记录带 acct=
     acct = re.search(r'\bacct="?([^"\s]+)"?', line)
     if acct:
         fields["user"] = acct.group(1)
@@ -740,13 +677,8 @@ def parse_auditd(line: str) -> dict[str, Any]:
 
 
 def parse_security_device(line: str) -> dict[str, Any]:
-    """安全设备日志统一入口：按格式特征依次尝试 CEF / LEEF / IDS / 防火墙 / auditd。
-
-    顺序很关键：CEF/LEEF 的结构前缀最强，必须先判；防火墙的 ``SRC=`` 特征在
-    CEF 扩展字段里也会出现，放到前面会把整条 CEF 日志吞掉。
-    """
+    """安全设备日志统一入口：按格式特征依次尝试 CEF/LEEF/IDS/防火墙/auditd（CEF/LEEF 前缀最强须先判）。"""
     text = line.lstrip()
-    # 强前缀格式直接按类型解析，不走后续特征匹配
     if text.startswith("CEF:"):
         return parse_cef(text)
     if text.startswith("LEEF:"):
@@ -759,9 +691,7 @@ def parse_security_device(line: str) -> dict[str, Any]:
 
 
 def build_event(host: str, source_type: str, raw: str, fields: dict[str, Any] | None = None) -> LogEvent:
-    """把解析结果组装成统一的 LogEvent 对象。"""
     parsed: dict[str, Any] = dict(fields or {})
-    # 超长行先截断再解析：正则只在有限长度上跑，raw 保留更长前缀供人工排查。
     raw = raw or ""
     line = raw[:MAX_PARSE_CHARS]
 
@@ -777,7 +707,6 @@ def build_event(host: str, source_type: str, raw: str, fields: dict[str, Any] | 
     elif source_type == "linux":
         parsed = merge_parsed(parse_ssh(line), parsed)
     elif source_type in ("firewall", "ids", "waf", "vpn", "cef", "leef"):
-        # 安全设备日志：先按设备格式解析，失败再退回通用 syslog
         device_parsed = parse_security_device(line) or parse_syslog(line)
         parsed = merge_parsed(device_parsed, parsed)
     else:  # syslog / unknown 走通用解析
@@ -789,7 +718,6 @@ def build_event(host: str, source_type: str, raw: str, fields: dict[str, Any] | 
     parsed["source_type"] = source_type
     parsed["raw"] = raw[:MAX_RAW_CHARS]
 
-    # 过滤掉不属于 LogEvent 的额外字段，避免校验报错
     allowed = set(LogEvent.model_fields.keys())
     clean = {k: v for k, v in parsed.items() if k in allowed}
     clean["tags"] = sorted(set(clean.get("tags") or []))
@@ -814,11 +742,7 @@ SOURCE_SIGNATURES: list[tuple[re.Pattern[str], str]] = [
 
 
 def guess_source_type(filename: str, text: str) -> str:
-    """根据文件名与内容特征自动识别日志类型，无法识别时返回 unknown。
-
-    优先使用文件名中的明确关键字（可区分 Nginx/Apache 这类解析方式相同的日志），
-    其次使用内容特征，最后用文件名兜底，避免误判。
-    """
+    """根据文件名与内容特征自动识别日志类型：文件名明确关键字优先，其次内容特征，最后文件名兜底。"""
     name = (filename or "").lower()
     if "nginx" in name:
         return "nginx"
@@ -826,7 +750,6 @@ def guess_source_type(filename: str, text: str) -> str:
         return "apache"
     if name.endswith(".evtx") or "windows" in name:
         return "windows"
-    # 安全设备的文件名约定（如 fw.log / ids.log / waf.log / cef.log）
     for keyword, source_type in (
         ("firewall", "firewall"), ("ufw", "firewall"), ("iptables", "firewall"),
         ("pfsense", "firewall"), ("fortigate", "firewall"), ("fortinet", "firewall"),

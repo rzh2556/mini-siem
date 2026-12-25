@@ -1,4 +1,3 @@
-/** 认证 API：登录、当前用户、修改密码。 */
 import client from './client';
 import type {
   ChangePasswordRequest,
@@ -8,7 +7,6 @@ import type {
   LoginResponse,
 } from './types';
 
-/** 管理员登录，返回 JWT 与账号信息。 */
 export async function login(payload: LoginRequest): Promise<LoginResponse> {
   const { data } = await client.post<LoginResponse>('/auth/login', payload);
   return data;
@@ -20,10 +18,7 @@ export async function fetchMe(): Promise<CurrentUser> {
   return data;
 }
 
-/**
- * 修改当前账号密码。
- * 后端会在改密后作废旧令牌，因此响应里必须带回新 token 供调用方落盘。
- */
+/** 改密后旧令牌立即失效，响应里的新 token 必须由调用方落盘。 */
 export async function changePassword(
   payload: ChangePasswordRequest,
 ): Promise<ChangePasswordResponse> {

@@ -1,8 +1,4 @@
-"""报表生成：阶段性安全报表，用于总结汇报与合规证明。
-
-报表基于已有的告警、风险、资产、工单、漏洞数据做汇总，不重复存储：
-每次请求实时计算，保证数字与各页面一致（不会出现「报表说 100 条、告警页 92 条」）。
-"""
+"""报表生成：基于现有告警、风险、资产、工单、漏洞数据实时汇总，不重复存储。"""
 from __future__ import annotations
 
 import asyncio
@@ -14,7 +10,6 @@ from typing import Any, Awaitable, Callable
 
 logger = logging.getLogger(__name__)
 
-# 支持的报表周期
 PERIODS: dict[str, tuple[str, int]] = {
     "daily": ("日报", 1),
     "weekly": ("周报", 7),
@@ -23,7 +18,6 @@ PERIODS: dict[str, tuple[str, int]] = {
 
 
 def period_range(period: str) -> tuple[str, datetime, datetime]:
-    """返回 (周期名, 开始时间, 结束时间)。"""
     label, days = PERIODS.get(period, PERIODS["daily"])
     end = datetime.now(timezone.utc)
     return label, end - timedelta(days=days), end
@@ -38,10 +32,7 @@ async def build_report(
     ops: Any = None,
     hostnames: list[str] | None = None,
 ) -> dict[str, Any]:
-    """生成一份报表：覆盖指标、TOP 排行、风险与处置情况。
-
-    hostnames 为 None 表示全量（管理员）；给列表时只统计这些主机（空列表 = 无数据）。
-    """
+    """生成一份报表；hostnames 为 None 表示全量，给列表时只统计这些主机。"""
     from app.engine import risk as risk_model
 
     label, start, end = period_range(period)
@@ -89,7 +80,6 @@ async def build_report(
     total_risk = float(agg.get("total_risk", {}).get("value") or 0)
     safety = risk_model.safety_score(risk_params, total_risk) if risk_params else None
 
-    # 处置闭环：已关闭 / 未处理 的比例
     status_counts = {item["key"]: item["doc_count"] for item in agg.get("by_status", {}).get("buckets", [])}
     total_alerts = alerts_resp["hits"]["total"]["value"]
     closed = status_counts.get("closed", 0)
@@ -121,7 +111,6 @@ async def build_report(
         ],
     }
 
-    # 工单与漏洞属于可选的运营数据，未启用时不影响报表生成
     if ops is not None:
         try:
             report["tickets"] = ops_tickets_summary(hostnames)
@@ -138,7 +127,6 @@ async def build_report(
 
 
 def _ticket_summary(tickets: list[dict[str, Any]]) -> dict[str, Any]:
-    """在已过滤的工单列表上汇总（供受限账号使用）。"""
     statuses = ("open", "in_progress", "resolved", "closed")
     by_status = {status: 0 for status in statuses}
     by_assignee: dict[str, int] = {}
@@ -162,7 +150,6 @@ def _ticket_summary(tickets: list[dict[str, Any]]) -> dict[str, Any]:
 
 
 def ops_tickets_summary(hostnames: list[str] | None = None) -> dict[str, Any]:
-    """工单汇总；给 hostnames 时只统计这些主机的工单。"""
     from app.state import state
 
     if state.tickets is None:
@@ -180,7 +167,6 @@ def _now_iso() -> str:
 
 
 def to_csv(report: dict[str, Any]) -> str:
-    """把报表导出为 CSV（Excel 可直接打开）。"""
     buffer = io.StringIO()
     writer = csv.writer(buffer)
     writer.writerow(["Mini SIEM 安全报表"])

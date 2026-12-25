@@ -1,4 +1,3 @@
-/** 安全运营台账 API：漏洞、合规基线检查、知识库。 */
 import client from './client';
 import { cleanParams } from './helpers';
 import type {
@@ -11,15 +10,11 @@ import type {
   VulnStats,
 } from './types';
 
-// ---------------------------------------------------------------- 漏洞
-
-/** 漏洞统计。 */
 export async function fetchVulnStats(): Promise<VulnStats> {
   const { data } = await client.get<VulnStats>('/vulns/stats');
   return data;
 }
 
-/** 分页查询漏洞。 */
 export async function fetchVulns(params: {
   page?: number;
   size?: number;
@@ -34,7 +29,6 @@ export async function fetchVulns(params: {
   return data;
 }
 
-/** 新增漏洞。 */
 export async function createVuln(payload: {
   title: string;
   hostname?: string;
@@ -48,7 +42,6 @@ export async function createVuln(payload: {
   return data;
 }
 
-/** 更新漏洞状态或处置信息。 */
 export async function updateVuln(
   id: string,
   payload: { status?: string; severity?: Severity; solution?: string; hostname?: string },
@@ -57,21 +50,16 @@ export async function updateVuln(
   return data;
 }
 
-/** 删除漏洞。 */
 export async function deleteVuln(id: string): Promise<{ deleted: boolean }> {
   const { data } = await client.delete<{ deleted: boolean }>(`/vulns/${id}`);
   return data;
 }
 
-// ---------------------------------------------------------------- 合规
-
-/** 可用的合规基线。 */
 export async function fetchComplianceBaselines(): Promise<{ items: ComplianceBaseline[] }> {
   const { data } = await client.get<{ items: ComplianceBaseline[] }>('/compliance/baselines');
   return data;
 }
 
-/** 执行基线检查。 */
 export async function runComplianceCheck(payload: {
   baseline?: string;
   hours?: number;
@@ -80,7 +68,6 @@ export async function runComplianceCheck(payload: {
   return data;
 }
 
-/** 合规检查结果明细。 */
 export async function fetchComplianceResults(
   baseline?: string,
 ): Promise<{ total: number; items: ComplianceResult[] }> {
@@ -91,15 +78,11 @@ export async function fetchComplianceResults(
   return data;
 }
 
-/** 合规统计。 */
 export async function fetchComplianceStats(): Promise<ComplianceStats> {
   const { data } = await client.get<ComplianceStats>('/compliance/stats');
   return data;
 }
 
-// ---------------------------------------------------------------- 知识库
-
-/** 分页查询知识条目。 */
 export async function fetchArticles(params: {
   page?: number;
   size?: number;
@@ -120,7 +103,6 @@ export async function fetchArticle(id: string): Promise<KbArticle> {
   return data;
 }
 
-/** 新增知识条目。 */
 export async function createArticle(payload: {
   title: string;
   category?: string;
@@ -131,7 +113,6 @@ export async function createArticle(payload: {
   return data;
 }
 
-/** 更新知识条目。 */
 export async function updateArticle(
   id: string,
   payload: { title: string; category?: string; tags?: string[]; content: string },
@@ -140,7 +121,6 @@ export async function updateArticle(
   return data;
 }
 
-/** 删除知识条目。 */
 export async function deleteArticle(id: string): Promise<{ deleted: boolean }> {
   const { data } = await client.delete<{ deleted: boolean }>(`/kb/${id}`);
   return data;

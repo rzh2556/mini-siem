@@ -16,7 +16,6 @@ router = APIRouter(prefix="/reports", tags=["报表"], dependencies=[Depends(req
 
 @router.get("/periods", summary="可用报表周期")
 async def list_periods() -> dict[str, Any]:
-    """返回日报 / 周报 / 月报的周期定义。"""
     return {
         "items": [
             {"value": key, "label": label, "days": days}
@@ -46,7 +45,6 @@ async def generate_report(
     period: str = Query(default="weekly", pattern="^(daily|weekly|monthly)$"),
     operator: str = Depends(require_api_token),
 ) -> dict[str, Any]:
-    """生成指定周期的安全报表（日报 / 周报 / 月报），非管理员只统计可见主机。"""
     return await _generate(period, operator)
 
 
@@ -55,7 +53,6 @@ async def export_report(
     period: str = Query(default="weekly", pattern="^(daily|weekly|monthly)$"),
     operator: str = Depends(require_api_token),
 ) -> Response:
-    """导出 CSV；文件名带日期，便于归档。"""
     report = await _generate(period, operator)
     content = to_csv(report)
     filename = f"siem-report-{report['period']}-{report['end'][:10]}.csv"

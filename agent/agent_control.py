@@ -31,7 +31,6 @@ class FirewallError(RuntimeError):
 
 
 def _run(argv: list[str]) -> str:
-    """执行一条本机命令并返回 stdout；失败抛 FirewallError。"""
     try:
         completed = subprocess.run(  # noqa: S603 - 参数为固定数组，不经 shell
             argv,
@@ -63,7 +62,6 @@ def _try_run(argv: list[str]) -> bool:
 
 
 def _is_root() -> bool:
-    """当前进程是否具备管理防火墙的权限（root / 管理员）。"""
     if os.name == "nt":
         try:
             import ctypes
@@ -75,7 +73,6 @@ def _is_root() -> bool:
 
 
 class NftExecutor:
-    """nftables：独立 table + 集合，封禁/解封只改集合元素。"""
 
     name = "nftables"
 
@@ -137,7 +134,6 @@ class NftExecutor:
 
 
 class IptablesExecutor:
-    """iptables：独立 MINISIEM_BAN 链，挂在 INPUT（以及 DOCKER-USER 存在时）。"""
 
     name = "iptables"
     CHAIN = "MINISIEM_BAN"
@@ -168,7 +164,6 @@ class IptablesExecutor:
 
 
 class FirewalldExecutor:
-    """firewalld：rich rule，持久化写 permanent 配置。"""
 
     name = "firewalld"
 
@@ -196,7 +191,6 @@ class FirewalldExecutor:
 
 
 class UfwExecutor:
-    """ufw：按来源 IP 拒绝所有入站。"""
 
     name = "ufw"
 
@@ -211,7 +205,6 @@ class UfwExecutor:
 
 
 class WindowsExecutor:
-    """Windows 防火墙：netsh 按 IP 新增/删除入站阻止规则。"""
 
     name = "windows"
 
@@ -234,7 +227,6 @@ EXECUTORS = (NftExecutor, IptablesExecutor, FirewalldExecutor, UfwExecutor, Wind
 
 
 def available_firewalls() -> tuple[list[str], Any]:
-    """返回本机可用的防火墙名称列表与选中的执行器（无可用时 ([], None)）。"""
     names: list[str] = []
     chosen: Any = None
     for cls in EXECUTORS:
@@ -250,10 +242,6 @@ def available_firewalls() -> tuple[list[str], Any]:
 
 
 def select_executor(preferred: str | None = None) -> tuple[Any, str]:
-    """按指定实现选择本机执行器；preferred 为空/auto 时取第一个可用实现。
-
-    返回 (执行器或 None, 错误信息)。
-    """
     firewalls, chosen = available_firewalls()
     wanted = str(preferred or "").strip().lower()
     if wanted and wanted != "auto":
@@ -274,10 +262,6 @@ def select_executor(preferred: str | None = None) -> tuple[Any, str]:
 
 
 def execute_command(command: dict[str, Any], chosen: Any) -> tuple[bool, dict[str, Any]]:
-    """执行一条指令，返回 (是否成功, 结果字典)。
-
-    若指令 params 里带 provider（且非 auto），按指定实现执行；chosen 仅为默认执行器。
-    """
     action = str(command.get("action") or "")
     params = command.get("params") or {}
     ip = str(params.get("ip") or "").strip()
@@ -308,7 +292,6 @@ def execute_command(command: dict[str, Any], chosen: Any) -> tuple[bool, dict[st
 
 
 class ControlClient:
-    """向服务端 Agent 控制接口发起 HTTP 请求（只用标准库）。"""
 
     def __init__(self, base_url: str, token: str, timeout: float = 15.0) -> None:
         self.base = base_url.rstrip("/") + "/api/v1/agent"
@@ -326,7 +309,6 @@ class ControlClient:
             return json.loads(resp.read().decode("utf-8"))
 
     def heartbeat(self, info: dict[str, Any]) -> dict[str, Any]:
-        """发送心跳，返回服务端响应（commands / config / config_version）。"""
         body = self._post("/heartbeat", info)
         return body if isinstance(body, dict) else {}
 
@@ -339,7 +321,6 @@ class ControlClient:
 
 
 def _load_agent_id(state_dir: Path) -> str:
-    """读取/生成稳定的 Agent 标识（持久化在状态目录）。"""
     path = state_dir / "agent_id"
     try:
         if path.exists():
@@ -357,7 +338,6 @@ def _load_agent_id(state_dir: Path) -> str:
 
 
 class ControlLoop:
-    """后台线程：定期心跳 + 拉取指令 + 在本机执行 + 回报结果。"""
 
     def __init__(
         self,
@@ -381,7 +361,6 @@ class ControlLoop:
         firewalls, _chosen = available_firewalls()
         self._collect_assets = collect_assets
         self._on_config = on_config
-        # 每 30 秒刷新一次资产/端口采集
         self._assets_at = 0.0
         self._assets_cache: dict[str, Any] = {}
         self.info = {
@@ -412,7 +391,6 @@ class ControlLoop:
         self._stop.set()
 
     def tick(self) -> int:
-        """执行一轮心跳/指令处理，返回本轮执行的指令数。"""
         now = time.monotonic()
         if now - self._assets_at > 30 or not self._assets_cache:
             try:
@@ -452,7 +430,6 @@ class ControlLoop:
         return handled
 
     def _do_upgrade(self, command: dict[str, Any]) -> tuple[bool, dict[str, Any]]:
-        """执行自升级指令：下载校验后替换自身文件。"""
         try:
             from agent_extras import perform_upgrade
         except ImportError:  # 包模式

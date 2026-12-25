@@ -1,8 +1,3 @@
-/**
- * 应用整体布局：左侧可折叠导航 + 顶部状态栏（健康状态、当前用户）+ 右侧内容区。
- *
- * 导航按「概览 / 检测 / 配置」分组；小屏下侧边栏收起为抽屉，避免内容被挤压。
- */
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import type { ReactNode } from 'react';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
@@ -55,14 +50,12 @@ import ThemeStudio from './ThemeStudio';
 import { useAuthUser } from './RequireAuth';
 import type { HealthResponse } from '../api/types';
 
-/** 导航项定义：key 即路由路径 */
 interface NavItem {
   key: string;
   icon: ReactNode;
   label: string;
 }
 
-/** 导航分组（adminOnly 表示仅管理员可见） */
 const NAV_GROUPS: Array<{ title: string; adminOnly?: boolean; items: NavItem[] }> = [
   {
     title: '概览',
@@ -117,7 +110,6 @@ const NAV_GROUPS: Array<{ title: string; adminOnly?: boolean; items: NavItem[] }
   },
 ];
 
-/** 路由与页面标题映射（用于顶部面包屑） */
 const PAGE_TITLES: Record<string, string> = {
   '/': '仪表盘',
   '/map': '攻击地图',
@@ -141,13 +133,10 @@ const PAGE_TITLES: Record<string, string> = {
   '/screen': '态势大屏',
 };
 
-/** 布局属性 */
 interface AppLayoutProps {
-  /** 右侧内容区 */
   children: ReactNode;
 }
 
-/** 渲染应用框架。 */
 export default function AppLayout({ children }: AppLayoutProps) {
   const location = useLocation();
   const navigate = useNavigate();
@@ -168,7 +157,6 @@ export default function AppLayout({ children }: AppLayoutProps) {
   // 外观面板：配色、主色与背景纹理都在里面调
   const [themeOpen, setThemeOpen] = useState(false);
 
-  /** 拉取后端健康状态 */
   const loadHealth = useCallback(() => {
     fetchHealth()
       .then((data) => {
@@ -188,12 +176,10 @@ export default function AppLayout({ children }: AppLayoutProps) {
     return () => window.clearInterval(timer);
   }, [loadHealth]);
 
-  // 路由变化时收起移动端抽屉
   useEffect(() => {
     setDrawerOpen(false);
   }, [location.pathname]);
 
-  /** 计算健康状态指示灯的颜色与文案 */
   const healthBadge = () => {
     if (healthFailed) {
       return { status: 'error' as const, text: '后端不可达' };
@@ -209,13 +195,11 @@ export default function AppLayout({ children }: AppLayoutProps) {
 
   const badge = healthBadge();
 
-  /** 选中菜单项：未匹配时停在仪表盘 */
   const selectedKey = useMemo(
     () => (PAGE_TITLES[location.pathname] ? location.pathname : '/'),
     [location.pathname],
   );
 
-  /** 退出登录：清除本地令牌并回到登录页 */
   const handleLogout = () => {
     clearToken();
     navigate('/login', { replace: true });
@@ -225,7 +209,6 @@ export default function AppLayout({ children }: AppLayoutProps) {
   const displayName = authUser?.displayName || authUser?.username || '管理员';
   const roleLabel = role === 'admin' ? '管理员' : role === 'operator' ? '处置人员' : '只读观察者';
 
-  /** 用户下拉菜单 */
   const userMenu = {
     items: [
       {
@@ -256,7 +239,6 @@ export default function AppLayout({ children }: AppLayoutProps) {
     },
   };
 
-  /** 侧边导航菜单：按角色过滤分组（配置类仅管理员可见） */
   const menuItems = NAV_GROUPS.filter((group) => !group.adminOnly || role === 'admin').map(
     (group) => ({
       key: group.title,
@@ -281,7 +263,6 @@ export default function AppLayout({ children }: AppLayoutProps) {
     />
   );
 
-  /** 品牌区（侧边栏与移动端抽屉复用） */
   const brand = (
     <Link to="/" className="app-brand">
       <span className="app-brand__mark">

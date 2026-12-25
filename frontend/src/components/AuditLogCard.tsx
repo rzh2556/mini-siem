@@ -1,8 +1,4 @@
-/**
- * 操作审计：记录平台上的写操作，满足合规追溯需求。
- *
- * 审计由后端中间件统一采集（业务代码无需埋点），这里只做查询与展示。
- */
+/** 审计由后端中间件统一采集，这里只做查询与展示。 */
 import { useCallback, useEffect, useState } from 'react';
 import {
   Alert,
@@ -25,13 +21,11 @@ import { fetchAuditLogs, purgeAuditLogs } from '../api/endpoints';
 import type { AuditLog } from '../api/types';
 import { formatNumber, formatTime } from '../utils/format';
 
-/** 可筛选的业务域 */
 const DOMAIN_OPTIONS = [
   '会话', '采集', '日志', '告警', '规则', '资产', '工单', '漏洞',
   '情报', '合规', '报表', '知识库', '通知', '溯源', '关联', '系统设置', '其他',
 ].map((value) => ({ value, label: value }));
 
-/** HTTP 方法对应颜色 */
 const METHOD_COLORS: Record<string, string> = {
   POST: 'blue',
   PUT: 'orange',
@@ -39,7 +33,6 @@ const METHOD_COLORS: Record<string, string> = {
   DELETE: 'red',
 };
 
-/** 渲染操作审计卡片。 */
 export default function AuditLogCard() {
   const [items, setItems] = useState<AuditLog[]>([]);
   const [total, setTotal] = useState(0);
@@ -52,7 +45,6 @@ export default function AuditLogCard() {
   const [keyword, setKeyword] = useState('');
   const [purgeDays, setPurgeDays] = useState(180);
 
-  /** 加载审计记录 */
   const load = useCallback(async () => {
     setLoading(true);
     try {
@@ -67,7 +59,7 @@ export default function AuditLogCard() {
       setItems(data.items);
       setTotal(data.total);
     } catch {
-      // 错误提示由 axios 拦截器统一处理
+      // 错误由 axios 拦截器统一提示
     } finally {
       setLoading(false);
     }
@@ -77,7 +69,6 @@ export default function AuditLogCard() {
     load();
   }, [load]);
 
-  /** 表格列 */
   const columns: ColumnsType<AuditLog> = [
     {
       title: '时间',

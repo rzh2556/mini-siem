@@ -1,4 +1,3 @@
-/** 攻击地图组件：基于 Leaflet + 高德瓦片展示攻击源地理分布。 */
 import { useEffect, useMemo, useRef } from 'react';
 import type { MutableRefObject } from 'react';
 import type { CircleMarker as LeafletCircleMarker } from 'leaflet';
@@ -10,25 +9,21 @@ import { formatTime } from '../utils/format';
 import SeverityTag from './SeverityTag';
 import { useTheme } from '../theme';
 
-/** 攻击地图属性 */
 interface AttackMapProps {
-  /** 攻击源列表，仅带经纬度的条目会被打点 */
+  /** 仅带经纬度的条目会被打点。 */
   attackers: GeoAttacker[];
-  /** 地图高度（像素） */
   height?: number;
-  /** 需要定位并展开弹窗的攻击源 IP */
+  /** 命中时飞向该攻击源并展开弹窗。 */
   focusIp?: string | null;
-  /** 点击标记时的回调 */
   onSelect?: (ip: string) => void;
 }
 
-/** 根据攻击次数计算标记半径，使用平方根缩放避免极端值过大。 */
+/** 使用平方根缩放，避免攻击次数悬殊时标记过大。 */
 function radiusOf(count: number): number {
   return Math.min(28, 5 + Math.sqrt(Math.max(count, 1)) * 2.4);
 }
 
 
-/** 地图视野控制器：focusIp 变化时飞向对应标记并自动打开弹窗。 */
 function MapFocus({
   markers,
   focusIp,
@@ -58,7 +53,6 @@ function MapFocus({
   return null;
 }
 
-/** 渲染攻击地图，无坐标数据时展示空状态提示。 */
 export default function AttackMap({ attackers, height = 420, focusIp, onSelect }: AttackMapProps) {
   const markerRefs = useRef<Record<string, LeafletCircleMarker | null>>({});
   const { palette, chart } = useTheme();
@@ -71,13 +65,12 @@ export default function AttackMap({ attackers, height = 420, focusIp, onSelect }
     return palette.primary;
   };
 
-  // 底图跟随明暗模式：深色用暗色瓦片，浅色用浅色瓦片，避免整块地图发白
+  // 高德瓦片 style=7 为浅色，style=8 为深色，底图随主题切换
   const tileUrl =
     palette.mode === 'light'
       ? 'https://webrd0{s}.is.autonavi.com/appmaptile?lang=zh_cn&size=1&scale=1&style=7&x={x}&y={y}&z={z}'
       : 'https://webrd0{s}.is.autonavi.com/appmaptile?lang=zh_cn&size=1&scale=1&style=8&x={x}&y={y}&z={z}';
 
-  // 仅保留具备经纬度的攻击源
   const markers = useMemo(
     () => attackers.filter((item) => typeof item.lat === 'number' && typeof item.lon === 'number'),
     [attackers],
@@ -101,7 +94,6 @@ export default function AttackMap({ attackers, height = 420, focusIp, onSelect }
         scrollWheelZoom
         style={{ height: '100%', width: '100%' }}
       >
-        {/* 国内直连 OSM 官方瓦片常超时导致底图空白，改用高德瓦片（中文标注、国内 CDN） */}
         <TileLayer
           attribution='&copy; <a href="https://www.amap.com/">高德地图</a>'
           url={tileUrl}

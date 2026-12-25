@@ -1,4 +1,3 @@
-/** 仪表盘页面：展示核心指标、日志/告警趋势、分布图与 TOP 排行，30 秒自动刷新。 */
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Card, Col, Empty, Row, Segmented, Table, Tag } from 'antd';
 import { AlertOutlined, BugOutlined, FileTextOutlined, SafetyOutlined, ThunderboltOutlined } from '@ant-design/icons';
@@ -34,23 +33,19 @@ const INTERVAL_BY_HOURS: Record<number, string> = {
   720: '1d',
 };
 
-/** 自动刷新间隔（毫秒） */
 const REFRESH_INTERVAL = 30000;
 
-/** 渲染仪表盘页面。 */
 export default function Dashboard() {
   const [hours, setHours] = useState(24);
   const [overview, setOverview] = useState<OverviewResponse | null>(null);
   const [timeline, setTimeline] = useState<TimelineResponse | null>(null);
   const [geo, setGeo] = useState<GeoAttacker[]>([]);
   const [risk, setRisk] = useState<RiskOverview | null>(null);
-  // 趋势预测：与历史趋势图叠加展示，无数据时不影响原有图表
   const [forecast, setForecast] = useState<ForecastResponse | null>(null);
   const [loading, setLoading] = useState(true);
   // 图表配色来自当前主题（canvas 拿不到 CSS 变量，只能取真实色值）
   const { chart, palette } = useTheme();
 
-  /** 加载总览、趋势与地图数据，错误提示由 axios 拦截器统一处理 */
   const load = useCallback(async () => {
     setLoading(true);
     try {
@@ -64,7 +59,7 @@ export default function Dashboard() {
       setTimeline(timelineData);
       setGeo(geoData.attackers);
       setRisk(riskData);
-      // 预测失败不应让整个仪表盘报错，单独静默处理
+      // 预测失败时单独降级，不影响其他图表
       fetchForecast(hours, INTERVAL_BY_HOURS[hours] ?? '1h')
         .then(setForecast)
         .catch(() => setForecast(null));
@@ -89,7 +84,6 @@ export default function Dashboard() {
   const topSrcIps = overview?.top_src_ips ?? [];
   const hosts = overview?.hosts ?? [];
 
-  /** 坐标轴、分割线与浮层的统一样式 */
   const axisStyle = useMemo(
     () => ({
       axis: { color: chart.axis },
@@ -106,9 +100,7 @@ export default function Dashboard() {
     [chart],
   );
 
-  /** 日志/告警双 Y 轴趋势折线图配置（含趋势预测外推） */
   const timelineOption: EChartsOption = useMemo(() => {
-    // 预测点接在历史序列之后：用 null 占位，让虚线从历史末端接续
     const forecastAlerts = forecast?.available ? forecast.alerts.points : [];
 
     const historyLabels = points.map((point) => dayjs(point.time).format('MM-DD HH:mm'));
@@ -190,7 +182,7 @@ export default function Dashboard() {
           itemStyle: { color: chart.severity.high },
           lineStyle: { width: 2, type: 'dashed' },
         },
-        // 预测线：点线 + 更浅的颜色，与实测数据明确区分
+        // 点线区分预测值与实测值
         ...(forecast?.available
           ? [
               {
@@ -209,7 +201,6 @@ export default function Dashboard() {
     };
   }, [points, axisStyle, chart, forecast]);
 
-  /** 告警等级分布环形图配置 */
   const severityOption: EChartsOption = useMemo(() => {
     const severities: Severity[] = ['critical', 'high', 'medium', 'low'];
     return {
@@ -233,7 +224,7 @@ export default function Dashboard() {
     };
   }, [distribution, axisStyle, chart]);
 
-  /** TOP 触发规则横向柱状图配置（倒序使第一名显示在顶部） */
+  /** 倒序使第一名显示在横向柱状图顶部。 */
   const ruleOption: EChartsOption = useMemo(() => {
     const ordered = [...topRules].reverse();
     return {
@@ -269,7 +260,6 @@ export default function Dashboard() {
     };
   }, [topRules, axisStyle, chart]);
 
-  /** 日志来源类型分布饼图配置 */
   const sourceOption: EChartsOption = useMemo(
     () => ({
       backgroundColor: 'transparent',
@@ -290,7 +280,6 @@ export default function Dashboard() {
     [sourceTypes, axisStyle, chart],
   );
 
-  /** TOP 攻击源 IP 表格列定义 */
   const ipColumns: ColumnsType<TopSrcIp> = [
     {
       title: '排名',
@@ -326,7 +315,6 @@ export default function Dashboard() {
     },
   ];
 
-  /** 主机 TOP 排行表格列定义 */
   const hostColumns: ColumnsType<NameCount> = [
     {
       title: '排名',
@@ -340,7 +328,6 @@ export default function Dashboard() {
 
   const severityDistribution = distribution ?? { critical: 0, high: 0, medium: 0, low: 0 };
   const seriousAlerts = severityDistribution.critical + severityDistribution.high;
-  // 当前统计范围内是否真的有告警，用于区分“没有数据”和“图表渲染失败”
   const hasSeverityData = Object.values(severityDistribution).some((value) => value > 0);
   const alertsTotal = overview?.alerts_total ?? 0;
   const openAlerts = overview?.open_alerts ?? 0;
@@ -364,7 +351,6 @@ export default function Dashboard() {
 
       <Row gutter={[16, 16]}>
         <Col xs={24} sm={12} xl={5}>
-          {/* 安全评分：0~100，越高越安全；由风险分总量归一化得到 */}
           <StatCard
             title="安全评分"
             value={risk?.safety_score ?? 100}
@@ -457,7 +443,6 @@ export default function Dashboard() {
                 notMerge
               />
             ) : (
-              // 无数据时给出明确空态，避免被误认为“日志上传没生效”
               <div style={{ height: 320, display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
                 <Empty
                   image={Empty.PRESENTED_IMAGE_SIMPLE}
