@@ -24,6 +24,7 @@ const Screen = lazy(() => import('./pages/Screen'));
 const Silence = lazy(() => import('./pages/Silence'));
 const AdminSettings = lazy(() => import('./pages/AdminSettings'));
 const UserManagement = lazy(() => import('./pages/UserManagement'));
+const AgentManagement = lazy(() => import('./pages/AgentManagement'));
 const MyAISettings = lazy(() => import('./pages/MyAISettings'));
 const HostFirewall = lazy(() => import('./pages/HostFirewall'));
 
@@ -76,6 +77,7 @@ export default function App() {
                   <Route path="/rules" element={<AdminOnly><Rules /></AdminOnly>} />
                   <Route path="/admin" element={<AdminOnly><AdminSettings /></AdminOnly>} />
                   <Route path="/users" element={<AdminOnly><UserManagement /></AdminOnly>} />
+                  <Route path="/agents" element={<AdminOnly><AgentManagement /></AdminOnly>} />
                   <Route path="/my-ai" element={<MyAISettings />} />
                   <Route path="/firewall" element={<HostFirewall />} />
                   <Route path="*" element={<Navigate to="/" replace />} />

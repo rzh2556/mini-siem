@@ -707,6 +707,22 @@ export interface AgentInfo {
   registered_at?: string;
   /** 由后端按最后心跳计算，90 秒内有心跳即在线。 */
   online?: boolean;
+  /** 该主机负责人配置的防火墙实现（auto 表示走全局默认）。 */
+  host_provider?: string;
+  /** 心跳携带的资产与监听端口信息（Agent 每 30 秒刷新）。 */
+  assets?: {
+    hostname?: string;
+    ips?: string[];
+    mac?: string;
+    os?: string;
+    kernel?: string;
+    machine?: string;
+    uptime_seconds?: number;
+    ports?: number[];
+    collected_at?: string;
+  };
+  config?: Record<string, unknown>;
+  config_version?: number;
 }
 
 export interface AgentCommandInfo {

@@ -21,6 +21,7 @@ import {
   BgColorsOutlined,
   BookOutlined,
   BugOutlined,
+  CloudServerOutlined,
   DashboardOutlined,
   DatabaseOutlined,
   DesktopOutlined,
@@ -106,6 +107,7 @@ const NAV_GROUPS: Array<{ title: string; adminOnly?: boolean; items: NavItem[] }
       { key: '/rules', icon: <SlidersOutlined />, label: '规则管理' },
       { key: '/admin', icon: <SettingOutlined />, label: '系统设置' },
       { key: '/users', icon: <TeamOutlined />, label: '用户与权限' },
+      { key: '/agents', icon: <CloudServerOutlined />, label: 'Agent 管理' },
     ],
   },
 ];
@@ -128,6 +130,7 @@ const PAGE_TITLES: Record<string, string> = {
   '/rules': '规则管理',
   '/admin': '系统设置',
   '/users': '用户与权限',
+  '/agents': 'Agent 管理',
   '/my-ai': '我的 AI 配置',
   '/firewall': '我的主机防火墙',
   '/screen': '态势大屏',
