@@ -686,10 +686,11 @@ def collect_once(
 
         if not payload:
             # 没有可上报内容通常说明源正常（只是没有新日志），复位退避；
-            # 例外是「单行超长被丢弃」：此时游标必须落盘，否则下轮重复丢弃。
+            # 但 Windows 首跑会返回「只含 last_record_id 的游标」：必须落盘，
+            # 否则 first_run 永远为真、每轮只看最新记录号而不产生任何事件。
             if backoffs is not None:
                 backoffs.success(name)
-            if cursor.get("skip"):
+            if cursor:
                 state.set(name, cursor)
             continue
 
