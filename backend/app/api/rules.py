@@ -8,10 +8,11 @@ from fastapi import APIRouter, Depends, HTTPException
 
 from app.api.utils import require_admin, require_api_token
 from app.engine.rule_loader import rule_to_dict
-from app.engine.sigma import convert_sigma_content
+from app.engine.sigma import SigmaItemResult, convert_sigma_content
 from app.models.schemas import (
     Rule,
     RuleUpdate,
+    SigmaImportDocument,
     SigmaImportItem,
     SigmaImportRequest,
     SigmaImportResponse,
@@ -101,6 +102,11 @@ async def reload_rules() -> dict[str, int]:
     return {"loaded": count}
 
 
+# 批量导入上限：防止单个请求塞入过大内容拖垮进程
+MAX_SIGMA_IMPORT_DOCUMENTS = 500
+MAX_SIGMA_IMPORT_BYTES = 32 * 1024 * 1024
+
+
 @router.post(
     "/import-sigma",
     response_model=SigmaImportResponse,
@@ -108,63 +114,109 @@ async def reload_rules() -> dict[str, int]:
     dependencies=[Depends(require_admin)],
 )
 async def import_sigma_rules(payload: SigmaImportRequest) -> SigmaImportResponse:
-    if not payload.content.strip():
-        raise HTTPException(status_code=400, detail="导入内容为空，请粘贴 Sigma YAML 或上传 .yml 文件")
+    """导入 Sigma 规则：支持粘贴单段 YAML（--- 分隔多文档）或 documents 批量（每个文件独立解析）。
 
-    converted = convert_sigma_content(payload.content)
-    if not converted.items:
+    批量模式下单个文件 YAML 语法错误只会让该文件对应结果失败，不影响其它文件。
+    """
+    docs: list[SigmaImportDocument] = []
+    if payload.content.strip():
+        docs.append(SigmaImportDocument(name="", content=payload.content))
+    for doc in payload.documents or []:
+        if doc.content.strip():
+            docs.append(doc)
+    if not docs:
+        raise HTTPException(status_code=400, detail="导入内容为空，请先选择 Sigma YAML 文件或粘贴规则内容")
+    if len(docs) > MAX_SIGMA_IMPORT_DOCUMENTS:
+        raise HTTPException(
+            status_code=413,
+            detail=f"单次最多导入 {MAX_SIGMA_IMPORT_DOCUMENTS} 个文件，请分批导入",
+        )
+    if sum(len(doc.content.encode("utf-8", "ignore")) for doc in docs) > MAX_SIGMA_IMPORT_BYTES:
+        raise HTTPException(status_code=413, detail="导入内容总大小超过 32MB，请分批导入")
+
+    # 按文档逐一解析：每个文件独立转换，错误互不影响
+    converted_items: list[tuple[str, Any, dict[str, Rule]]] = []
+    if len(docs) == 1 and docs[0].name == "":
+        converted = convert_sigma_content(docs[0].content)
+        converted_items.append(("", converted, {rule.id: rule for rule in converted.rules}))
+    else:
+        for index, doc in enumerate(docs, start=1):
+            # 把多个 YAML 文档用 --- 合并后调用（yaml.safe_load_all 支持）；若是单个文件的错误也不影响其它文件
+            converted = convert_sigma_content(doc.content)
+            if not converted.items:
+                converted.items.append(
+                    SigmaItemResult(title=(doc.name or f"文件 {index}"), status="error", error="未识别到任何 Sigma 规则文档")
+                )
+            converted_items.append((doc.name or f"文件 {index}", converted, {rule.id: rule for rule in converted.rules}))
+    if not any(converted.items for _, converted, _ in converted_items):
         raise HTTPException(status_code=400, detail="未在内容中识别到任何 Sigma 规则文档")
 
     existing = {rule.id: rule for rule in state.loader.rules}
-    to_write: list[Rule] = []
+    to_write: dict[str, Rule] = {}
     response = SigmaImportResponse()
-    rules_by_id = {rule.id: rule for rule in converted.rules}
+    # 同一批导入中可能多次出现同一个 rule id（重复文件/相同 sigma id）：以最后一次可写入的版本为准
+    seen_in_batch: dict[str, str | None] = {}
 
-    for item in converted.items:
-        result_item = SigmaImportItem(
-            title=item.title,
-            sigma_id=item.sigma_id,
-            severity=item.severity,
-            warnings=item.warnings,
-        )
-        if item.status == "error":
-            result_item.status = "error"
-            result_item.error = item.error
-            response.failed += 1
-            response.items.append(result_item)
-            continue
-
-        target_rules = [rules_by_id[rid] for rid in item.rule_ids if rid in rules_by_id]
-        skipped_ids: list[str] = []
-        writable: list[Rule] = []
-        for rule in target_rules:
-            current = existing.get(rule.id)
-            if current is None:
-                writable.append(rule)
+    for source, converted, rules_by_id in converted_items:
+        for item in converted.items:
+            result_item = SigmaImportItem(
+                title=item.title,
+                sigma_id=item.sigma_id,
+                severity=item.severity,
+                warnings=item.warnings,
+                source=source,
+            )
+            if item.status == "error":
+                result_item.status = "error"
+                result_item.error = item.error
+                response.failed += 1
+                response.items.append(result_item)
                 continue
-            if state.loader.is_managed(rule.id) and payload.overwrite:
-                writable.append(rule)  # 覆盖更新已有自定义规则
-            else:
-                reason = "内置规则 ID 冲突，不可覆盖" if not state.loader.is_managed(rule.id) else "规则已存在（未勾选覆盖更新）"
-                skipped_ids.append(f"{rule.id}: {reason}")
 
-        if not writable:
-            result_item.status = "skipped"
-            result_item.error = "；".join(skipped_ids) or "规则已存在"
-            result_item.rule_ids = item.rule_ids
-            response.skipped += 1
-        else:
-            to_write.extend(writable)
-            result_item.status = "imported"
-            result_item.rule_ids = [rule.id for rule in writable]
-            if skipped_ids:
-                result_item.warnings.append("部分拆分规则被跳过：" + "；".join(skipped_ids))
-            response.imported += 1
-        response.items.append(result_item)
+            target_rules = [rules_by_id[rid] for rid in item.rule_ids if rid in rules_by_id]
+            skipped_ids: list[str] = []
+            writable: list[Rule] = []
+            for rule in target_rules:
+                current = existing.get(rule.id)
+                in_batch = rule.id in seen_in_batch
+                if current is None and not in_batch:
+                    writable.append(rule)
+                    continue
+                # 批量重复：后出现的版本覆盖前面的；不勾选覆盖时跳过重复项，避免同一 ID 写多次
+                if not in_batch and state.loader.is_managed(rule.id) and payload.overwrite:
+                    writable.append(rule)
+                    continue
+                if current is None and in_batch:
+                    if payload.overwrite:
+                        writable.append(rule)
+                    else:
+                        skipped_ids.append(f"{rule.id}: 与本批前面的规则 ID 重复（未勾选覆盖更新）")
+                    continue
+                if state.loader.is_managed(rule.id) and payload.overwrite:
+                    writable.append(rule)  # 覆盖更新已有自定义规则
+                else:
+                    reason = "内置规则 ID 冲突，不可覆盖" if not state.loader.is_managed(rule.id) else "规则已存在（未勾选覆盖更新）"
+                    skipped_ids.append(f"{rule.id}: {reason}")
+
+            if not writable:
+                result_item.status = "skipped"
+                result_item.error = "；".join(skipped_ids) or "规则已存在"
+                result_item.rule_ids = item.rule_ids
+                response.skipped += 1
+            else:
+                for rule in writable:
+                    to_write[rule.id] = rule
+                    seen_in_batch[rule.id] = source
+                result_item.status = "imported"
+                result_item.rule_ids = [rule.id for rule in writable]
+                if skipped_ids:
+                    result_item.warnings.append("部分拆分规则被跳过：" + "；".join(skipped_ids))
+                response.imported += 1
+            response.items.append(result_item)
 
     if to_write:
         try:
-            state.loader.upsert_managed_batch(to_write)
+            state.loader.upsert_managed_batch(list(to_write.values()))
         except Exception as exc:  # 写盘失败需明确报错，避免前端误以为导入成功
             raise HTTPException(status_code=500, detail=f"规则写入失败：{exc}") from exc
         _refresh_engine()

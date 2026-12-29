@@ -229,11 +229,23 @@ class RuleUpdate(BaseModel):
     threshold: ThresholdConfig | None = None
 
 
-class SigmaImportRequest(BaseModel):
-    """Sigma 规则 YAML 导入入参，支持 --- 分隔的多条文档。"""
+class SigmaImportDocument(BaseModel):
+    """批量导入中的单个文件/文档：name 用于结果展示，content 为 YAML 文本。"""
 
-    content: str
+    name: str = Field(default="", max_length=255)
+    content: str = ""
+
+
+class SigmaImportRequest(BaseModel):
+    """Sigma 规则 YAML 导入入参。
+
+    - content：单段 YAML（内部可用 --- 分隔多条规则文档），兼容旧调用；
+    - documents：批量模式，每项是一个文件内容（可同时传 content 与 documents，二者合并处理）。
+    """
+
+    content: str = ""
     overwrite: bool = False
+    documents: list[SigmaImportDocument] | None = None
 
 
 class SigmaImportItem(BaseModel):
@@ -245,6 +257,8 @@ class SigmaImportItem(BaseModel):
     status: str = "imported"
     warnings: list[str] = Field(default_factory=list)
     error: str = ""
+    # 该结果来自哪个文件（批量导入时用于定位；单段 content 时为空）
+    source: str = ""
 
 
 class SigmaImportResponse(BaseModel):

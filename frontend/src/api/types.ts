@@ -310,6 +310,8 @@ export interface SigmaImportItem {
   status: 'imported' | 'skipped' | 'error';
   warnings?: string[] | null;
   error?: string | null;
+  /** 批量导入时该结果来自哪个文件（文件名）。 */
+  source?: string | null;
 }
 
 export interface SigmaImportResponse {

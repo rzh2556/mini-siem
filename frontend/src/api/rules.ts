@@ -49,3 +49,15 @@ export async function importSigmaRules(
   });
   return data;
 }
+
+/** 批量导入多个 Sigma YAML 文件：每个文件独立解析，单个文件出错不影响其它文件。 */
+export async function importSigmaDocuments(
+  documents: { name: string; content: string }[],
+  overwrite: boolean,
+): Promise<SigmaImportResponse> {
+  const { data } = await client.post<SigmaImportResponse>('/rules/import-sigma', {
+    documents,
+    overwrite,
+  });
+  return data;
+}

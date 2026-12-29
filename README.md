@@ -179,7 +179,7 @@ suppression:
 - 算子：`equals`、`contains` / `not_contains`、`regex`（命名分组提取字段）、`in` / `not_in`、`gt` / `lt`。
 - 字段：`raw`、`message`、`host`、`src_ip`、`dst_ip`、`user`、`method`、`url`、`path`、`status_code`、`user_agent`、`event_id`、`channel`、`process`、`command`。
 - 时间窗：`time_window: {start: "08:00", end: "20:00", mode: outside}`。
-- 支持 Sigma（`and`/`or`/`not`、`1 of them`、`contains|all` 等修饰符；暂不支持聚合 `| count()`、`near`、`cidr`、`null`、`expand`）。
+- 支持 Sigma（`and`/`or`/`not`、`1 of them`、`N of`、`contains|all`、`windash`、`gte/lte`、`keywords` 列表等；暂不支持聚合 `| count()`、`near`、`cidr`、`null`、`expand`）。**导入支持批量**：`POST /api/v1/rules/import-sigma` 传 `documents: [{name, content}, ...]`（每个文件独立解析，单文件失败不影响其它文件，单次最多 500 个文件 / 32MB），或传 `content`（内部可用 `---` 分隔多条规则文档）。
 
 ## 降噪与自动封禁
 
