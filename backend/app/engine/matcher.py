@@ -155,7 +155,11 @@ class RuleEngine:
             return False
         if cond.gt is not None and not _compare(value, cond.gt, "gt"):
             return False
+        if cond.gte is not None and not _compare(value, cond.gte, "ge"):
+            return False
         if cond.lt is not None and not _compare(value, cond.lt, "lt"):
+            return False
+        if cond.lte is not None and not _compare(value, cond.lte, "le"):
             return False
         return True
 
@@ -207,7 +211,13 @@ def _compare(value: Any, threshold: float, op: str) -> bool:
         num = float(value)
     except (TypeError, ValueError):
         return False
-    return num > threshold if op == "gt" else num < threshold
+    if op == "gt":
+        return num > threshold
+    if op == "ge":
+        return num >= threshold
+    if op == "lt":
+        return num < threshold
+    return num <= threshold
 
 
 _DESCRIPTION_FIELDS = (

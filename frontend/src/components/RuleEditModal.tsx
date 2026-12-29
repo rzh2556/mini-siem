@@ -54,7 +54,9 @@ const OPERATOR_OPTIONS = [
   { label: '属于列表 in（逗号分隔）', value: 'in' },
   { label: '不属于列表 not_in（逗号分隔）', value: 'not_in' },
   { label: '大于 gt', value: 'gt' },
+  { label: '大于等于 gte', value: 'gte' },
   { label: '小于 lt', value: 'lt' },
+  { label: '小于等于 lte', value: 'lte' },
 ];
 
 const FIELD_SUGGESTIONS = [
@@ -128,12 +130,17 @@ function buildConditions(conditions: FlatCondition[] | undefined): RuleCondition
         } else {
           condition.not_in = list;
         }
-      } else if (item.op === 'gt' || item.op === 'lt') {
+      } else if (item.op === 'gt' || item.op === 'gte' || item.op === 'lt' || item.op === 'lte') {
         const numeric = Number(text);
+        const value = Number.isFinite(numeric) ? numeric : 0;
         if (item.op === 'gt') {
-          condition.gt = Number.isFinite(numeric) ? numeric : 0;
+          condition.gt = value;
+        } else if (item.op === 'gte') {
+          condition.gte = value;
+        } else if (item.op === 'lt') {
+          condition.lt = value;
         } else {
-          condition.lt = Number.isFinite(numeric) ? numeric : 0;
+          condition.lte = value;
         }
       } else if (item.op === 'equals') {
         condition.equals = smartValue(text);
@@ -173,9 +180,15 @@ function flattenConditions(conditions: RuleCondition[] | undefined): FlatConditi
     } else if (condition.gt !== undefined && condition.gt !== null) {
       op = 'gt';
       value = String(condition.gt);
+    } else if (condition.gte !== undefined && condition.gte !== null) {
+      op = 'gte';
+      value = String(condition.gte);
     } else if (condition.lt !== undefined && condition.lt !== null) {
       op = 'lt';
       value = String(condition.lt);
+    } else if (condition.lte !== undefined && condition.lte !== null) {
+      op = 'lte';
+      value = String(condition.lte);
     }
     return { field: condition.field, op, value };
   });

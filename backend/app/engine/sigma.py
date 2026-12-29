@@ -73,6 +73,37 @@ SIGMA_FIELD_MAP: dict[str, str] = {
     "http_user_agent": "user_agent",
     "c-useragent": "user_agent",
     "cs-user-agent": "user_agent",
+    # 归一化字段名直接作为 Sigma 字段名（不区分大小写）
+    "host": "host",
+    "hostname": "host",
+    "computer": "host",
+    "src_ip": "src_ip",
+    "dst_ip": "dst_ip",
+    "destinationip": "dst_ip",
+    "destinationipaddress": "dst_ip",
+    "dstip": "dst_ip",
+    "src_port": "src_port",
+    "sourcept": "src_port",
+    "sourceport": "src_port",
+    "sourceportnumber": "src_port",
+    "srcport": "src_port",
+    "dst_port": "dst_port",
+    "destport": "dst_port",
+    "destinationport": "dst_port",
+    "destinationportnumber": "dst_port",
+    "dstport": "dst_port",
+    "status_code": "status_code",
+    "path": "path",
+    "cs-uri-path": "path",
+    "cs-uri-query": "query",
+    "query": "query",
+    "user_agent": "user_agent",
+    "event_id": "event_id",
+    "process": "process",
+    "command": "command",
+    "message": "message",
+    "raw": "raw",
+    "level": "level",
 }
 
 _KNOWN_MODIFIERS = {
@@ -139,8 +170,14 @@ def _b64_variants(text: str) -> list[str]:
 
 
 def _windash_pattern(text: str) -> str:
+    # Sigma windash：命令中的 '-' 可能被写成 '/'（如 -enc / /enc）。
+    # re.escape('-') 会得到 '\\-'，所以不能用 escaped[1:] 直接截一个字符。
     escaped = re.escape(text)
-    return "[-/]" + escaped[1:] if text.startswith("-") else escaped
+    if escaped.startswith("\\-"):
+        return "[-/]" + escaped[2:]
+    if escaped.startswith("-"):
+        return "[-/]" + escaped[1:]
+    return escaped
 
 
 def _join_regex(patterns: list[str]) -> str:
@@ -179,17 +216,21 @@ def _validate_modifiers(raw_field: str, mods: set[str], warnings: list[str]) -> 
 def _numeric_conditions(
     field_name: str, raw_field: str, values: list[Any], mods: set[str]
 ) -> tuple[list[RuleCondition], list[str]]:
-    """数值比较修饰符（gt/gte/lt/lte）→ 条件列表；gte 与 gt、lte 与 lt 目前同为严格比较。"""
+    """数值比较修饰符（gt/gte/lt/lte）→ 条件列表；gte/lte 与 gt/lt 语义严格区分。"""
     conditions: list[RuleCondition] = []
     for item in values:
         try:
             num = float(item)
         except (TypeError, ValueError):
             return [], [f"字段「{raw_field}」的数值比较值非法：{item}"]
-        if mods & {"gt", "gte"}:
+        if "gt" in mods:
             conditions.append(RuleCondition(field=field_name, gt=num))
-        else:
+        elif "gte" in mods:
+            conditions.append(RuleCondition(field=field_name, gte=num))
+        elif "lt" in mods:
             conditions.append(RuleCondition(field=field_name, lt=num))
+        else:
+            conditions.append(RuleCondition(field=field_name, lte=num))
     return conditions, []
 
 
@@ -241,16 +282,33 @@ def _classify_values(
     return regex_patterns, and_contains, plain_contains
 
 
+_INLINE_FLAGS_RE = re.compile(r"^\(\?([aiLmsux]+)\)")
+
+
+def _scoped_pattern(pattern: str) -> str:
+    """把开头的内联 flag（如 ``(?i)``）改写成作用域形式 ``(?i:...)``，便于嵌入别的分组。"""
+    match = _INLINE_FLAGS_RE.match(pattern)
+    if match:
+        return f"(?{match.group(1)}:{pattern[match.end():]})"
+    return pattern
+
+
 def _negated_regex_conditions(
     field_name: str, raw_field: str, regex_patterns: list[str], warnings: list[str]
 ) -> list[RuleCondition]:
-    warnings.append(f"字段「{raw_field}」的否定正则已近似为多个“不包含”条件")
-    conditions: list[RuleCondition] = []
+    """否定正则/startswith/endswith：``NOT match(P)`` → 整体负向前瞻正则。
+
+    不能简单转成 not_contains（会把“以 X 开头/结尾/匹配正则”的否定变成
+    “子串不含 X”，导致漏报告警）。
+    """
+    negated: list[str] = []
     for pattern in regex_patterns:
-        plain = re.sub(r"\\(.)", r"\1", pattern).lstrip("^").rstrip("$")
-        if plain and not plain.startswith("(?:"):
-            conditions.append(RuleCondition(field=field_name, not_contains=plain))
-    return conditions
+        pattern = _scoped_pattern(pattern)
+        if pattern.startswith("^"):
+            negated.append(f"(?!(?:{pattern[1:]}))")
+        else:
+            negated.append(f"(?!.*(?:{pattern}))")
+    return [RuleCondition(field=field_name, regex="(?is)^" + "".join(negated))] if negated else []
 
 
 def _and_contains_conditions(
@@ -302,6 +360,13 @@ def _assemble_pattern_conditions(
         else:
             result.append(RuleCondition(field=field_name, regex=_join_regex(regex_patterns)))
 
+    if negated and and_contains:
+        # Sigma: not (a AND b) == 不存在「同时包含 a 与 b」的情形。
+        # 不能逐个转成 not_contains（那是 NOT a AND NOT b，过严格）。
+        look = "".join(f"(?=.*{re.escape(text)})" for text in and_contains)
+        result.append(RuleCondition(field=field_name, regex=f"(?is)^(?!(?:{look}))"))
+        return result
+
     result.extend(
         _and_contains_conditions(field_name, raw_field, and_contains, negated, warnings)
     )
@@ -324,9 +389,16 @@ def _convert_field(
     if errors:
         return [], errors
 
+    if value is None or (isinstance(value, list) and any(v is None for v in value)):
+        # Sigma 的 null 表示“字段为空/不存在”，当前规则引擎没有对应的存在性条件，报错而非静默误匹配。
+        return [], [f"字段「{raw_field}」使用了 null 值（字段存在性判断）暂不支持"]
+
     values = _as_list(value)
 
     if mods & _NUMERIC_MODIFIERS:
+        if warn:
+            # 未识别字段会被降级为 raw 全文匹配，数值比较对 raw 永远不成立，必须报错而非静默不命中。
+            return [], [f"字段「{raw_field}」未识别，无法做数值比较（{','.join(sorted(mods & _NUMERIC_MODIFIERS))}）"]
         return _numeric_conditions(field_name, raw_field, values, mods)
 
     if _is_bare_equality(mods):
@@ -494,12 +566,37 @@ class _ConditionParser:
         refs = self._all_flat_refs(names)
         if not refs:
             raise ValueError(f"量化表达式没有匹配到任何 detection 块：{wanted} of {target}")
-        combinator = "and" if wanted == "all" else "or" if wanted == "1" else None
-        if combinator is None:
-            raise ValueError(f"暂不支持“N 选 M”量化表达式：{wanted} of {target}（仅支持 1/all）")
-        node: dict[str, Any] = {"op": "leaf", "name": refs[0], "negated": False}
-        for extra in refs[1:]:
-            node = {"op": combinator, "children": [node, {"op": "leaf", "name": extra, "negated": False}]}
+        if wanted == "all":
+            node: dict[str, Any] = {"op": "leaf", "name": refs[0], "negated": False}
+            for extra in refs[1:]:
+                node = {"op": "and", "children": [node, {"op": "leaf", "name": extra, "negated": False}]}
+            return node
+        if wanted == "1":
+            node = {"op": "leaf", "name": refs[0], "negated": False}
+            for extra in refs[1:]:
+                node = {"op": "or", "children": [node, {"op": "leaf", "name": extra, "negated": False}]}
+            return node
+        # Sigma 支持 “N of selection*”：N 个块同时满足（AND 组合，外层 OR）。
+        if not wanted.isdigit():
+            raise ValueError(f"无法解析的量化表达式：{wanted} of {target}")
+        pick = int(wanted)
+        if pick < 1 or pick > len(refs):
+            raise ValueError(f"量化表达式“{wanted} of {target}”超出匹配的块数量 {len(refs)}")
+        from itertools import combinations
+        from math import comb
+
+        total = comb(len(refs), pick)
+        if total > MAX_DNF_TERMS:
+            raise SigmaComplexityError(_too_complex_message(total))
+        groups: list[dict[str, Any]] = []
+        for combo in combinations(range(len(refs)), pick):
+            term: dict[str, Any] = {"op": "leaf", "name": refs[combo[0]], "negated": False}
+            for index in combo[1:]:
+                term = {"op": "and", "children": [term, {"op": "leaf", "name": refs[index], "negated": False}]}
+            groups.append(term)
+        node = groups[0]
+        for term in groups[1:]:
+            node = {"op": "or", "children": [node, term]}
         return node
 
 
@@ -557,6 +654,14 @@ def _map_log_types(logsource: dict[str, Any] | None, warnings: list[str]) -> lis
         return ["ssh"]
     if product in {"linux", "unix"} or service in {"syslog", "auth", "kern"}:
         return ["linux", "syslog", "ssh"]
+    if product == "firewall" or service == "firewall" or category in {"firewall", "network connection"}:
+        return ["firewall"]
+    if product in {"ids", "ips", "suricata", "snort"} or service in {"ids", "ips"} or category == "ids":
+        return ["ids"]
+    if product == "waf" or service == "waf":
+        return ["waf"]
+    if product == "vpn" or service == "vpn":
+        return ["vpn"]
     warnings.append(
         f"logsource（product={product or '-'}, service={service or '-'}）无精确映射，规则将对全部日志类型生效"
     )
@@ -573,6 +678,10 @@ def _flatten_blocks(detection: dict[str, Any]) -> tuple[dict[str, dict[str, Any]
         groups = spec if isinstance(spec, list) else [spec]
         if isinstance(spec, list):
             for index, group in enumerate(groups):
+                if isinstance(group, str):
+                    # Sigma keywords：字符串列表表示「raw 包含任一关键字」（OR）。
+                    flat[f"__list{name}{_SYNTH_SEP}{index}"] = {"raw|contains": group}
+                    continue
                 if not isinstance(group, dict):
                     errors.append(f"块 {name}[{index}] 不是键值表结构")
                     continue

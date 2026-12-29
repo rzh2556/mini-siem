@@ -242,7 +242,9 @@ export interface RuleCondition {
   in?: unknown[] | null;
   not_in?: unknown[] | null;
   gt?: number | null;
+  gte?: number | null;
   lt?: number | null;
+  lte?: number | null;
 }
 
 export interface ThresholdConfig {

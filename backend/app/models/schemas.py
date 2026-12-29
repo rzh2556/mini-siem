@@ -147,7 +147,9 @@ class RuleCondition(BaseModel):
     in_: list[Any] | None = Field(default=None, alias="in")
     not_in: list[Any] | None = None
     gt: float | None = None
+    gte: float | None = None
     lt: float | None = None
+    lte: float | None = None
 
     model_config = {"populate_by_name": True}
 
